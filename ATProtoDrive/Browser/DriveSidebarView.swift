@@ -3,11 +3,21 @@ import SwiftUI
 public struct SidebarAccountSummary: Hashable, Sendable {
     public let did: String
     public let handle: String
+    public let isDisconnected: Bool
+    public let disconnectSummary: String?
     public let needsReconnect: Bool
 
-    public init(did: String, handle: String, needsReconnect: Bool = false) {
+    public init(
+        did: String,
+        handle: String,
+        isDisconnected: Bool = false,
+        disconnectSummary: String? = nil,
+        needsReconnect: Bool = false
+    ) {
         self.did = did
         self.handle = handle
+        self.isDisconnected = isDisconnected
+        self.disconnectSummary = disconnectSummary
         self.needsReconnect = needsReconnect
     }
 }
@@ -104,7 +114,8 @@ public enum DriveSidebarProjection {
 
     public static func rows(
         accounts: [SidebarAccountSummary],
-        openedRepositories: [OpenedRepositorySummary]
+        openedRepositories: [OpenedRepositorySummary],
+        showDeveloperTools: Bool = false
     ) -> [DriveSidebarRow] {
         var result: [DriveSidebarRow] = []
 
@@ -113,22 +124,37 @@ public enum DriveSidebarProjection {
                 source: section.localSource, title: section.rawValue, symbolName: section.icon, section: .library
             ))
         }
-        result.append(DriveSidebarRow(source: .global(.recovery), title: "Backups", symbolName: "lock.shield", section: .library))
+        result.append(DriveSidebarRow(source: .global(.recovery), title: "Backups & Recovery", symbolName: "lock.shield", section: .library))
         result.append(DriveSidebarRow(source: .global(.localActivity), title: "Activity", symbolName: "arrow.up.arrow.down", section: .library))
 
-        // Account sections
+        // Account sections: Team Drives stays visible in standard mode; protocol/inspection tools gate on Developer Tools.
+        let accountDestinations: [AccountDestination] = showDeveloperTools
+            ? AccountDestination.sidebarCases
+            : [.drive, .driveRecent, .driveStarred, .driveTrash, .sharedDrive, .teamDrives, .serverAndAccount]
+
         for account in accounts {
             let section = DriveSidebarSection.account(account.did)
-            for destination in AccountDestination.allCases {
-                let row = rowForAccountDestination(destination, account: account, section: section)
-                result.append(row)
+            if account.isDisconnected {
+                result.append(DriveSidebarRow(
+                    source: .account(did: account.did, destination: .serverAndAccount),
+                    title: "Server & Account",
+                    subtitle: account.disconnectSummary ?? "Disconnected · Reconnect required",
+                    symbolName: "person.crop.circle.badge.exclamationmark",
+                    section: section,
+                    accountHandle: account.handle.isEmpty ? nil : account.handle
+                ))
+            } else {
+                for destination in accountDestinations {
+                    let row = rowForAccountDestination(destination, account: account, section: section)
+                    result.append(row)
+                }
             }
         }
 
-        // Opened & Recent section
-        var seenDIDs = Set<String>()
-        for repo in openedRepositories {
-            if seenDIDs.insert(repo.did).inserted {
+        // Opened & Recent section (Developer Tools only)
+        if showDeveloperTools {
+            var seenDIDs = Set<String>()
+            for repo in openedRepositories where seenDIDs.insert(repo.did).inserted {
                 let title = (repo.handle?.isEmpty == false) ? repo.handle! : repo.did
                 result.append(DriveSidebarRow(
                     source: .openedPublicRepository(did: repo.did),
@@ -139,23 +165,6 @@ public enum DriveSidebarProjection {
                 ))
             }
         }
-
-        // Utilities / Global section
-        let utilSection = DriveSidebarSection.utilities
-        result.append(DriveSidebarRow(
-            source: .global(.openPublicRepository),
-            title: "Open Public Repository…",
-            subtitle: nil,
-            symbolName: "globe",
-            section: utilSection
-        ))
-        result.append(DriveSidebarRow(
-            source: .global(.openSpace),
-            title: "Open Space by URI…",
-            subtitle: nil,
-            symbolName: "square.and.arrow.down",
-            section: utilSection
-        ))
 
         return result
     }
@@ -301,6 +310,7 @@ public struct DriveSidebarView: View {
     @Environment(DriveFinderController.self) private var finderController: DriveFinderController?
     @Environment(DriveAppCoordinator.self) private var appCoordinator: DriveAppCoordinator?
     @Environment(\.openSettings) private var openSettings
+    @AppStorage(BrowserPreferences.showDeveloperToolsKey) private var showDeveloperTools = false
     @State private var expandedDiagnosticsAccountDIDs: Set<String> = []
 
     public init(session: BrowserSession, recentRepositoryStore: RecentRepositoryStore) {
@@ -308,23 +318,34 @@ public struct DriveSidebarView: View {
         self.recentRepositoryStore = recentRepositoryStore
     }
 
+    private var effectiveShowDeveloperTools: Bool {
+        showDeveloperTools || session.forceDeveloperTools
+    }
+
     private var accountSummaries: [SidebarAccountSummary] {
         let connected = accountStore.accounts.map {
-            SidebarAccountSummary(did: $0.id, handle: $0.handle, needsReconnect: false)
+            SidebarAccountSummary(did: $0.id, handle: $0.handle)
         }
         let connectedIDs = Set(connected.map(\.did))
-        let reconnectRequired = accountStore.reconnectRequiredAccounts
+        let disconnected = accountStore.disconnectedAccounts
             .filter { !connectedIDs.contains($0.id) }
             .map {
-                SidebarAccountSummary(did: $0.id, handle: $0.handle, needsReconnect: true)
+                SidebarAccountSummary(
+                    did: $0.id,
+                    handle: $0.handle,
+                    isDisconnected: true,
+                    disconnectSummary: $0.reason.summaryTitle,
+                    needsReconnect: true
+                )
             }
-        return connected + reconnectRequired
+        return connected + disconnected
     }
 
     private var rows: [DriveSidebarRow] {
         DriveSidebarProjection.rows(
             accounts: accountSummaries,
-            openedRepositories: session.openedPublicRepositories + recentRepositoryStore.entries
+            openedRepositories: session.openedPublicRepositories + recentRepositoryStore.entries,
+            showDeveloperTools: effectiveShowDeveloperTools
         )
     }
 
@@ -337,9 +358,9 @@ public struct DriveSidebarView: View {
                 if let newSource {
                     switch newSource {
                     case .global(.openPublicRepository):
-                        session.presentOmniPalette(intent: .openPublicRepository)
+                        session.isOpenPublicRepositorySheetPresented = true
                     case .global(.openSpace):
-                        session.presentOmniPalette(intent: .openSpace)
+                        session.isOpenSpaceSheetPresented = true
                     case .global(.addAccount):
                         session.isAddAccountSheetPresented = true
                     default:
@@ -374,16 +395,20 @@ public struct DriveSidebarView: View {
             } else {
                 ForEach(Array(accountSummaries.enumerated()), id: \.element.did) { index, account in
                     let accountRows = rows.filter { $0.section == .account(account.did) }
-                    let primaryRows = accountRows.filter { row in
-                        row.accountDestination.map { DriveSidebarProjection.accountGroup(for: $0) == .primary } ?? true
-                    }
-                    let diagnosticRows = accountRows.filter { row in
-                        row.accountDestination.map { DriveSidebarProjection.accountGroup(for: $0) == .protocolAndDiagnostics } ?? false
-                    }
+                    let primaryRows = (account.isDisconnected || !effectiveShowDeveloperTools)
+                        ? accountRows
+                        : accountRows.filter { row in
+                            row.accountDestination.map { DriveSidebarProjection.accountGroup(for: $0) == .primary } ?? true
+                        }
+                    let diagnosticRows = (account.isDisconnected || !effectiveShowDeveloperTools)
+                        ? []
+                        : accountRows.filter { row in
+                            row.accountDestination.map { DriveSidebarProjection.accountGroup(for: $0) == .protocolAndDiagnostics } ?? false
+                        }
                     Section {
                         ForEach(primaryRows) { row in
                             rowView(for: row)
-                            if row.accountDestination == .sharedDrive {
+                            if !account.isDisconnected, row.accountDestination == .sharedDrive {
                                 syncAndVaultRow(for: account)
                             }
                         }
@@ -400,6 +425,7 @@ public struct DriveSidebarView: View {
                     } header: {
                         accountsHeader(
                             title: account.handle.isEmpty ? account.did : account.handle,
+                            isDisconnected: account.isDisconnected,
                             needsReconnect: account.needsReconnect,
                             showAddButton: index == 0
                         )
@@ -415,15 +441,6 @@ public struct DriveSidebarView: View {
                     }
                 }
             }
-
-            let utilityRows = rows.filter { $0.section == .utilities }
-            if !utilityRows.isEmpty {
-                Section(header: Text("Utilities")) {
-                    ForEach(utilityRows) { row in
-                        rowView(for: row)
-                    }
-                }
-            }
         }
         .listStyle(.sidebar)
         .onChange(of: session.selectedSource, initial: true) { _, selectedSource in
@@ -435,38 +452,78 @@ public struct DriveSidebarView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
                 Divider()
-                Button {
-                    session.presentOmniPalette()
-                } label: {
-                    HStack(spacing: 8) {
-                        Label("Go to Location…", systemImage: "arrow.right.circle")
-                        Spacer(minLength: 4)
-                        Text("⌘K").foregroundStyle(.secondary).accessibilityHidden(true)
+                VStack(spacing: 2) {
+                    sidebarActionButton(title: "Add Account…", systemImage: "person.badge.plus") {
+                        session.isAddAccountSheetPresented = true
                     }
-                    .padding(.horizontal, 8)
-                    .frame(minHeight: 32)
-                    .contentShape(Rectangle())
+                    if effectiveShowDeveloperTools {
+                        sidebarActionButton(title: "Open Public Repository…", systemImage: "globe") {
+                            session.isOpenPublicRepositorySheetPresented = true
+                        }
+                        sidebarActionButton(title: "Open Space by URI…", systemImage: "square.and.arrow.down") {
+                            session.isOpenSpaceSheetPresented = true
+                        }
+                    }
+                    Button {
+                        session.presentOmniPalette()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Label("Go to Location…", systemImage: "arrow.right.circle")
+                            Spacer(minLength: 4)
+                            Text("⌘K").foregroundStyle(.secondary).accessibilityHidden(true)
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 28)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Go to Location (⌘K)")
                 }
-                .buttonStyle(.borderless)
                 .padding(8)
-                .help("Go to Location (⌘K)")
             }
             .background(.bar)
         }
     }
 
     @ViewBuilder
-    private func accountsHeader(title: String, needsReconnect: Bool = false, showAddButton: Bool) -> some View {
+    private func sidebarActionButton(
+        title: String,
+        systemImage: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Label(title, systemImage: systemImage)
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 8)
+            .frame(minHeight: 28)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .help(title)
+    }
+
+    @ViewBuilder
+    private func accountsHeader(
+        title: String,
+        isDisconnected: Bool = false,
+        needsReconnect: Bool = false,
+        showAddButton: Bool
+    ) -> some View {
         HStack(spacing: 6) {
             Text(title)
                 .lineLimit(1)
                 .truncationMode(.middle)
             Spacer(minLength: 4)
-            if needsReconnect {
-                Label("Reconnect Required", systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.orange)
-                    .labelStyle(.titleAndIcon)
+            if isDisconnected || needsReconnect {
+                Label(
+                    isDisconnected ? "Disconnected" : "Reconnect Required",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.orange)
+                .labelStyle(.titleAndIcon)
             }
             if showAddButton {
                 Button {
@@ -596,9 +653,9 @@ public struct DriveSidebarView: View {
 private struct DriveSidebarRowView: View {
     let row: DriveSidebarRow
     let dropTarget: DriveSidebarDropTarget?
-    var finderBadge: DriveSidebarFinderBadge? = nil
-    var onOpenInFinder: (() -> Void)? = nil
-    var onOpenFinderSettings: (() -> Void)? = nil
+    var finderBadge: DriveSidebarFinderBadge?
+    var onOpenInFinder: (() -> Void)?
+    var onOpenFinderSettings: (() -> Void)?
     @State private var isInternalTargeted = false
     @State private var isURLTargeted = false
 
@@ -658,9 +715,8 @@ private struct DriveSidebarRowView: View {
         ))
         .dropDestination(for: DriveDrag.self) { payloads, _ in
             guard let dropTarget, acceptsInternal,
-                  let payload = payloads.first,
-                  payload.windowID == dropTarget.windowID else { return false }
-            return dropTarget.handleInternalDrop(row.source, payload.ids)
+                  let payload = payloads.first else { return false }
+            return dropTarget.handleDragDrop(row.source, payload)
         } isTargeted: { targeted in
             isInternalTargeted = targeted && acceptsInternal
         }

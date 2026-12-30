@@ -716,6 +716,7 @@ struct DriveDocumentEditor: View {
                     .labelStyle(.iconOnly)
                     .buttonStyle(.borderless)
                     .help("Find in Document (⌘F)")
+                    .accessibilityLabel("Find in document")
                 Button("Cancel") {
                     if draft.changed {
                         resumeFocus = focus
@@ -759,6 +760,7 @@ struct DriveDocumentEditor: View {
                         .labelStyle(.iconOnly)
                         .buttonStyle(.plain)
                         .foregroundStyle(.secondary)
+                        .accessibilityLabel("Clear search")
                     }
                     if let status = draft.findStatus {
                         Text(status)
@@ -771,8 +773,10 @@ struct DriveDocumentEditor: View {
                     Group {
                         Button("Previous Match", systemImage: "chevron.up") { find(backwards: true) }
                             .help("Previous Match (⇧⌘G)")
+                            .accessibilityLabel("Previous match")
                         Button("Next Match", systemImage: "chevron.down") { find() }
                             .help("Next Match (⌘G or Return)")
+                            .accessibilityLabel("Next match")
                     }
                     .labelStyle(.iconOnly).disabled(draft.query.isEmpty || draft.noMatch)
                     Button("Done") { draft.endFind(); finding = false; focus = .body }
@@ -891,8 +895,14 @@ struct DriveShareSheet: View {
     @Environment(AccountStore.self) private var accounts
     @State private var sender = ""
     @State private var identifier = ""
+    @State private var suggestions: [DriveRecipientSuggestion] = []
+    @State private var resolution: DriveReaderResolution?
     @State private var resolved: DriveReaders?
     @State private var address: String?
+    @State private var shareLink: String?
+    @State private var copiedLink = false
+    @State private var copiedLinkBanner = false
+    @State private var copyLinkToken = 0
     @State private var confirmedPlaintextDowngrade = false
     @State private var showTechnicalDetails = false
     @State private var copiedAddress = false
@@ -936,9 +946,16 @@ struct DriveShareSheet: View {
             }
             if let address, let resolved {
                 let count = resolved.people.count
-                Text("Confirmed read-only access for \(count) \(count == 1 ? "account" : "accounts"). Send the share link to the recipients so they can open it in Shared with Me.")
+                let linkToCopy = shareLink ?? address
+                Text("Confirmed read-only access for \(count) \(count == 1 ? "account" : "accounts"). Send the share link so readers can open the copy in one click.")
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
+
+                if copiedLinkBanner {
+                    Label("Clickable share link copied to clipboard.", systemImage: "checkmark.circle.fill")
+                        .font(.callout)
+                        .foregroundStyle(DriveTheme.encryptedGreen)
+                }
 
                 DisclosureGroup("Technical details", isExpanded: $showTechnicalDetails) {
                     Text(address)
@@ -959,7 +976,7 @@ struct DriveShareSheet: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
 
-                Text("To remove access, open Shared with Me and choose Shared by Me. Recipients can keep their own saved copies.")
+                Text("To add or remove readers or delete this copy later, open Shared with Me and choose Shared by Me. Readers can keep their own saved copies.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -968,12 +985,26 @@ struct DriveShareSheet: View {
 
                 HStack {
                     Button {
-                        _ = PasteboardHelper.copyString(address)
-                        copyFeedbackToken &+= 1
+                        if PasteboardHelper.copyString(linkToCopy) {
+                            copiedLinkBanner = true
+                            copyLinkToken &+= 1
+                        }
+                    } label: {
+                        Label(copiedLink ? "Copied Link" : "Copy Link", systemImage: copiedLink ? "checkmark" : "link")
+                    }
+                    .buttonStyle(.bordered)
+                    .foregroundStyle(copiedLink ? DriveTheme.encryptedGreen : .primary)
+
+                    Button {
+                        if PasteboardHelper.copyString(address) {
+                            copyFeedbackToken &+= 1
+                        }
                     } label: {
                         Label(copiedAddress ? "Share Link Copied" : "Copy Share Link", systemImage: copiedAddress ? "checkmark" : "doc.on.doc")
                     }
                     .buttonStyle(.bordered)
+                    .foregroundStyle(copiedAddress ? DriveTheme.encryptedGreen : .primary)
+
                     Spacer()
                     Button("Done") { model.dialog = nil }
                         .buttonStyle(.borderedProminent)
@@ -1033,17 +1064,33 @@ struct DriveShareSheet: View {
                                 ForEach(accounts.accounts) { Text($0.handle).tag($0.id) }
                             }
                             .onAppear { sender = accounts.activeAccount?.id ?? accounts.accounts.first?.id ?? "" }
-                            .onChange(of: sender) { resolved = nil }
+                            .onChange(of: sender) {
+                                resolved = nil
+                                resolution = nil
+                                suggestions = []
+                            }
                             .disabled(model.busy != nil)
                         } else if let account {
                             LabeledContent("Share from", value: account.handle)
                         }
                         TextField("Reader handles or DIDs, separated by commas", text: $identifier)
                             .textFieldStyle(.roundedBorder)
-                            .onChange(of: identifier) { resolved = nil; model.clearError(for: .sheet) }
+                            .onChange(of: identifier) {
+                                resolved = nil
+                                resolution = nil
+                                model.clearError(for: .sheet)
+                            }
                             .disabled(model.busy != nil)
+                        if !suggestions.isEmpty, resolved == nil {
+                            DriveRecipientSuggestionsView(suggestions: suggestions) { suggestion in
+                                identifier = DriveRecipientAutocomplete.applying(suggestion, to: identifier)
+                                suggestions = []
+                            }
+                        }
                         if let resolved {
                             DriveReaderList(readers: resolved)
+                        } else if let resolution, !resolution.isValid {
+                            DriveReaderIssuesView(resolution: resolution)
                         } else {
                             Text("Enter up to 100 accounts. You’ll review the account identifiers before anyone gets access.")
                                 .font(.callout).foregroundStyle(.secondary)
@@ -1051,6 +1098,28 @@ struct DriveShareSheet: View {
                     }.padding(.horizontal, 4).padding(.vertical, 3)
                 }
                 .scrollBounceBehavior(.basedOnSize)
+                .task(id: "\(account?.id ?? "")|\(identifier)") {
+                    guard let account, resolved == nil, model.busy == nil else {
+                        suggestions = []
+                        return
+                    }
+                    let currentInput = identifier
+                    let active = DriveRecipientAutocomplete.activeQuery(in: currentInput).query
+                    if active.count >= 2 {
+                        do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
+                    }
+                    guard !Task.isCancelled else { return }
+                    let found = await DriveRecipientAutocomplete.suggest(
+                        for: currentInput,
+                        accountDID: account.id,
+                        limit: 6,
+                        resolveHandle: { handle in
+                            try await account.client.resolveHandleToDID(handle: handle)
+                        }
+                    )
+                    guard !Task.isCancelled, currentInput == identifier else { return }
+                    suggestions = found
+                }
                 if let error = model.sheetProblem {
                     Text(error)
                         .font(.callout)
@@ -1072,8 +1141,15 @@ struct DriveShareSheet: View {
                 }
             }
         }
-        .padding(22).frame(width: 530, height: address == nil ? (requiresDowngradeConfirmation ? 560 : 440) : 300)
+        .padding(22).frame(width: 540, height: address == nil ? (requiresDowngradeConfirmation ? 600 : 480) : 330)
         .interactiveDismissDisabled(model.busy != nil)
+        .task(id: copyLinkToken) {
+            guard copyLinkToken > 0 else { return }
+            copiedLink = true
+            do { try await Task.sleep(for: .seconds(1.8)) } catch { return }
+            guard !Task.isCancelled else { return }
+            copiedLink = false
+        }
         .task(id: copyFeedbackToken) {
             guard copyFeedbackToken > 0 else { return }
             copiedAddress = true
@@ -1092,15 +1168,153 @@ struct DriveShareSheet: View {
                 let ref = try await model.queue.driveOperation("Share a copy", accounts: [account.id], onStart: { model.job = $0 }) { report in
                     try await service.share(selection: selected, catalog: catalog, from: storage, with: resolved, progress: report)
                 }
+                DriveRecentContactsStore.record(readers: resolved.people, for: account.id)
                 address = ref.uriString()
+                let link = DriveShareLink.url(for: ref)?.absoluteString ?? ref.uriString()
+                shareLink = link
+                copiedLinkBanner = PasteboardHelper.copyString(link)
             }
         } else {
             let original = identifier
+            suggestions = []
             model.run("Looking up accounts", scope: .sheet) {
-                let readers = try await service.resolveReaders(original)
+                let detailed = try await service.resolveReadersDetailed(original)
                 try Task.checkCancellation()
-                guard original == identifier, readers.owner == self.account?.id else { throw DriveError.accountChanged }
-                resolved = readers
+                guard original == identifier, detailed.owner == self.account?.id else { throw DriveError.accountChanged }
+                resolution = detailed
+                resolved = detailed.readers
+            }
+        }
+    }
+}
+
+struct DriveRecipientSuggestionsView: View {
+    let suggestions: [DriveRecipientSuggestion]
+    let onSelect: (DriveRecipientSuggestion) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(suggestions) { suggestion in
+                Button {
+                    onSelect(suggestion)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: suggestion.source == .recent ? "clock.arrow.circlepath" : "person.crop.circle")
+                            .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 6) {
+                                Text(suggestion.primaryLabel)
+                                    .fontWeight(.medium)
+                                    .lineLimit(1)
+                                if let displayName = suggestion.displayName, !displayName.isEmpty {
+                                    Text(displayName)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            if suggestion.handle != nil {
+                                Text(suggestion.did)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                        Spacer(minLength: 4)
+                        Text(suggestion.source == .recent ? "Recent" : "ATProto")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(DriveTheme.subtleSurfaceFill, in: Capsule())
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                if suggestion.id != suggestions.last?.id {
+                    Divider()
+                }
+            }
+        }
+        .padding(6)
+        .background(
+            DriveTheme.recessedFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency),
+            in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
+        )
+    }
+}
+
+struct DriveReaderIssuesView: View {
+    let resolution: DriveReaderResolution
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let batchIssue = resolution.batchIssue {
+                Label(batchIssue, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .foregroundStyle(DriveTheme.destructiveRed)
+            }
+            if !resolution.issues.isEmpty {
+                Label(
+                    resolution.issues.count == 1
+                        ? "Fix 1 recipient entry before sharing"
+                        : "Fix \(resolution.issues.count) recipient entries before sharing",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.headline)
+                .foregroundStyle(DriveTheme.destructiveRed)
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(resolution.issues) { issue in
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(DriveTheme.destructiveRed)
+                                .padding(.top, 1)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(issue.entered)
+                                    .fontWeight(.medium)
+                                    .textSelection(.enabled)
+                                Text(issue.reason.message)
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    DriveTheme.bannerFill(
+                        for: DriveTheme.destructiveRed,
+                        colorScheme: colorScheme,
+                        contrast: contrast,
+                        reduceTransparency: reduceTransparency
+                    ),
+                    in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                        .strokeBorder(DriveTheme.destructiveRed.opacity(0.32), lineWidth: 1)
+                )
+            }
+            if !resolution.resolved.isEmpty {
+                Text("Valid recipients ready (\(resolution.resolved.count)): \(resolution.resolved.map(\.entered).joined(separator: ", "))")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             }
         }
     }

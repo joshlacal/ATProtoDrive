@@ -1,9 +1,48 @@
 import Foundation
 
+public enum BrowserPreferences {
+    public static let showDeveloperToolsKey = "ATProtoDrive.showDeveloperTools"
+}
+
 public enum AccountDestination: String, CaseIterable, Hashable, Sendable, Codable {
     case drive, driveRecent, driveStarred, driveTrash
     case sharedDrive, teamDrives, overview, publicRecords, publicBlobs, spaces
     case privateAppState, backups, activity, serverAndAccount
+
+    /// Destinations shown under each connected account in the sidebar and Go to Location picker.
+    /// Legacy `.backups` and `.activity` remain in `AccountDestination` for Codable restoration
+    /// and are routed to the global Backups & Recovery hub and global Activity view.
+    public static var sidebarCases: [AccountDestination] {
+        allCases.filter { $0 != .backups && $0 != .activity }
+    }
+}
+
+public enum BrowserRecoverySection: String, CaseIterable, Identifiable, Hashable, Sendable, Codable {
+    case encryptedArchives = "Encrypted Archives"
+    case repositorySnapshots = "Repository Snapshots"
+
+    public var id: String { rawValue }
+}
+
+public enum BrowserActivityAccountFilter: Hashable, Sendable {
+    case allAccounts
+    case localOnly
+    case account(String)
+}
+
+extension DriveSection {
+    var accountDestination: AccountDestination {
+        switch self {
+        case .files: .drive
+        case .recent: .driveRecent
+        case .starred: .driveStarred
+        case .trash: .driveTrash
+        }
+    }
+
+    func accountSource(for did: String) -> BrowserSource {
+        .account(did: did, destination: accountDestination)
+    }
 }
 
 public enum GlobalDestination: String, Hashable, Sendable, Codable {
@@ -15,6 +54,28 @@ public enum BrowserSource: Hashable, Sendable, Codable {
     case account(did: String, destination: AccountDestination)
     case openedPublicRepository(did: String)
     case global(GlobalDestination)
+
+    public struct LegacyMigration: Hashable, Sendable {
+        public let source: BrowserSource
+        public let recoverySection: BrowserRecoverySection?
+        public let accountDID: String?
+    }
+
+    /// Maps legacy per-account `.backups` and `.activity` routes to their consolidated global destinations.
+    public var legacyMigration: LegacyMigration? {
+        switch self {
+        case .account(let did, .backups):
+            return LegacyMigration(source: .global(.recovery), recoverySection: .repositorySnapshots, accountDID: did)
+        case .account(let did, .activity):
+            return LegacyMigration(source: .global(.localActivity), recoverySection: nil, accountDID: did)
+        default:
+            return nil
+        }
+    }
+
+    public var canonicalized: BrowserSource {
+        legacyMigration?.source ?? self
+    }
 
     var isLocalDrive: Bool {
         if case .global = self { return isDrive }
@@ -37,6 +98,30 @@ public enum BrowserSource: Hashable, Sendable, Codable {
              .account(_, .sharedDrive), .account(_, .teamDrives), .global(.localDrive), .global(.localRecent),
              .global(.localStarred), .global(.localTrash): true
         default: false
+        }
+    }
+
+    /// Destinations hidden from the sidebar and menus unless Developer Tools is enabled.
+    /// Team Drives stays visible in standard mode alongside My Drive and Shared with Me.
+    public var isDeveloperToolDestination: Bool {
+        switch self {
+        case .openedPublicRepository:
+            return true
+        case .account(_, let destination):
+            switch destination {
+            case .drive, .driveRecent, .driveStarred, .driveTrash,
+                 .sharedDrive, .teamDrives, .backups, .activity, .serverAndAccount:
+                return false
+            case .overview, .publicRecords, .publicBlobs, .spaces, .privateAppState:
+                return true
+            }
+        case .global(let destination):
+            switch destination {
+            case .openPublicRepository, .openSpace:
+                return true
+            case .localDrive, .localRecent, .localStarred, .localTrash, .recovery, .localActivity, .addAccount:
+                return false
+            }
         }
     }
 
@@ -99,6 +184,22 @@ public struct BrowserPath: Hashable, Sendable, Codable {
         self.source = source
         self.components = components
         self.repositoryDestination = repositoryDestination
+    }
+
+    /// Returns a path whose source has been migrated from any legacy per-account Backups or Activity route.
+    public var canonicalized: BrowserPath {
+        guard let migration = source.legacyMigration else { return self }
+        var copy = BrowserPath(
+            source: migration.source,
+            components: components,
+            repositoryDestination: repositoryDestination
+        )
+        copy.driveFolder = driveFolder
+        copy.driveSelection = driveSelection
+        copy.driveSection = driveSection
+        copy.driveShareURI = driveShareURI
+        copy.driveTeamSpaceURI = driveTeamSpaceURI
+        return copy
     }
 }
 

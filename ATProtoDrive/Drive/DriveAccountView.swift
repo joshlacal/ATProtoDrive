@@ -13,10 +13,16 @@ struct DriveAccountView: View {
     @State private var owned = false
     @State private var managing: SpaceItem?
     @State private var forgetting: SpaceItem?
+    @State private var deleting: SpaceItem?
+    @State private var deletingBusy = false
+    @State private var summaries: [String: DriveShareSummary] = [:]
+    @State private var resolvedHandles: [String: String] = [:]
     @State private var copiedSpaceURI: String?
     @State private var copiedSpaceResetToken = 0
     @State private var copiedOpenedAuthority = false
     @State private var copiedOpenedResetToken = 0
+    @State private var copiedOpenedLink = false
+    @State private var copiedOpenedLinkResetToken = 0
     private var source: BrowserSource { .account(did: account.id, destination: .sharedDrive) }
     private var opened: SpaceRef? {
         guard session.path?.source == source, let address = session.path?.driveShareURI else { return nil }
@@ -27,42 +33,76 @@ struct DriveAccountView: View {
     var body: some View {
         content
             .sheet(item: $managing) { space in
-                DriveShareMembersView(space: space, account: account)
+                DriveShareMembersView(
+                    space: space,
+                    account: account,
+                    summary: summaries[space.ref.uriString()],
+                    onDelete: {
+                        await deleteShare(space, recordError: false)
+                    }
+                )
             }
             .alert("Forget this share link on this Mac?", isPresented: Binding(
                 get: { forgetting != nil }, set: { if !$0 { forgetting = nil } }
             ), presenting: forgetting) { space in
-                Button("Forget Link") {
+                Button("Forget Link", role: .destructive) {
                     let list = accounts.spaceModel(for: account.id)
                     list.removeCustomSpace(space, accountDID: account.id)
                     Task { await list.load(account: account) }
                 }
                 Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("This removes the saved share link from Shared with Me for this account. Server access and downloaded files stay unchanged. Your server may still list the copy.")
+            }
+            .alert("Delete this shared copy?", isPresented: Binding(
+                get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+            ), presenting: deleting) { space in
+                Button("Delete Copy", role: .destructive) {
+                    Task { _ = await deleteShare(space) }
+                }
+                .disabled(deletingBusy)
+                Button("Cancel", role: .cancel) {}
             } message: { space in
-                Text("This removes the saved share link from Shared with Me for this account. Server access and downloaded files stay unchanged.")
+                let label = summaries[space.ref.uriString()]?.title ?? "Copy · \(space.skey.prefix(8))"
+                Text("Delete “\(label)” from your server? Readers will lose access to this shared Space, while your original files and any local copies already saved by readers remain unaffected.")
             }
     }
 
     @ViewBuilder private var content: some View {
         if shared {
             if let opened, let storage = try? DriveSpaces(account: account).openShare(opened.uriString()) {
+                let openedURI = opened.uriString()
+                let openedTitle = summaries[openedURI]?.title
+                let senderHandle = resolvedHandles[opened.spaceDID]
                 VStack(spacing: 0) {
                     HStack(spacing: 10) {
                         Button(opened.spaceDID == account.id ? "Shared by Me" : "Shared with Me", systemImage: "chevron.left") {
+                            error = nil
                             owned = opened.spaceDID == account.id
                             session.navigate(to: BrowserPath(source: source))
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
 
-                        HStack(spacing: 5) {
-                            Text(opened.spaceDID == account.id ? "Shared by you" : "Shared copy")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .help(opened.uriString())
+                        HStack(spacing: 6) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(openedTitle ?? (opened.spaceDID == account.id ? "Shared by you" : "Shared copy"))
+                                    .font(openedTitle != nil ? .headline : .callout)
+                                    .foregroundStyle(openedTitle != nil ? .primary : .secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(openedURI)
+                                if let senderHandle {
+                                    Text("@\(senderHandle)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .textSelection(.enabled)
+                                }
+                            }
                             Button {
-                                guard PasteboardHelper.copyString(opened.uriString()) else { return }
+                                guard PasteboardHelper.copyString(openedURI) else { return }
                                 copiedOpenedAuthority = true
                                 copiedOpenedResetToken += 1
                             } label: {
@@ -72,6 +112,7 @@ struct DriveAccountView: View {
                             }
                             .buttonStyle(.borderless)
                             .help(copiedOpenedAuthority ? "Copied share link" : "Copy share link")
+                            .accessibilityLabel(copiedOpenedAuthority ? "Copied share link" : "Copy share link")
                             .task(id: copiedOpenedResetToken) {
                                 guard copiedOpenedResetToken > 0 else { return }
                                 try? await Task.sleep(for: .seconds(1.8))
@@ -82,11 +123,36 @@ struct DriveAccountView: View {
                         }
 
                         Spacer(minLength: 8)
+
+                        Button(
+                            copiedOpenedLink ? "Copied Link" : "Copy Link",
+                            systemImage: copiedOpenedLink ? "checkmark" : "link"
+                        ) {
+                            let link = DriveShareLink.url(for: opened)?.absoluteString ?? openedURI
+                            guard PasteboardHelper.copyString(link) else { return }
+                            copiedOpenedLink = true
+                            copiedOpenedLinkResetToken += 1
+                        }
+                        .controlSize(.small)
+                        .foregroundStyle(copiedOpenedLink ? DriveTheme.encryptedGreen : .primary)
+                        .help(copiedOpenedLink ? "Copied clickable share link" : "Copy clickable share link")
+                        .task(id: copiedOpenedLinkResetToken) {
+                            guard copiedOpenedLinkResetToken > 0 else { return }
+                            try? await Task.sleep(for: .seconds(1.8))
+                            if !Task.isCancelled {
+                                copiedOpenedLink = false
+                            }
+                        }
                         if opened.spaceDID == account.id {
                             Button("Manage Access…", systemImage: "person.2") {
                                 managing = SpaceItem(ref: opened, accountDID: account.id)
                             }
                             .controlSize(.small)
+                            Button("Delete Copy…", systemImage: "trash", role: .destructive) {
+                                deleting = SpaceItem(ref: opened, accountDID: account.id)
+                            }
+                            .controlSize(.small)
+                            .disabled(deletingBusy)
                         } else {
                             Label("Read Only", systemImage: "eye")
                                 .font(.caption.weight(.medium))
@@ -96,7 +162,7 @@ struct DriveAccountView: View {
                                 .background(DriveTheme.subtleSurfaceFill, in: Capsule())
                                 .overlay(Capsule().strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1))
                             DriveRememberAddress(space: SpaceItem(ref: opened, accountDID: account.id), storage: storage)
-                                .id(opened.uriString())
+                                .id(openedURI)
                                 .controlSize(.small)
                         }
                     }
@@ -104,9 +170,44 @@ struct DriveAccountView: View {
                     .padding(.vertical, 10)
                     .background(DriveTheme.workspaceCanvas)
                     Divider()
+                    if let error {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(DriveTheme.destructiveRed)
+                                .accessibilityHidden(true)
+                            Text(error)
+                                .font(.callout)
+                                .foregroundStyle(DriveTheme.destructiveRed)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            Button("Dismiss", systemImage: "xmark") {
+                                self.error = nil
+                            }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.secondary)
+                            .help("Dismiss error")
+                            .accessibilityLabel("Dismiss error")
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(DriveTheme.destructiveRed.opacity(0.08))
+                        Divider()
+                    }
                     DriveWorkspace(session: session, refreshToken: refreshToken, storage: storage, library: library,
                                    queue: queue, account: account, readOnly: true)
-                        .id(opened.uriString())
+                        .id(openedURI)
+                }
+                .task(id: openedURI) {
+                    error = nil
+                    if let handle = await DriveHandleResolver.shared.resolveHandle(for: opened.spaceDID) {
+                        resolvedHandles[opened.spaceDID] = handle
+                    }
+                    if summaries[openedURI] == nil,
+                       let summary = try? await DriveSpaces(account: account).shareSummary(for: opened) {
+                        summaries[openedURI] = summary
+                    }
                 }
             } else {
                 shares
@@ -121,6 +222,7 @@ struct DriveAccountView: View {
         let sharedSpaces = list.spaces.filter { $0.accountDID == account.id && $0.isOwnAuthority == owned && $0.spaceType == SpaceDriveStorage.shareType }
         let saved = Set(SpaceListModel.loadCustomSpaceURIs(for: account.id))
         let trimmedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let spaceSignature = sharedSpaces.map { $0.ref.uriString() }.joined(separator: "|")
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -128,8 +230,8 @@ struct DriveAccountView: View {
                         .font(.title2.bold())
                     Text(
                         owned
-                            ? "Review and revoke access to shared copies. Changes to your original files stay private."
-                            : "Paste a share link from the sender or open a previously shared copy."
+                            ? "Check who has access to each copy, add or remove readers, or delete a shared copy. Changes to your original files stay private."
+                            : "Paste a share link from the sender or open a previously shared copy. Only accounts with permission can open the files."
                     )
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -153,18 +255,19 @@ struct DriveAccountView: View {
                         .buttonStyle(.borderedProminent)
                         .disabled(trimmedAddress.isEmpty)
                 }
-                if let error {
-                    Label(error, systemImage: "exclamationmark.triangle.fill")
-                        .font(.callout)
-                        .foregroundStyle(DriveTheme.destructiveRed)
-                }
+            }
+
+            if let error {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .foregroundStyle(DriveTheme.destructiveRed)
             }
 
             Divider()
-            if list.isLoading {
+            if list.isLoading || deletingBusy {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("Loading shared copies…")
+                    Text(deletingBusy ? "Deleting shared copy…" : "Loading shared copies…")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -186,6 +289,8 @@ struct DriveAccountView: View {
             } else if !sharedSpaces.isEmpty {
                 List(sharedSpaces) { space in
                     let uri = space.ref.uriString()
+                    let summary = summaries[uri]
+                    let senderHandle = resolvedHandles[space.authorityDID]
                     let isCopied = copiedSpaceURI == uri
                     HStack(spacing: 12) {
                         Button { open(uri) } label: {
@@ -195,10 +300,14 @@ struct DriveAccountView: View {
                                     .foregroundStyle(DriveTheme.folderCyanGradient)
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 6) {
-                                        Text("Shared copy · \(space.skey.prefix(6))")
-                                            .fontWeight(.medium)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
+                                        Text(
+                                            owned
+                                                ? (summary?.title ?? "Shared copy · \(space.skey.prefix(6))")
+                                                : (summary?.title ?? senderHandle.map { "@\($0)" } ?? "Shared copy · \(space.skey.prefix(6))")
+                                        )
+                                        .fontWeight(.medium)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
                                         Text(owned ? "Owner" : "Viewer")
                                             .font(.caption2.weight(.semibold))
                                             .foregroundStyle(owned ? Color.indigo : Color.secondary)
@@ -206,11 +315,31 @@ struct DriveAccountView: View {
                                             .padding(.vertical, 1)
                                             .background((owned ? Color.indigo : Color.secondary).opacity(0.13), in: Capsule())
                                     }
-                                    Text(owned ? "Shared by you" : "From \(space.authorityDID)")
+                                    if owned {
+                                        Text(summary?.metadataLine ?? "Shared by you")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                            .help(uri)
+                                    } else {
+                                        HStack(spacing: 6) {
+                                            if let senderHandle {
+                                                Text("@\(senderHandle)")
+                                            } else {
+                                                Text("Shared with you")
+                                            }
+                                            if let summary {
+                                                Text("·")
+                                                Text(summary.metadataLine)
+                                            }
+                                        }
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                         .truncationMode(.middle)
+                                        .help(uri)
+                                    }
                                 }
                                 Spacer()
                             }
@@ -221,9 +350,9 @@ struct DriveAccountView: View {
 
                         Button(
                             isCopied ? "Copied" : "Copy Share Link",
-                            systemImage: isCopied ? "checkmark" : "doc.on.doc"
+                            systemImage: isCopied ? "checkmark" : "link"
                         ) {
-                            copySpaceURI(uri)
+                            copyShareLink(for: space.ref)
                         }
                         .controlSize(.small)
                         .foregroundStyle(isCopied ? DriveTheme.encryptedGreen : .primary)
@@ -232,11 +361,20 @@ struct DriveAccountView: View {
                         if owned {
                             Button("Manage Access…") { managing = space }
                                 .controlSize(.small)
+                            Button("Delete Copy…", systemImage: "trash", role: .destructive) {
+                                deleting = space
+                            }
+                            .labelStyle(.iconOnly)
+                            .controlSize(.small)
+                            .disabled(deletingBusy)
+                            .help("Delete this shared copy")
+                            .accessibilityLabel("Delete shared copy")
                         } else if saved.contains(uri) {
                             Button("Forget Link…", systemImage: "bookmark.slash") { forgetting = space }
                                 .labelStyle(.iconOnly)
                                 .controlSize(.small)
                                 .help("Forget this saved share link on this Mac")
+                                .accessibilityLabel("Forget saved share link")
                         }
                     }
                     .buttonStyle(.bordered)
@@ -250,6 +388,9 @@ struct DriveAccountView: View {
         .background(DriveTheme.workspaceCanvas)
         .navigationTitle(owned ? "Shared by Me" : "Shared with Me")
         .task(id: refreshToken) { await list.load(account: account) }
+        .task(id: "\(owned)-\(spaceSignature)") {
+            await loadShareMetadata(for: sharedSpaces)
+        }
         .task(id: copiedSpaceResetToken) {
             guard copiedSpaceResetToken > 0 else { return }
             try? await Task.sleep(for: .seconds(1.8))
@@ -259,15 +400,86 @@ struct DriveAccountView: View {
         }
     }
 
-    private func copySpaceURI(_ uri: String) {
-        guard PasteboardHelper.copyString(uri) else { return }
+    @MainActor
+    private func loadShareMetadata(for spaces: [SpaceItem]) async {
+        let service = DriveSpaces(account: account)
+        let foreignDIDs = spaces.filter { !$0.isOwnAuthority }.map(\.authorityDID)
+        if !foreignDIDs.isEmpty {
+            let handles = await DriveHandleResolver.shared.resolveHandles(for: foreignDIDs)
+            for (did, handle) in handles {
+                resolvedHandles[did] = handle
+            }
+        }
+        let missing = spaces.filter { summaries[$0.ref.uriString()] == nil }
+        guard !missing.isEmpty else { return }
+        let limit = DriveBlockRunner.defaultMaxConcurrency
+        await withTaskGroup(of: (String, DriveShareSummary?).self) { group in
+            var nextIndex = 0
+            for _ in 0..<min(limit, missing.count) {
+                let space = missing[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    let summary = try? await service.shareSummary(for: space.ref)
+                    return (space.ref.uriString(), summary)
+                }
+            }
+            for await (uri, summary) in group {
+                if let summary {
+                    summaries[uri] = summary
+                }
+                if !Task.isCancelled, nextIndex < missing.count {
+                    let space = missing[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        let summary = try? await service.shareSummary(for: space.ref)
+                        return (space.ref.uriString(), summary)
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func deleteShare(_ space: SpaceItem, recordError: Bool = true) async -> String? {
+        guard !deletingBusy else { return "A shared copy is already being deleted." }
+        deletingBusy = true
+        if recordError { error = nil }
+        defer { deletingBusy = false }
+        let list = accounts.spaceModel(for: account.id)
+        do {
+            try await DriveSpaces(account: account).deleteShare(space.ref)
+            list.removeCustomSpace(space, accountDID: account.id)
+            summaries.removeValue(forKey: space.ref.uriString())
+            if managing?.id == space.id { managing = nil }
+            if opened == space.ref {
+                owned = true
+                session.navigate(to: BrowserPath(source: source))
+            }
+            await list.load(account: account)
+            return nil
+        } catch {
+            let message = DriveBrowser.describe(error)
+            if recordError {
+                self.error = message
+            }
+            return message
+        }
+    }
+
+    private func copyShareLink(for ref: SpaceRef) {
+        let uri = ref.uriString()
+        let link = DriveShareLink.url(for: ref)?.absoluteString ?? uri
+        guard PasteboardHelper.copyString(link) else { return }
         copiedSpaceURI = uri
         copiedSpaceResetToken += 1
     }
 
     private func open(_ uri: String) {
+        guard let ref = DriveShareLink.parseAddressOrLink(uri) else {
+            self.error = "Enter a valid ATProtoDrive share link or at:space/ address."
+            return
+        }
         do {
-            let ref = try SpaceRef(uriString: uri.trimmingCharacters(in: .whitespacesAndNewlines))
             _ = try DriveSpaces(account: account).openShare(ref.uriString())
             self.error = nil
             if session.path?.source != source { session.navigate(to: BrowserPath(source: source)) }
@@ -372,14 +584,25 @@ private struct DriveRememberAddress: View {
 private struct DriveShareMembersView: View {
     let space: SpaceItem
     let account: AccountStore.Account
+    let summary: DriveShareSummary?
+    let onDelete: @MainActor () async -> String?
     @Environment(\.dismiss) private var dismiss
     @State private var members: [SpaceMemberEntry]?
+    @State private var handles: [String: String] = [:]
     @State private var selected: SpaceMemberEntry?
+    @State private var confirmingDelete = false
+    @State private var newReadersInput = ""
+    @State private var suggestions: [DriveRecipientSuggestion] = []
+    @State private var resolution: DriveReaderResolution?
     @State private var busy = false
-    @State private var copiedAddress = false
+    @State private var copiedLink = false
     @State private var copyResetToken = 0
     @State private var problem: String?
     @State private var showTechnicalDetails = false
+
+    private var existingDIDs: Set<String> {
+        Set((members ?? []).map(\.did))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -387,8 +610,17 @@ private struct DriveShareMembersView: View {
                 Image(systemName: "person.2.fill")
                     .font(.title3)
                     .foregroundStyle(DriveTheme.systemAccent)
-                Text("Manage Access")
-                    .font(.title2.bold())
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Manage Copy Access")
+                        .font(.title2.bold())
+                    if let summary {
+                        Text("\(summary.title) · \(summary.metadataLine)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
                 Spacer()
                 if let members {
                     Text("\(members.count) \(members.count == 1 ? "person" : "people")")
@@ -410,6 +642,65 @@ private struct DriveShareMembersView: View {
                     .textSelection(.enabled)
             }
 
+            // Add new read-only readers
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Add Read-Only Readers")
+                    .font(.headline)
+                HStack(spacing: 8) {
+                    TextField("Handles or DIDs, separated by commas", text: $newReadersInput)
+                        .textFieldStyle(.roundedBorder)
+                        .onChange(of: newReadersInput) {
+                            resolution = nil
+                            problem = nil
+                        }
+                        .onSubmit { submitAddReaders() }
+                        .disabled(busy)
+                    Button(resolution?.isValid == true ? "Add Readers" : "Check") {
+                        submitAddReaders()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(busy || newReadersInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if !suggestions.isEmpty, resolution == nil {
+                    DriveRecipientSuggestionsView(suggestions: suggestions) { suggestion in
+                        newReadersInput = DriveRecipientAutocomplete.applying(suggestion, to: newReadersInput)
+                        suggestions = []
+                    }
+                }
+                if let resolution {
+                    if !resolution.isValid {
+                        DriveReaderIssuesView(resolution: resolution)
+                    } else if let readers = resolution.readers {
+                        DriveReaderList(readers: readers)
+                    }
+                }
+            }
+            .task(id: "\(newReadersInput)|\(existingDIDs.count)") {
+                let query = newReadersInput
+                guard resolution == nil else {
+                    suggestions = []
+                    return
+                }
+                let active = DriveRecipientAutocomplete.activeQuery(in: query).query
+                if active.count >= 2 {
+                    do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
+                }
+                guard !Task.isCancelled else { return }
+                let found = await DriveRecipientAutocomplete.suggest(
+                    for: query,
+                    accountDID: account.id,
+                    excludedDIDs: existingDIDs,
+                    limit: 5,
+                    resolveHandle: { handle in
+                        try await account.client.resolveHandleToDID(handle: handle)
+                    }
+                )
+                guard !Task.isCancelled, query == newReadersInput else { return }
+                suggestions = found
+            }
+
+            Divider()
+
             if let members {
                 if members.isEmpty {
                     ContentUnavailableView(
@@ -417,24 +708,36 @@ private struct DriveShareMembersView: View {
                         systemImage: "person.slash",
                         description: Text("Only your account currently has access to this shared copy.")
                     )
-                    .frame(height: 150)
+                    .frame(height: 140)
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 0) {
                             ForEach(Array(members.enumerated()), id: \.element.id) { index, member in
+                                let handle = handles[member.did]
                                 if index > 0 {
                                     Divider()
                                 }
                                 HStack(spacing: 10) {
                                     VStack(alignment: .leading, spacing: 3) {
-                                        Text(member.did == account.id && !account.handle.isEmpty ? account.handle : "Shared recipient")
-                                            .fontWeight(.medium)
-                                        Text(member.did)
-                                            .font(.system(.caption, design: .monospaced))
-                                            .foregroundStyle(.tertiary)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                            .textSelection(.enabled)
+                                        if let handle {
+                                            Text("@\(handle)")
+                                                .fontWeight(.medium)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                                .textSelection(.enabled)
+                                            Text(member.did)
+                                                .font(.system(.caption, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                                .textSelection(.enabled)
+                                        } else {
+                                            Text(member.did)
+                                                .font(.system(.callout, design: .monospaced))
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                                .textSelection(.enabled)
+                                        }
                                         memberPermissionBadge(member)
                                     }
                                     Spacer()
@@ -448,7 +751,7 @@ private struct DriveShareMembersView: View {
                             }
                         }
                     }
-                    .frame(height: min(CGFloat(members.count) * 64 + 8, 190))
+                    .frame(height: min(CGFloat(members.count) * 66 + 8, 190))
                     .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
                     .overlay(RoundedRectangle(cornerRadius: DriveTheme.Radius.card).strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1))
                 }
@@ -479,23 +782,27 @@ private struct DriveShareMembersView: View {
 
             HStack(spacing: 8) {
                 Button(
-                    copiedAddress ? "Copied" : "Copy Share Link",
-                    systemImage: copiedAddress ? "checkmark" : "doc.on.doc"
+                    copiedLink ? "Copied" : "Copy Share Link",
+                    systemImage: copiedLink ? "checkmark" : "link"
                 ) {
-                    guard PasteboardHelper.copyString(space.ref.uriString()) else { return }
-                    copiedAddress = true
+                    let link = DriveShareLink.url(for: space.ref)?.absoluteString ?? space.ref.uriString()
+                    guard PasteboardHelper.copyString(link) else { return }
+                    copiedLink = true
                     copyResetToken += 1
                 }
-                .foregroundStyle(copiedAddress ? DriveTheme.encryptedGreen : .primary)
+                .foregroundStyle(copiedLink ? DriveTheme.encryptedGreen : .primary)
                 .task(id: copyResetToken) {
                     guard copyResetToken > 0 else { return }
                     try? await Task.sleep(for: .seconds(1.8))
                     if !Task.isCancelled {
-                        copiedAddress = false
+                        copiedLink = false
                     }
                 }
 
                 Button("Refresh", systemImage: "arrow.clockwise") { Task { await refresh() } }
+                    .disabled(busy)
+
+                Button("Delete Copy…", role: .destructive) { confirmingDelete = true }
                     .disabled(busy)
                 if busy { ProgressView().controlSize(.small) }
                 Spacer()
@@ -506,7 +813,7 @@ private struct DriveShareMembersView: View {
             }
         }
         .padding(24)
-        .frame(width: 520)
+        .frame(width: 560)
         .background(DriveTheme.workspaceCanvas)
         .interactiveDismissDisabled(busy)
         .task { await refresh() }
@@ -515,7 +822,25 @@ private struct DriveShareMembersView: View {
             Button("Remove Access", role: .destructive) { Task { await refresh(removing: member.did) } }
             Button("Cancel", role: .cancel) {}
         } message: { member in
-            Text("Remove \(member.did) from this shared copy. Your own files stay in place.")
+            let label = handles[member.did].map { "@\($0) (\(member.did))" } ?? member.did
+            Text("Remove \(label) from this shared copy. Your own files stay in place.")
+        }
+        .alert("Delete this shared copy?", isPresented: $confirmingDelete) {
+            Button("Delete Copy", role: .destructive) {
+                Task {
+                    busy = true
+                    let failure = await onDelete()
+                    busy = false
+                    if let failure {
+                        problem = failure
+                    } else {
+                        dismiss()
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Deleting this shared copy removes it from your server and ends access for all readers. Your original files and any local copies already saved by readers remain unaffected.")
         }
     }
 
@@ -535,6 +860,53 @@ private struct DriveShareMembersView: View {
             .background(tint.opacity(0.13), in: Capsule())
     }
 
+    private func submitAddReaders() {
+        let input = newReadersInput
+        if let readers = resolution?.readers {
+            Task { await add(readers) }
+        } else {
+            Task { await checkNewReaders(input) }
+        }
+    }
+
+    @MainActor
+    private func checkNewReaders(_ input: String) async {
+        guard !busy else { return }
+        busy = true
+        problem = nil
+        suggestions = []
+        defer { busy = false }
+        do {
+            let service = DriveSpaces(account: account)
+            let checked = try await service.resolveReadersDetailed(input, existingDIDs: existingDIDs)
+            guard input == newReadersInput else { return }
+            resolution = checked
+        } catch is CancellationError {
+        } catch {
+            problem = DriveBrowser.describe(error)
+        }
+    }
+
+    @MainActor
+    private func add(_ readers: DriveReaders) async {
+        guard !busy else { return }
+        busy = true
+        problem = nil
+        defer { busy = false }
+        do {
+            let updated = try await DriveSpaces(account: account).addReaders(readers, to: space.ref)
+            DriveRecentContactsStore.record(readers: readers.people, for: account.id)
+            members = updated
+            newReadersInput = ""
+            resolution = nil
+            suggestions = []
+            await resolveMemberHandles(updated)
+        } catch is CancellationError {
+        } catch {
+            problem = "Could not confirm updated access. Refresh to check the server. " + DriveBrowser.describe(error)
+        }
+    }
+
     @MainActor private func refresh(removing id: String? = nil) async {
         guard !busy else { return }
         busy = true
@@ -542,12 +914,23 @@ private struct DriveShareMembersView: View {
         defer { busy = false }
         do {
             let access = try DriveSpaces(account: account).access(to: space.ref)
-            if let id { members = try await access.revoke(id) }
-            else { members = try await access.members() }
+            let updated: [SpaceMemberEntry]
+            if let id { updated = try await access.revoke(id) }
+            else { updated = try await access.members() }
+            members = updated
+            await resolveMemberHandles(updated)
         } catch is CancellationError {}
         catch {
             members = nil
             problem = "Could not confirm current access. Refresh to check the server. " + DriveBrowser.describe(error)
+        }
+    }
+
+    @MainActor
+    private func resolveMemberHandles(_ list: [SpaceMemberEntry]) async {
+        let resolved = await DriveHandleResolver.shared.resolveHandles(for: list.map(\.did))
+        for (did, handle) in resolved {
+            handles[did] = handle
         }
     }
 }

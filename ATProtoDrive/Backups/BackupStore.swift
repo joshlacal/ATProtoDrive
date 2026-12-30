@@ -393,7 +393,8 @@ public final class BackupStore {
     public func exportSelectedRecords(
         _ records: [BackupRecordEntry],
         from package: BackupPackageSummary,
-        to destinationURL: URL
+        to destinationURL: URL,
+        precomputedBlobsByCID: [String: [BackupReferencedBlob]] = [:]
     ) async throws -> BackupSelectiveExportSummary {
         let service = self.service
         let packageURL = package.packageURL
@@ -401,7 +402,8 @@ public final class BackupStore {
             try service.exportSelectedRecords(
                 records,
                 from: packageURL,
-                to: destinationURL
+                to: destinationURL,
+                precomputedBlobsByCID: precomputedBlobsByCID
             )
         }
     }
@@ -410,7 +412,8 @@ public final class BackupStore {
     @discardableResult
     public func exportSelectedRecordsToFolder(
         _ records: [BackupRecordEntry],
-        from package: BackupPackageSummary
+        from package: BackupPackageSummary,
+        precomputedBlobsByCID: [String: [BackupReferencedBlob]] = [:]
     ) async throws -> BackupSelectiveExportSummary? {
         guard !records.isEmpty else {
             throw BackupError.exportFailed("Select at least one record to export.")
@@ -426,7 +429,12 @@ public final class BackupStore {
         guard savePanel.runModal() == .OK, let targetURL = savePanel.url else {
             return nil
         }
-        return try await exportSelectedRecords(records, from: package, to: targetURL)
+        return try await exportSelectedRecords(
+            records,
+            from: package,
+            to: targetURL,
+            precomputedBlobsByCID: precomputedBlobsByCID
+        )
     }
 
     /// Creates an AppKit `NSFilePromiseProvider` for Finder drag-out of selected records.
