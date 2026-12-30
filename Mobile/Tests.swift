@@ -137,6 +137,63 @@ extension MobileFilesTests {
         #expect(decoded == data)
     }
 
+    @Test func cachedPersonalFileRequiresCurrentUnlockAndRegistration() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let domain = DriveDomainDescriptor.domainRawID(forAccountDID: did)
+        let config = DriveSharedConfigStore(root: dir.root)
+        let record = DrivePersistedAccountRecord(id: did, handle: "one.test", authMode: "cab")
+        try await config.saveAccounts([record])
+        try await config.saveConfig(DriveFinderConfig(enabledAccountDIDs: [did]))
+        let vault = InMemoryDriveVaultKeyStore()
+        let uri = try DriveLocator.v3Space(did).uriString()
+        try vault.setVaultState(.encrypted, for: uri)
+        try vault.setRecoveryCode("synthetic", for: uri)
+
+        let text = "Offline synthetic document"
+        let remote = dir.disk
+        let uuid = UUID()
+        let bytes = Data(text.utf8)
+        let block = try await remote.store(bytes)
+        var catalog = DriveCatalog()
+        try catalog.insert(DriveItem(id: uuid, parent: nil, name: "example.txt", kind: .file,
+            versions: [DriveVersion(size: Int64(bytes.count), blocks: [block])]))
+        _ = try await remote.save(catalog)
+        let item = NSFileProviderItemIdentifier(rawValue: uuid.uuidString.lowercased())
+        let replica = DriveReplica(root: dir.root, account: did)
+        _ = try await replica.sync(with: remote, owner: did, enable: true, downloadAllBlocks: true)
+        let engine = DriveFileProviderEngine(
+            domainID: domain, displayName: "Offline",
+            backend: .cloud(accountDID: did, replica: replica, remoteProvider: {
+                Issue.record("Fully cached materialization should work without the network")
+                throw DriveError.offline
+            }, remoteLockURL: dir.root.appendingPathComponent("auth.lock")),
+            stateStore: DriveDomainStateStore(domainID: domain, root: dir.root), configStore: config, vaultStore: vault)
+
+        let folder = dir.root.appendingPathComponent("copies")
+        let copy = try await engine.fetchContents(for: item, destinationDirectory: folder)
+        #expect(try Data(contentsOf: copy.url) == Data(text.utf8))
+        let attributes = try FileManager.default.attributesOfItem(atPath: copy.url.path)
+        #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+        #if !targetEnvironment(simulator)
+        #expect(attributes[.protectionKey] as? FileProtectionType == .complete)
+        #endif
+
+        try vault.removeRecoveryCode(for: uri)
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await engine.fetchContents(for: item, destinationDirectory: folder)
+        }
+        try vault.setRecoveryCode("synthetic", for: uri)
+        _ = try await engine.item(for: item)
+        try await config.saveAccounts([])
+        await #expect(throws: NSFileProviderError.self) {
+            _ = try await engine.fetchContents(for: item, destinationDirectory: folder)
+        }
+        // The system owns the first copy. Revoking provider access cannot retract it.
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == [copy.url.lastPathComponent])
+        #expect(try Data(contentsOf: copy.url) == Data(text.utf8))
+    }
+
     @Test func missingIdentityBlocksEvenCachedRoot() async throws {
         let dir = try DriveTestDirectory()
         defer { dir.cleanUp() }
