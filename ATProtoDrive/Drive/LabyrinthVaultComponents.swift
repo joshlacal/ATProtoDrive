@@ -107,6 +107,7 @@ enum DriveRecoveryAuthGate {
     }
 
     static func revealSecret(
+        isolation: isolated (any Actor)? = #isolation,
         using authenticator: any DeviceOwnerAuthenticating,
         reason: String = "reveal your Labyrinth recovery code",
         fetchSecret: () async throws -> String?

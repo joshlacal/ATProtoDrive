@@ -182,16 +182,16 @@ struct LabyrinthVaultCeremonyTests {
     }
 
     @Test func deviceOwnerAuthGateKeepsSecretHiddenOnCancelAndFailure() async throws {
-        var fetchCount = 0
+        let fetchCount = OSAllocatedUnfairLock(initialState: 0)
 
         let cancelledOutcome = try await DriveRecoveryAuthGate.revealSecret(
             using: StubDeviceOwnerAuthenticator(result: .cancelled),
             fetchSecret: {
-                fetchCount += 1
+                fetchCount.withLock { $0 += 1 }
                 return Self.sampleSpaceGroupedCode
             }
         )
-        #expect(fetchCount == 0)
+        #expect(fetchCount.withLock { $0 } == 0)
         if case .denied(let message) = cancelledOutcome {
             #expect(message.contains("cancelled"))
         } else {
@@ -201,11 +201,11 @@ struct LabyrinthVaultCeremonyTests {
         let failedOutcome = try await DriveRecoveryAuthGate.revealSecret(
             using: StubDeviceOwnerAuthenticator(result: .failed("Biometry unavailable")),
             fetchSecret: {
-                fetchCount += 1
+                fetchCount.withLock { $0 += 1 }
                 return Self.sampleSpaceGroupedCode
             }
         )
-        #expect(fetchCount == 0)
+        #expect(fetchCount.withLock { $0 } == 0)
         if case .denied(let message) = failedOutcome {
             #expect(message.contains("Biometry unavailable"))
         } else {
@@ -224,16 +224,16 @@ struct LabyrinthVaultCeremonyTests {
     }
 
     @Test func deviceOwnerAuthGateRevealsSecretAndAuthorizesActionOnSuccess() async throws {
-        var fetchCount = 0
+        let fetchCount = OSAllocatedUnfairLock(initialState: 0)
 
         let revealed = try await DriveRecoveryAuthGate.revealSecret(
             using: StubDeviceOwnerAuthenticator(result: .authenticated(.touchID)),
             fetchSecret: {
-                fetchCount += 1
+                fetchCount.withLock { $0 += 1 }
                 return Self.sampleSpaceGroupedCode
             }
         )
-        #expect(fetchCount == 1)
+        #expect(fetchCount.withLock { $0 } == 1)
         #expect(revealed == .revealed(code: Self.sampleSpaceGroupedCode, method: .touchID))
 
         let authorized = await DriveRecoveryAuthGate.authorizeAction(
