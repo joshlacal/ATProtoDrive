@@ -354,7 +354,7 @@ struct DriveEncryptedSpaceTests {
         // The connection drops after vault/self is stored and before the encrypted revision.
         await server.refuseCreates(in: SpaceDriveStorage.revisionCollection)
         await #expect(throws: (any Error).self) { _ = try await storage.upgradeToEncrypted(recoveryCode: code) }
-        #expect(await server.getVault() != nil)
+        #expect(try await server.getVault() != nil)
         await server.refuseCreates(in: nil)
 
         let resumed = try await server.makeStorage(vaultStore: store).load()
