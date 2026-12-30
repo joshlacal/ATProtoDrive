@@ -222,11 +222,11 @@ sign_and_verify_macos_binary() {
   local details
   details="$(codesign -dvv "$binary" 2>&1)"
   echo "$details"
-  if ! printf '%s\n' "$details" | grep -q "runtime"; then
+  if ! grep -q "runtime" <<< "$details"; then
     echo "error: Hardened Runtime flag missing on $binary" >&2
     exit 1
   fi
-  if ! printf '%s\n' "$details" | grep -q "Timestamp="; then
+  if ! grep -q "Timestamp=" <<< "$details"; then
     echo "error: secure timestamp missing on $binary" >&2
     exit 1
   fi

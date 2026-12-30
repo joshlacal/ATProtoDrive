@@ -299,15 +299,15 @@ verify_bundle_signature() {
   local details
   details="$(codesign -dvv "$bundle_path" 2>&1)"
   echo "$details"
-  if ! printf '%s\n' "$details" | grep -q "Developer ID Application"; then
+  if ! grep -q "Developer ID Application" <<< "$details"; then
     echo "error: $label is not signed with Developer ID Application" >&2
     exit 1
   fi
-  if ! printf '%s\n' "$details" | grep -q "runtime"; then
+  if ! grep -q "runtime" <<< "$details"; then
     echo "error: Hardened Runtime is not enabled on $label" >&2
     exit 1
   fi
-  if ! printf '%s\n' "$details" | grep -q "Timestamp="; then
+  if ! grep -q "Timestamp=" <<< "$details"; then
     echo "error: secure timestamp is missing on $label" >&2
     exit 1
   fi
