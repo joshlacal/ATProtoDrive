@@ -739,6 +739,41 @@ struct DriveReplicaTests {
         #expect(snapshot.status.catalogLevelConflict == false)
         #expect(snapshot.status.hasConflicts == false)
     }
+
+    @Test func guardedSetCatalogLevelConflictDoesNotClobberNewerSync() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let account = "did:plc:guardedretry-\(UUID().uuidString.lowercased())"
+        let server = DriveTestSpace().drive()
+        _ = try await DriveFiles.text("initial", named: "Guarded.txt", parent: nil, catalog: DriveCatalog(), storage: server)
+
+        let replica = DriveReplica(root: folder.root, account: account)
+        _ = try await replica.sync(with: server, owner: account, enable: true)
+        let beforeState = try #require(try await replica.readState())
+
+        // A newer sync completes before a delayed retry runs.
+        try await Task.sleep(for: .milliseconds(5))
+        let newer = try await replica.sync(with: server, owner: account)
+        #expect(newer.status.catalogLevelConflict == false)
+
+        let skipped = try #require(try await replica.setCatalogLevelConflict(
+            true,
+            onlyIfLastSyncEquals: beforeState.snapshot.status.lastSync,
+            onlyIfBaseRevisionEquals: beforeState.baseRevision
+        ))
+        #expect(skipped.status.catalogLevelConflict == false)
+        #expect(try await replica.snapshot()?.status.catalogLevelConflict == false)
+
+        // When the baseline still matches, the guarded write persists normally.
+        let currentState = try #require(try await replica.readState())
+        let applied = try #require(try await replica.setCatalogLevelConflict(
+            true,
+            onlyIfLastSyncEquals: currentState.snapshot.status.lastSync,
+            onlyIfBaseRevisionEquals: currentState.baseRevision
+        ))
+        #expect(applied.status.catalogLevelConflict == true)
+        #expect(try await replica.snapshot()?.status.catalogLevelConflict == true)
+    }
 }
 
 private actor AsyncSignal {

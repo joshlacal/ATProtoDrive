@@ -392,6 +392,7 @@ final class DriveBrowser {
     var isFinderMounted: (@MainActor () -> Bool)?
     var onUnmountFromFinder: (@MainActor () async throws -> Void)?
     var onOpenFolder: (@MainActor (_ folder: DriveItem) -> Void)?
+    @ObservationIgnored var conflictPersistenceLockTimeout: Duration = .seconds(5)
 
     var isMountedInFinder: Bool {
         if let isFinderMounted {
@@ -2024,43 +2025,15 @@ final class DriveBrowser {
     }
 
     private func syncFinderConflictState(owner: String, snapshot: DriveReplica.Snapshot) async {
-        let domainID = teamDrive.map { DriveDomainDescriptor.domainRawID(forTeamSpaceURI: $0.spaceURI) }
-            ?? DriveDomainDescriptor.domainRawID(forAccountDID: owner)
-        let stateStore = DriveDomainStateStore(domainID: domainID, root: syncStateRoot)
-        let conflictIDs = snapshot.status.catalogConflictIDs(in: snapshot.catalog)
-        _ = try? await stateStore.setConflicts(
-            itemIDs: conflictIDs,
-            catalogLevel: snapshot.status.catalogLevelConflict
+        let domainID = DriveConflictStateReconciler.domainID(
+            owner: owner,
+            teamSpaceURI: teamDrive?.spaceURI
         )
-        let configStore = DriveSharedConfigStore(root: syncStateRoot)
-        _ = try? configStore.updateExistingStatus(for: domainID) { existing in
-            let pendingCount: Int
-            if snapshot.status.hasConflicts {
-                pendingCount = snapshot.status.conflicts.isEmpty
-                    ? (snapshot.status.pending ? max(1, existing.pendingChangesCount) : existing.pendingChangesCount)
-                    : snapshot.status.conflicts.count
-            } else {
-                pendingCount = 0
-            }
-            let transferItems = snapshot.status.hasConflicts
-                ? existing.transferItems
-                : existing.transferItems.filter { $0.state == .synced }
-            return DriveDomainSyncStatus(
-                domainID: existing.domainID,
-                accountDID: existing.accountDID,
-                displayName: existing.displayName,
-                state: snapshot.status.hasConflicts ? .conflict : .upToDate,
-                lastCheckedAt: Date(),
-                lastSyncedAt: snapshot.status.lastSync,
-                pendingChangesCount: pendingCount,
-                remoteRevision: existing.remoteRevision,
-                localGeneration: snapshot.catalog.revision,
-                lastError: snapshot.status.hasConflicts ? DriveError.offlineConflict.localizedDescription : nil,
-                resumesAt: existing.resumesAt,
-                updatedAt: Date(),
-                transferItems: transferItems
-            )
-        }
+        _ = await DriveConflictStateReconciler.syncFinderState(
+            domainID: domainID,
+            syncStateRoot: syncStateRoot,
+            snapshot: snapshot
+        )
     }
 
     func sync(enable: Bool = false, preserve: Bool = false) {
@@ -2119,24 +2092,40 @@ final class DriveBrowser {
                         : "Synced unaffected files. \(count) conflicts need your review."
                 }
             } catch DriveError.offlineConflict {
-                let persisted = try? await replica.setCatalogLevelConflict(true, waitForLock: .seconds(5))
+                let domainID = DriveConflictStateReconciler.domainID(
+                    owner: owner,
+                    teamSpaceURI: self.teamDrive?.spaceURI
+                )
+                let outcome = await DriveConflictStateReconciler.recordOfflineConflict(
+                    replica: replica,
+                    domainID: domainID,
+                    syncStateRoot: self.syncStateRoot,
+                    waitForLock: self.conflictPersistenceLockTimeout,
+                    onRetryComplete: { [weak self] retried in
+                        guard let retried else { return }
+                        await MainActor.run { [weak self] in
+                            guard let self else { return }
+                            self.offlineStatus = retried.status
+                            self.offlineConflicts = retried.status.conflicts
+                            self.catalogLevelOfflineConflict = retried.status.catalogLevelConflict
+                        }
+                    }
+                )
                 await self.showOfflineCopy()
                 self.catalogLevelOfflineConflict = true
-                let conflictSnapshot: DriveReplica.Snapshot?
-                if let persisted {
-                    conflictSnapshot = persisted
-                } else {
-                    conflictSnapshot = try? await replica.snapshot()
-                }
-                if let conflictSnapshot {
-                    await self.syncFinderConflictState(owner: owner, snapshot: conflictSnapshot)
-                }
                 if let teamDrive = self.teamDrive {
                     self.onTeamLocalChange?(teamDrive.spaceURI)
                 } else {
                     self.onLocalChange?(self.account?.id)
                 }
-                throw DriveError.offlineConflict
+                if !outcome.replicaPersisted, let detail = outcome.persistenceErrorDescription {
+                    self.recordError(
+                        "\(Self.describe(DriveError.offlineConflict)) Could not save offline conflict state yet (\(detail)); retrying automatically when the lock is released.",
+                        in: .workspace
+                    )
+                } else {
+                    throw DriveError.offlineConflict
+                }
             } catch DriveError.rolledBack where self.canRepair {
                 self.rolledBack = true
             } catch DriveError.vaultLocked {

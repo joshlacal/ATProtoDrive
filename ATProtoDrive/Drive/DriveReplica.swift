@@ -319,11 +319,24 @@ actor DriveReplica: DriveBlockStorage {
 
     /// Persists or clears the catalog-level conflict flag in replica metadata so
     /// Finder extensions, background sync, and the main app share the same conflict state.
+    /// When `onlyIfLastSyncEquals` or `onlyIfBaseRevisionEquals` is supplied, the write is
+    /// skipped if a newer sync has already superseded that baseline.
     @discardableResult
-    func setCatalogLevelConflict(_ active: Bool, waitForLock: Duration? = .seconds(5)) async throws -> Snapshot? {
+    func setCatalogLevelConflict(
+        _ active: Bool,
+        waitForLock: Duration? = .seconds(5),
+        onlyIfLastSyncEquals expectedLastSync: Date? = nil,
+        onlyIfBaseRevisionEquals expectedBaseRevision: Int? = nil
+    ) async throws -> Snapshot? {
         let fd = try await lock(wait: waitForLock)
         defer { close(fd) }
         guard let current = try state() else { return nil }
+        if let expectedLastSync, current.lastSync != expectedLastSync {
+            return current.snapshot
+        }
+        if let expectedBaseRevision, current.base.revision != expectedBaseRevision {
+            return current.snapshot
+        }
         let nextValue: Bool? = active ? true : nil
         guard current.catalogLevelConflict != nextValue else { return current.snapshot }
         let updated = State(

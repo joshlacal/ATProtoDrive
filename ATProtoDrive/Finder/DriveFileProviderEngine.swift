@@ -2496,7 +2496,18 @@ actor DriveFileProviderEngine {
                     )
                 }
                 lastRemoteCheckAt = Date()
-                let updatedSnap = try? await replica.setCatalogLevelConflict(true, waitForLock: .seconds(5))
+                var updatedSnap: DriveReplica.Snapshot?
+                do {
+                    updatedSnap = try await replica.setCatalogLevelConflict(true, waitForLock: .seconds(5))
+                } catch {
+                    DriveConflictStateReconciler.scheduleSafeCatalogConflictRetry(
+                        replica: replica,
+                        domainID: domainID,
+                        syncStateRoot: configStore.root,
+                        expectedLastSync: beforeSnap?.status.lastSync,
+                        expectedBaseRevision: beforeBaseRev
+                    )
+                }
                 let conflictSnap = updatedSnap ?? beforeSnap
                 let conflictIDs = conflictSnap.map { $0.status.catalogConflictIDs(in: $0.catalog) } ?? []
                 let conflictsChanged = (try? await stateStore.setConflicts(
