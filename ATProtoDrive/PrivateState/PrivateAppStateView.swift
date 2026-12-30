@@ -6,16 +6,33 @@
 import AppKit
 import SwiftUI
 
+@MainActor @Observable
+private final class PrivateAppStateFind {
+    private(set) var request = 0
+    @ObservationIgnored lazy var action = BrowserFocusSearchAction { [weak self] in
+        self?.request &+= 1
+    }
+}
+
 public struct PrivateAppStateView: View {
     public let accountDID: String
     public let refreshToken: Int
 
     @Environment(AccountStore.self) private var accountStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var model: PrivateAppStateModel
+    @State private var find = PrivateAppStateFind()
     @State private var showRawJSON = false
     @State private var searchQuery = ""
     @State private var copiedJSON = false
+    @State private var copyResetTask: Task<Void, Never>?
+    @State private var expandedItemIDs = Set<String>()
     @FocusState private var isSearchFocused: Bool
+
+    #if DEBUG
+    private let previewResultOverride: PrivateAppStateResult?
+    private let previewCheckedAtOverride: Date?
+    #endif
 
     public init(
         accountDID: String,
@@ -25,36 +42,108 @@ public struct PrivateAppStateView: View {
         self.accountDID = accountDID
         self.refreshToken = refreshToken
         self._model = State(initialValue: PrivateAppStateModel(service: service))
+        #if DEBUG
+        self.previewResultOverride = nil
+        self.previewCheckedAtOverride = nil
+        #endif
     }
+
+    #if DEBUG
+    init(
+        accountDID: String,
+        previewResult: PrivateAppStateResult,
+        checkedAt: Date = Date(),
+        initialSearch: String = "",
+        initialShowRawJSON: Bool = false,
+        initialExpandedIDs: Set<String> = []
+    ) {
+        self.accountDID = accountDID
+        self.refreshToken = 0
+        self._model = State(initialValue: PrivateAppStateModel())
+        self.previewResultOverride = previewResult
+        self.previewCheckedAtOverride = checkedAt
+        _searchQuery = State(initialValue: initialSearch)
+        _showRawJSON = State(initialValue: initialShowRawJSON)
+        _expandedItemIDs = State(initialValue: initialExpandedIDs)
+    }
+    #endif
 
     public var body: some View {
         Group {
-            if let account = accountStore.account(for: accountDID) {
-                let result = model.result(for: account.id)
-                let isLoading = model.isLoading(for: account.id)
-
+            #if DEBUG
+            if let previewResultOverride {
                 VStack(spacing: 0) {
-                    providerToolbar(account: account, result: result, isLoading: isLoading)
+                    providerToolbar(
+                        checkedAt: previewCheckedAtOverride,
+                        result: previewResultOverride,
+                        isLoading: false,
+                        onRefresh: {}
+                    )
                     Divider()
-                    contentArea(account: account, result: result, isLoading: isLoading)
+                    contentArea(
+                        result: previewResultOverride,
+                        isLoading: false,
+                        onRefresh: {}
+                    )
                 }
-                .background(Color(NSColor.windowBackgroundColor))
+                .background(DriveTheme.workspaceCanvas)
                 .navigationTitle("Private App State")
-                .task(id: "\(account.id)-\(refreshToken)") {
-                    await model.load(account: account)
-                }
-                .onChange(of: accountDID) { _, _ in
-                    copiedJSON = false
-                    searchQuery = ""
-                }
             } else {
-                ContentUnavailableView(
-                    "Account Disconnected",
-                    systemImage: "person.crop.circle.badge.exclamationmark",
-                    description: Text("This account is no longer connected to ATProtoDrive.")
-                )
-                .navigationTitle("Private App State")
+                liveBody
             }
+            #else
+            liveBody
+            #endif
+        }
+        .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
+        }
+    }
+
+    @ViewBuilder
+    private var liveBody: some View {
+        if let account = accountStore.account(for: accountDID) {
+            let result = model.result(for: account.id)
+            let isLoading = model.isLoading(for: account.id)
+
+            VStack(spacing: 0) {
+                providerToolbar(
+                    checkedAt: model.checkedAt(for: account.id),
+                    result: result,
+                    isLoading: isLoading,
+                    onRefresh: {
+                        Task { await model.load(account: account) }
+                    }
+                )
+                Divider()
+                contentArea(
+                    result: result,
+                    isLoading: isLoading,
+                    onRefresh: {
+                        Task { await model.load(account: account) }
+                    }
+                )
+            }
+            .background(DriveTheme.workspaceCanvas)
+            .navigationTitle("Private App State")
+            .task(id: "\(account.id)-\(refreshToken)") {
+                await model.load(account: account)
+            }
+            .onChange(of: accountDID) { _, _ in
+                copiedJSON = false
+                copyResetTask?.cancel()
+                searchQuery = ""
+                expandedItemIDs = []
+            }
+        } else {
+            ContentUnavailableView(
+                "Account Disconnected",
+                systemImage: "person.crop.circle.badge.exclamationmark",
+                description: Text("This account is no longer connected to ATProtoDrive.")
+            )
+            .background(DriveTheme.workspaceCanvas)
+            .navigationTitle("Private App State")
         }
     }
 
@@ -62,28 +151,43 @@ public struct PrivateAppStateView: View {
 
     @ViewBuilder
     private func providerToolbar(
-        account: AccountStore.Account,
+        checkedAt: Date?,
         result: PrivateAppStateResult?,
-        isLoading: Bool
+        isLoading: Bool,
+        onRefresh: @escaping () -> Void
     ) -> some View {
         HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "lock.shield.fill")
+                .font(.title3)
+                .foregroundStyle(DriveTheme.vaultIndigoGradient)
+                .accessibilityHidden(true)
+
             VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                HStack(alignment: .center, spacing: 8) {
                     Text(PrivateAppStateService.providerTitle)
                         .font(.headline)
+
                     Text("Read Only")
-                        .font(.caption)
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(DriveTheme.elevatedControlFill, in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                        )
                 }
 
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Text(PrivateAppStateService.providerID)
                         .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
 
-                    if let checkedAt = model.checkedAt(for: account.id) {
-                        Text("· Checked \(checkedAt.formatted(date: .omitted, time: .shortened))")
+                    if let checkedAt {
+                        Text("·").foregroundStyle(.tertiary)
+                        Text("Checked \(checkedAt.formatted(date: .omitted, time: .shortened))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
@@ -103,13 +207,15 @@ public struct PrivateAppStateView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 168)
+                .frame(width: 172)
 
                 Button {
                     copyToClipboard(rawJSON)
                     copiedJSON = true
-                    Task {
-                        try? await Task.sleep(for: .seconds(1.5))
+                    copyResetTask?.cancel()
+                    copyResetTask = Task {
+                        try? await Task.sleep(for: .seconds(1.8))
+                        guard !Task.isCancelled else { return }
                         copiedJSON = false
                     }
                 } label: {
@@ -117,18 +223,14 @@ public struct PrivateAppStateView: View {
                         copiedJSON ? "Copied" : "Copy JSON",
                         systemImage: copiedJSON ? "checkmark" : "doc.on.doc"
                     )
+                    .foregroundStyle(copiedJSON ? DriveTheme.encryptedGreen : DriveTheme.systemAccent)
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.bordered)
                 .controlSize(.small)
-                .foregroundStyle(Color.accentColor)
                 .help("Copy pretty-printed preferences JSON")
             }
 
-            Button {
-                Task {
-                    await model.load(account: account)
-                }
-            } label: {
+            Button(action: onRefresh) {
                 if isLoading {
                     ProgressView()
                         .controlSize(.small)
@@ -138,13 +240,15 @@ public struct PrivateAppStateView: View {
             }
             .buttonStyle(.borderless)
             .controlSize(.small)
-            .foregroundStyle(Color.accentColor)
+            .foregroundStyle(DriveTheme.systemAccent)
             .disabled(isLoading)
             .help("Refresh private app state")
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
         .padding(.vertical, 10)
         .background(.bar)
+        .focusedSceneValue(\.browserFocusSearchAction, find.action)
+        .onChange(of: find.request) { isSearchFocused = true }
     }
 
     private var searchField: some View {
@@ -156,7 +260,7 @@ public struct PrivateAppStateView: View {
 
             TextField("Filter keys or values", text: $searchQuery)
                 .textFieldStyle(.plain)
-                .font(.body)
+                .font(.callout)
                 .focused($isSearchFocused)
                 .accessibilityIdentifier("privateState.search")
                 .onExitCommand {
@@ -176,10 +280,10 @@ public struct PrivateAppStateView: View {
         .padding(.vertical, 5)
         .padding(.horizontal, 9)
         .frame(minWidth: 140, idealWidth: 212, maxWidth: 260)
-        .background(.quaternary.opacity(0.65), in: .capsule)
+        .background(DriveTheme.elevatedControlFill, in: .capsule)
         .overlay(
             Capsule()
-                .strokeBorder(isSearchFocused ? Color.accentColor : .clear, lineWidth: 2)
+                .strokeBorder(isSearchFocused ? DriveTheme.systemAccent : .clear, lineWidth: 2)
         )
     }
 
@@ -187,9 +291,9 @@ public struct PrivateAppStateView: View {
 
     @ViewBuilder
     private func contentArea(
-        account: AccountStore.Account,
         result: PrivateAppStateResult?,
-        isLoading: Bool
+        isLoading: Bool,
+        onRefresh: @escaping () -> Void
     ) -> some View {
         switch result {
         case nil:
@@ -197,20 +301,18 @@ public struct PrivateAppStateView: View {
                 VStack(spacing: 10) {
                     ProgressView()
                     Text("Loading Bluesky preferences…")
-                        .font(.subheadline)
+                        .font(.callout)
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ContentUnavailableView {
-                    Label("Private App State", systemImage: "lock")
+                    Label("Private App State", systemImage: "lock.shield")
                 } description: {
                     Text("Inspect read-only Bluesky preferences stored for this account.")
                 } actions: {
-                    Button("Load Preferences") {
-                        Task { await model.load(account: account) }
-                    }
-                    .buttonStyle(.borderedProminent)
+                    Button("Load Preferences", action: onRefresh)
+                        .buttonStyle(.borderedProminent)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -223,48 +325,127 @@ public struct PrivateAppStateView: View {
             }
 
         case .unsupported(let reason):
-            ContentUnavailableView {
-                Label("Not Supported on This Server", systemImage: "lock.slash")
-            } description: {
-                VStack(spacing: 8) {
-                    Text(reason)
-                    Text("Private App State reads are strictly read-only and authenticated against your account’s server. ATProtoDrive never falls back to unauthenticated public endpoints.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: 460)
-            } actions: {
-                Button("Check Again") {
-                    Task { await model.load(account: account) }
-                }
-                .buttonStyle(.bordered)
-                .disabled(isLoading)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            unsupportedServerPanel(reason: reason, isLoading: isLoading, onRefresh: onRefresh)
 
         case .failed(let message):
-            ContentUnavailableView {
-                Label("Couldn’t Load Private App State", systemImage: "exclamationmark.triangle.fill")
-            } description: {
-                Text(message)
-                    .frame(maxWidth: 460)
-            } actions: {
-                Button("Retry") {
-                    Task { await model.load(account: account) }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(isLoading)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            failedLoadPanel(message: message, isLoading: isLoading, onRetry: onRefresh)
         }
     }
 
-    // MARK: - Flat Hairline Structured List
+    private func unsupportedServerPanel(
+        reason: String,
+        isLoading: Bool,
+        onRefresh: @escaping () -> Void
+    ) -> some View {
+        VStack(spacing: 16) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 14)
+                    .fill(DriveTheme.conflictAmber.opacity(0.12))
+                    .frame(width: 56, height: 56)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14)
+                            .strokeBorder(DriveTheme.conflictAmber.opacity(0.32), lineWidth: 1)
+                    )
+                Image(systemName: "lock.slash.fill")
+                    .font(.title.weight(.semibold))
+                    .foregroundStyle(DriveTheme.conflictAmber)
+            }
+            .accessibilityHidden(true)
+
+            VStack(spacing: 6) {
+                Text("Not Supported on This Server")
+                    .font(.title2.bold())
+                Text(PrivateAppStateService.providerID)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(DriveTheme.elevatedControlFill, in: Capsule())
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(reason)
+                    .font(.callout)
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Divider()
+                Label(
+                    "Strictly read-only and authenticated against your account’s server. ATProtoDrive never falls back to unauthenticated public endpoints.",
+                    systemImage: "checkmark.shield"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(14)
+            .frame(maxWidth: 460, alignment: .leading)
+            .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+            .overlay(
+                RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                    .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+            )
+
+            Button("Check Again", action: onRefresh)
+                .buttonStyle(.bordered)
+                .disabled(isLoading)
+        }
+        .padding(28)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func failedLoadPanel(
+        message: String,
+        isLoading: Bool,
+        onRetry: @escaping () -> Void
+    ) -> some View {
+        VStack(spacing: 16) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 14)
+                    .fill(DriveTheme.destructiveRed.opacity(0.12))
+                    .frame(width: 56, height: 56)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14)
+                            .strokeBorder(DriveTheme.destructiveRed.opacity(0.32), lineWidth: 1)
+                    )
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.title.weight(.semibold))
+                    .foregroundStyle(DriveTheme.destructiveRed)
+            }
+            .accessibilityHidden(true)
+
+            Text("Couldn’t Load Private App State")
+                .font(.title2.bold())
+
+            Text(message)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .textSelection(.enabled)
+                .padding(14)
+                .frame(maxWidth: 460)
+                .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+                .overlay(
+                    RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                        .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                )
+
+            Button("Retry", action: onRetry)
+                .buttonStyle(.borderedProminent)
+                .disabled(isLoading)
+        }
+        .padding(28)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Structured Cards View
 
     @ViewBuilder
     private func structuredPreferencesView(items: [PreferenceSummaryItem]) -> some View {
         let query = PrivateAppStateFilter.normalizedQuery(searchQuery)
         let filteredItems = PrivateAppStateFilter.filterItems(items, query: query)
+        let filteredIDs = Set(filteredItems.map(\.id))
+        let allExpanded = !filteredIDs.isEmpty && filteredIDs.isSubset(of: expandedItemIDs)
 
         if items.isEmpty {
             ContentUnavailableView(
@@ -282,12 +463,13 @@ public struct PrivateAppStateView: View {
                 Button("Clear Filter") {
                     searchQuery = ""
                 }
+                .buttonStyle(.bordered)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
                         if query.isEmpty {
                             Text("\(items.count) preference \(items.count == 1 ? "entry" : "entries")")
                                 .font(.caption.weight(.medium))
@@ -296,30 +478,58 @@ public struct PrivateAppStateView: View {
                         } else {
                             Text("\(filteredItems.count) of \(items.count) \(items.count == 1 ? "entry" : "entries") matching “\(query)”")
                                 .font(.caption.weight(.medium))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(DriveTheme.systemAccent)
                                 .monospacedDigit()
                         }
 
                         Spacer()
+
+                        Button(allExpanded ? "Collapse All JSON" : "Expand All JSON") {
+                            let update = {
+                                if allExpanded {
+                                    expandedItemIDs.subtract(filteredIDs)
+                                } else {
+                                    expandedItemIDs.formUnion(filteredIDs)
+                                }
+                            }
+                            if reduceMotion { update() } else { withAnimation(.easeInOut(duration: 0.16), update) }
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
 
                         Button("Inspect Raw JSON") {
                             showRawJSON = true
                         }
                         .buttonStyle(.borderless)
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(DriveTheme.systemAccent)
                     }
-                    .padding(.vertical, 8)
-
-                    Divider()
+                    .padding(.bottom, 2)
 
                     ForEach(filteredItems) { item in
-                        PreferenceHairlineRow(item: item, highlightQuery: query)
-                        Divider()
+                        PreferenceStructuredCard(
+                            item: item,
+                            highlightQuery: query,
+                            isExpanded: Binding(
+                                get: { expandedItemIDs.contains(item.id) },
+                                set: { expanded in
+                                    let mutate = {
+                                        if expanded {
+                                            expandedItemIDs.insert(item.id)
+                                        } else {
+                                            expandedItemIDs.remove(item.id)
+                                        }
+                                    }
+                                    if reduceMotion { mutate() } else { withAnimation(.easeInOut(duration: 0.16), mutate) }
+                                }
+                            ),
+                            onCopyItemJSON: { copyToClipboard(item.rawItemJSON) }
+                        )
                     }
                 }
                 .padding(.horizontal, 20)
-                .padding(.vertical, 10)
+                .padding(.vertical, 14)
                 .frame(maxWidth: 920, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: .center)
             }
@@ -343,7 +553,7 @@ public struct PrivateAppStateView: View {
                 } else {
                     Text("\(filtered.totalMatches) \(filtered.totalMatches == 1 ? "match" : "matches") across \(filtered.lines.count) \(filtered.lines.count == 1 ? "line" : "lines")")
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(filtered.totalMatches > 0 ? Color.accentColor : Color.secondary)
+                        .foregroundStyle(filtered.totalMatches > 0 ? DriveTheme.systemAccent : Color.secondary)
                         .monospacedDigit()
                 }
                 Spacer()
@@ -351,8 +561,9 @@ public struct PrivateAppStateView: View {
                     .font(.caption)
                     .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 18)
+            .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
             .padding(.vertical, 8)
+            .background(DriveTheme.subtleSurfaceFill)
 
             Divider()
 
@@ -365,34 +576,49 @@ public struct PrivateAppStateView: View {
                     Button("Clear Filter") {
                         searchQuery = ""
                     }
+                    .buttonStyle(.bordered)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView([.vertical, .horizontal]) {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         ForEach(filtered.lines) { line in
-                            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                            HStack(alignment: .firstTextBaseline, spacing: 0) {
                                 Text("\(line.lineNumber)")
                                     .font(.system(.caption, design: .monospaced))
                                     .foregroundStyle(.tertiary)
                                     .monospacedDigit()
-                                    .frame(width: 40, alignment: .trailing)
+                                    .frame(width: 44, alignment: .trailing)
+                                    .padding(.trailing, 10)
 
-                                Text(highlightedAttributedLine(line.text, query: query))
-                                    .font(.system(.body, design: .monospaced))
+                                Rectangle()
+                                    .fill(DriveTheme.hairlineDivider)
+                                    .frame(width: 1)
+                                    .padding(.trailing, 12)
+
+                                Text(PrivateAppStateHighlighter.highlight(line.text, query: query))
+                                    .font(.system(.callout, design: .monospaced))
                                     .textSelection(.enabled)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
-                    .padding(.horizontal, 18)
+                    .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
                     .padding(.vertical, 12)
                 }
             }
         }
     }
 
-    private func highlightedAttributedLine(_ text: String, query: String) -> AttributedString {
+    private func copyToClipboard(_ value: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(value, forType: .string)
+    }
+}
+
+private enum PrivateAppStateHighlighter {
+    static func highlight(_ text: String, query: String) -> AttributedString {
         var attributed = AttributedString(text)
         guard !query.isEmpty else { return attributed }
 
@@ -405,90 +631,154 @@ public struct PrivateAppStateView: View {
               ) {
             if let attrStart = AttributedString.Index(range.lowerBound, within: attributed),
                let attrEnd = AttributedString.Index(range.upperBound, within: attributed) {
-                attributed[attrStart ..< attrEnd].backgroundColor = Color.accentColor.opacity(0.28)
+                attributed[attrStart ..< attrEnd].backgroundColor = DriveTheme.systemAccent.opacity(0.24)
                 attributed[attrStart ..< attrEnd].foregroundColor = .primary
             }
             searchStart = range.upperBound
         }
         return attributed
     }
-
-    private func copyToClipboard(_ value: String) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(value, forType: .string)
-    }
 }
 
-private struct PreferenceHairlineRow: View {
+private struct PreferenceStructuredCard: View {
     let item: PreferenceSummaryItem
     let highlightQuery: String
-    @State private var isExpanded = false
+    @Binding var isExpanded: Bool
+    let onCopyItemJSON: () -> Void
+
+    @State private var copiedItem = false
+    @State private var copyTask: Task<Void, Never>?
+    @State private var isHovered = false
+
+    private var hasHiddenJSONMatch: Bool {
+        guard !highlightQuery.isEmpty, !isExpanded else { return false }
+        let matchedVisible = item.title.localizedStandardContains(highlightQuery)
+            || item.typeIdentifier.localizedStandardContains(highlightQuery)
+            || item.subtitle.localizedStandardContains(highlightQuery)
+            || item.details.contains(where: { $0.localizedStandardContains(highlightQuery) })
+        return !matchedVisible && item.rawItemJSON.localizedStandardContains(highlightQuery)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 10) {
-                Image(systemName: item.symbolName)
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 20, alignment: .center)
+                ZStack {
+                    RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                        .fill(DriveTheme.elevatedControlFill)
+                        .frame(width: 28, height: 28)
+                    Image(systemName: item.symbolName)
+                        .font(.callout)
+                        .foregroundStyle(DriveTheme.vaultIndigoGradient)
+                }
+                .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(item.title)
+                        Text(PrivateAppStateHighlighter.highlight(item.title, query: highlightQuery))
                             .font(.body.weight(.medium))
                             .foregroundStyle(.primary)
 
-                        Text(item.typeIdentifier)
-                            .font(.system(.caption, design: .monospaced))
+                        Text(PrivateAppStateHighlighter.highlight(item.typeIdentifier, query: highlightQuery))
+                            .font(.system(.caption2, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .textSelection(.enabled)
                     }
 
-                    Text(item.subtitle)
+                    Text(PrivateAppStateHighlighter.highlight(item.subtitle, query: highlightQuery))
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .monospacedDigit()
                 }
 
                 Spacer(minLength: 8)
 
-                Button(isExpanded ? "Hide JSON" : "JSON") {
-                    isExpanded.toggle()
+                if hasHiddenJSONMatch {
+                    Text("Match in JSON")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(DriveTheme.systemAccent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(DriveTheme.selectionFill, in: Capsule())
+                }
+
+                Button {
+                    onCopyItemJSON()
+                    copiedItem = true
+                    copyTask?.cancel()
+                    copyTask = Task {
+                        try? await Task.sleep(for: .seconds(1.6))
+                        guard !Task.isCancelled else { return }
+                        copiedItem = false
+                    }
+                } label: {
+                    Image(systemName: copiedItem ? "checkmark" : "doc.on.doc")
+                        .font(.caption)
+                        .foregroundStyle(copiedItem ? DriveTheme.encryptedGreen : .secondary)
                 }
                 .buttonStyle(.borderless)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(Color.accentColor)
+                .help("Copy this preference’s JSON")
+                .accessibilityLabel("Copy JSON for \(item.title)")
+
+                Button {
+                    isExpanded.toggle()
+                } label: {
+                    Label(
+                        isExpanded ? "Hide JSON" : "JSON",
+                        systemImage: isExpanded ? "chevron.up" : "chevron.down"
+                    )
+                    .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
             }
-            .frame(minHeight: 38)
 
             if !item.details.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     ForEach(Array(item.details.enumerated()), id: \.offset) { _, detail in
-                        Text(detail)
+                        Text(PrivateAppStateHighlighter.highlight(detail, query: highlightQuery))
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .monospacedDigit()
                             .textSelection(.enabled)
                     }
                 }
-                .padding(.leading, 30)
+                .padding(.leading, 38)
             }
 
             if isExpanded {
                 ScrollView(.horizontal) {
-                    Text(item.rawItemJSON)
+                    Text(PrivateAppStateHighlighter.highlight(item.rawItemJSON, query: highlightQuery))
                         .font(.system(.caption, design: .monospaced))
                         .textSelection(.enabled)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 8)
                         .padding(.horizontal, 10)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .background(.quaternary.opacity(0.35), in: .rect(cornerRadius: 4))
-                .padding(.leading, 30)
+                .background(DriveTheme.inputSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control))
+                .overlay(
+                    RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                        .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                )
+                .padding(.leading, 38)
                 .padding(.top, 2)
             }
         }
-        .padding(.vertical, 6)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            isHovered ? DriveTheme.hoverFill : DriveTheme.subtleSurfaceFill,
+            in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+        )
+        .onHover { isHovered = $0 }
+        .onDisappear {
+            copyTask?.cancel()
+            copyTask = nil
+        }
     }
 }
