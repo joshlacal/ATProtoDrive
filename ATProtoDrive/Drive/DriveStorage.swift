@@ -346,11 +346,22 @@ public enum PrivateFileStorage {
 
     /// Atomically writes `data` to `destination` by staging a `0o600`, backup-excluded
     /// temporary file in the same directory and renaming it into place.
+    /// When `maximumBytes` is provided, rejects payloads larger than `maximumBytes`
+    /// before creating directories, staging temporary files, or replacing `destination`.
     public static func writePrivateFile(
         _ data: Data,
         to destination: URL,
-        hardenDirectory: Bool = true
+        hardenDirectory: Bool = true,
+        maximumBytes: Int? = nil
     ) throws {
+        if let maximumBytes {
+            guard maximumBytes >= 0 else {
+                throw ReadError.tooLarge(maximumBytes: 0)
+            }
+            guard data.count <= maximumBytes else {
+                throw ReadError.tooLarge(maximumBytes: maximumBytes)
+            }
+        }
         let folder = destination.deletingLastPathComponent()
         let fm = FileManager.default
         if hardenDirectory {

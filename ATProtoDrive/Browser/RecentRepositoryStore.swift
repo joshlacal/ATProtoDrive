@@ -29,7 +29,12 @@ public actor FileRecentRepositoryPersistence: RecentRepositoryPersisting {
     public init(
         fileURL: URL,
         writeAtomically: @escaping AtomicDataWrite = { data, url in
-            try PrivateFileStorage.writePrivateFile(data, to: url, hardenDirectory: false)
+            try PrivateFileStorage.writePrivateFile(
+                data,
+                to: url,
+                hardenDirectory: false,
+                maximumBytes: FileRecentRepositoryPersistence.maximumFileBytes
+            )
         }
     ) {
         self.fileURL = fileURL
@@ -60,6 +65,9 @@ public actor FileRecentRepositoryPersistence: RecentRepositoryPersisting {
     }
 
     public func saveAtomically(_ data: Data) async throws {
+        guard data.count <= Self.maximumFileBytes else {
+            throw PrivateFileStorage.ReadError.tooLarge(maximumBytes: Self.maximumFileBytes)
+        }
         try PrivateFileStorage.createPrivateDirectory(
             at: fileURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
@@ -74,6 +82,7 @@ public final class RecentRepositoryStore {
     public private(set) var failure: BrowserFailure?
     private let persistence: any RecentRepositoryPersisting
     private let maximumCount: Int
+    private var persistenceBlockedByRestoreFailure = false
 
     public init(
         persistence: any RecentRepositoryPersisting,
@@ -86,14 +95,20 @@ public final class RecentRepositoryStore {
 
     public func restore() async {
         do {
-            guard let data = try await persistence.load() else { return }
+            guard let data = try await persistence.load() else {
+                persistenceBlockedByRestoreFailure = false
+                failure = nil
+                return
+            }
             let envelope = try JSONDecoder().decode(RecentRepositoryEnvelope.self, from: data)
             guard envelope.version == 1 else {
                 throw BrowserFailure.unsupported("Recent repository format \(envelope.version)")
             }
             entries = normalized(envelope.entries)
+            persistenceBlockedByRestoreFailure = false
             failure = nil
         } catch {
+            persistenceBlockedByRestoreFailure = true
             failure = BrowserFailure.normalize(error)
         }
     }
@@ -173,6 +188,7 @@ public final class RecentRepositoryStore {
     }
 
     private func persist() async {
+        guard !persistenceBlockedByRestoreFailure else { return }
         do {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]

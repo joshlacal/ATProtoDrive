@@ -60,7 +60,12 @@ public struct TransferStore: Sendable {
     }
 
     public static func defaultWriteData(_ data: Data, to fileURL: URL) throws {
-        try PrivateFileStorage.writePrivateFile(data, to: fileURL, hardenDirectory: true)
+        try PrivateFileStorage.writePrivateFile(
+            data,
+            to: fileURL,
+            hardenDirectory: true,
+            maximumBytes: Self.maximumFileBytes
+        )
     }
 
     /// Loads persisted transfer records from disk in a single pass and reports
@@ -117,9 +122,14 @@ public struct TransferStore: Sendable {
     }
 
     /// Atomically encodes and writes transfer job metadata to `fileURL`.
+    /// Rejects encoded payloads larger than `maximumFileBytes` before invoking the
+    /// atomic writer so any previously readable file at `fileURL` stays intact.
     public func save(_ jobs: [TransferJobRecord]) throws {
         let encoder = Self.makeEncoder()
         let data = try encoder.encode(Self.sortedRecords(jobs))
+        guard data.count <= Self.maximumFileBytes else {
+            throw PrivateFileStorage.ReadError.tooLarge(maximumBytes: Self.maximumFileBytes)
+        }
         try writeData(data, fileURL)
     }
 

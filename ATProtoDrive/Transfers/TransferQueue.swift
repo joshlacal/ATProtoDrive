@@ -218,6 +218,7 @@ public final class TransferQueue {
     @ObservationIgnored private let now: @Sendable () -> Date
     @ObservationIgnored private var hasCompletedInitialRestore: Bool
     @ObservationIgnored private var hasUnpersistedChangesBeforeRestore = false
+    @ObservationIgnored private var persistenceBlockedByRestoreFailure = false
     @ObservationIgnored private var restoreTask: Task<Void, Never>?
     @ObservationIgnored private var persistenceRevision: UInt64 = 0
     @ObservationIgnored private var lastWrittenRevision: UInt64 = 0
@@ -293,6 +294,7 @@ public final class TransferQueue {
         do {
             let result = try await actor.load(normalizeInFlight: true, now: timestamp)
             mergeRestoredRecords(result.records)
+            persistenceBlockedByRestoreFailure = false
             hasCompletedInitialRestore = true
             lastPersistenceError = nil
             let hadEarlyChanges = hasUnpersistedChangesBeforeRestore
@@ -301,12 +303,10 @@ public final class TransferQueue {
                 schedulePersistence(immediate: true)
             }
         } catch {
+            persistenceBlockedByRestoreFailure = true
             hasCompletedInitialRestore = true
+            hasUnpersistedChangesBeforeRestore = false
             lastPersistenceError = Self.redactedErrorMessage(for: error)
-            if persistChanges && hasUnpersistedChangesBeforeRestore {
-                hasUnpersistedChangesBeforeRestore = false
-                schedulePersistence(immediate: true)
-            }
         }
     }
 
@@ -318,6 +318,7 @@ public final class TransferQueue {
             let timestamp = now()
             let result = try store.loadWithStatus(normalizeInFlight: true, now: timestamp)
             jobs = result.records
+            persistenceBlockedByRestoreFailure = false
             hasCompletedInitialRestore = true
             hasUnpersistedChangesBeforeRestore = false
             lastPersistenceError = nil
@@ -325,7 +326,9 @@ public final class TransferQueue {
                 schedulePersistence(immediate: true)
             }
         } catch {
+            persistenceBlockedByRestoreFailure = true
             hasCompletedInitialRestore = true
+            hasUnpersistedChangesBeforeRestore = false
             lastPersistenceError = Self.redactedErrorMessage(for: error)
         }
     }
@@ -336,7 +339,7 @@ public final class TransferQueue {
         if !hasCompletedInitialRestore {
             await restore()
         }
-        guard persistChanges else { return }
+        guard persistChanges, !persistenceBlockedByRestoreFailure else { return }
         if persistenceRevision > lastWrittenRevision {
             let snapshot = jobs
             let revision = persistenceRevision
@@ -907,6 +910,9 @@ public final class TransferQueue {
         guard persistChanges else { return }
         guard hasCompletedInitialRestore else {
             hasUnpersistedChangesBeforeRestore = true
+            return
+        }
+        guard !persistenceBlockedByRestoreFailure else {
             return
         }
         persistenceRevision &+= 1

@@ -1236,6 +1236,163 @@ struct TransferQueueTests {
         #expect(realFileMode == 0o644)
     }
 
+    @Test("TransferStore.save enforces maximumFileBytes boundary before atomic replacement and preserves prior readable file")
+    func storeSaveEnforcesSizeBoundaryAndPreservesPriorFile() throws {
+        let root = try FixtureRoot.make(prefix: "transfer-store-size-boundary")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fileURL = root
+            .appendingPathComponent("ATProtoDrive", isDirectory: true)
+            .appendingPathComponent("transfers.json", isDirectory: false)
+        let timestamp = Date(timeIntervalSince1970: 1_750_000_000)
+        let recordID = UUID()
+
+        let baseRecord = TransferJobRecord(
+            id: recordID,
+            kind: .blobDownload,
+            title: "",
+            state: .completed,
+            bytesCompleted: 1_024,
+            totalBytes: 1_024,
+            createdAt: timestamp,
+            updatedAt: timestamp
+        )
+        let measureProbe = TransferStoreIOProbe()
+        let measuringStore = TransferStore(
+            fileURL: fileURL,
+            writeData: { data, _ in
+                measureProbe.recordWrite(onMainThread: Thread.isMainThread, byteCount: data.count)
+            }
+        )
+        try measuringStore.save([baseRecord])
+        let baseLength = measureProbe.snapshot.lastWriteByteCount
+        let exactPadding = TransferStore.maximumFileBytes - baseLength
+        #expect(exactPadding > 0)
+
+        let exactRecord = TransferJobRecord(
+            id: recordID,
+            kind: .blobDownload,
+            title: String(repeating: "a", count: exactPadding),
+            state: .completed,
+            bytesCompleted: 1_024,
+            totalBytes: 1_024,
+            createdAt: timestamp,
+            updatedAt: timestamp
+        )
+        let store = TransferStore(fileURL: fileURL)
+        try store.save([exactRecord])
+
+        let fm = FileManager.default
+        let exactSize = try fm.attributesOfItem(atPath: fileURL.path)[.size] as? Int
+        let fileMode = try fm.attributesOfItem(atPath: fileURL.path)[.posixPermissions] as? Int
+        let fileExcluded = try URL(fileURLWithPath: fileURL.path, isDirectory: false)
+            .resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+        #expect(exactSize == TransferStore.maximumFileBytes)
+        #expect(fileMode == 0o600)
+        #expect(fileExcluded == true)
+        #expect(try store.load(normalizeInFlight: false) == [exactRecord])
+
+        let oversizedRecord = TransferJobRecord(
+            id: recordID,
+            kind: .blobDownload,
+            title: String(repeating: "a", count: exactPadding + 1),
+            state: .completed,
+            bytesCompleted: 1_024,
+            totalBytes: 1_024,
+            createdAt: timestamp,
+            updatedAt: timestamp
+        )
+        let probe = TransferStoreIOProbe()
+        let probedStore = TransferStore(
+            fileURL: fileURL,
+            readData: { url in
+                probe.recordRead(onMainThread: Thread.isMainThread)
+                return try TransferStore.defaultReadData(from: url)
+            },
+            writeData: { data, url in
+                probe.recordWrite(onMainThread: Thread.isMainThread)
+                try TransferStore.defaultWriteData(data, to: url)
+            }
+        )
+        #expect(throws: PrivateFileStorage.ReadError.tooLarge(maximumBytes: TransferStore.maximumFileBytes)) {
+            try probedStore.save([oversizedRecord])
+        }
+        #expect(probe.snapshot.writeCount == 0)
+
+        let rawOversized = Data(repeating: 0x20, count: TransferStore.maximumFileBytes + 1)
+        #expect(throws: PrivateFileStorage.ReadError.tooLarge(maximumBytes: TransferStore.maximumFileBytes)) {
+            try TransferStore.defaultWriteData(rawOversized, to: fileURL)
+        }
+
+        // Last readable file must remain intact on disk and reload cleanly.
+        let preservedSize = try fm.attributesOfItem(atPath: fileURL.path)[.size] as? Int
+        #expect(preservedSize == TransferStore.maximumFileBytes)
+        #expect(try store.load(normalizeInFlight: false) == [exactRecord])
+    }
+
+    @Test("TransferQueue preserves prior oversized history across failed restore, in-session transfers, and relaunch")
+    func queuePreservesPriorOversizedHistoryAcrossFailedRestoreAndRelaunch() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-oversized-relaunch")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let priorOversizedData = Data(repeating: 0x20, count: TransferStore.maximumFileBytes + 128)
+        try priorOversizedData.write(to: fileURL)
+
+        // 1. Synchronous restoreOnInit fails cleanly and subsequent transfers must not overwrite disk.
+        let syncQueue = TransferQueue(store: TransferStore(fileURL: fileURL), restoreOnInit: true)
+        #expect(syncQueue.jobs.isEmpty)
+        #expect(syncQueue.lastPersistenceError != nil)
+
+        let syncJobID = syncQueue.enqueueAndRun(kind: .blobDownload, title: "after-failed-sync-restore.bin") { _ in
+            nil
+        }
+        await syncQueue.waitForJob(id: syncJobID)
+        #expect(syncQueue.job(id: syncJobID)?.state == .completed)
+        #expect(syncQueue.lastPersistenceError != nil)
+        #expect(try Data(contentsOf: fileURL) == priorOversizedData)
+
+        // 2. Async restore with an early enqueued job before restore finishes must also preserve disk.
+        let probe = TransferStoreIOProbe()
+        let probedStore = TransferStore(
+            fileURL: fileURL,
+            readData: { url in
+                probe.recordRead(onMainThread: Thread.isMainThread)
+                return try TransferStore.defaultReadData(from: url)
+            },
+            writeData: { data, url in
+                probe.recordWrite(onMainThread: Thread.isMainThread)
+                try TransferStore.defaultWriteData(data, to: url)
+            }
+        )
+        let asyncQueue = TransferQueue(store: probedStore, restoreOnInit: false)
+        let started = AsyncSignal()
+        let release = AsyncSignal()
+        let earlyJobID = asyncQueue.enqueueAndRun(kind: .blobDownload, title: "early-before-failed-restore.bin") { _ in
+            await started.signal()
+            await release.wait()
+            return nil
+        }
+        await started.wait()
+
+        await asyncQueue.restore()
+        #expect(asyncQueue.lastPersistenceError != nil)
+        #expect(probe.snapshot.writeCount == 0)
+
+        await release.signal()
+        await asyncQueue.waitForJob(id: earlyJobID)
+        #expect(asyncQueue.job(id: earlyJobID)?.state == .completed)
+        #expect(asyncQueue.lastPersistenceError != nil)
+        #expect(probe.snapshot.writeCount == 0)
+        #expect(try Data(contentsOf: fileURL) == priorOversizedData)
+
+        // 3. Relaunching a fresh TransferQueue still sees the prior oversized history intact.
+        let relaunched = TransferQueue(store: TransferStore(fileURL: fileURL), restoreOnInit: false)
+        await relaunched.restore()
+        #expect(relaunched.jobs.isEmpty)
+        #expect(relaunched.lastPersistenceError != nil)
+        #expect(try Data(contentsOf: fileURL) == priorOversizedData)
+    }
+
     @Test("clearCompleted removes only completed jobs and dismiss removes one finished job")
     func clearCompletedAndDismissBehavior() async throws {
         let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-clear-completed")
@@ -1431,6 +1588,7 @@ private final class TransferStoreIOProbe: Sendable {
     struct Snapshot: Sendable {
         var readCount = 0
         var writeCount = 0
+        var lastWriteByteCount = 0
         var readOnMainThread = false
         var writeOnMainThread = false
     }
@@ -1446,9 +1604,10 @@ private final class TransferStoreIOProbe: Sendable {
         }
     }
 
-    func recordWrite(onMainThread: Bool) {
+    func recordWrite(onMainThread: Bool, byteCount: Int = 0) {
         state.withLock {
             $0.writeCount += 1
+            $0.lastWriteByteCount = byteCount
             if onMainThread {
                 $0.writeOnMainThread = true
             }
