@@ -140,7 +140,10 @@ jobs:
           set -euo pipefail
           xcodebuild -version
           rm -rf .build/TestResults.xcresult
+          # Keep independent fixtures from starving each other's deadline-bound
+          # work. Tests still exercise concurrent readers, writers and cancellation.
           xcodebuild test \
+            -parallel-testing-enabled NO \
             -project ATProtoDrive.xcodeproj \
             -scheme ATProtoDrive \
             -destination 'platform=macOS' \

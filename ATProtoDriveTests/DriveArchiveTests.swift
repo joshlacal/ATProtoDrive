@@ -342,7 +342,7 @@ struct DriveArchiveTests {
         _ = try source.file("Field work/.settings", bytes: Data("hidden sample".utf8))
         _ = try source.file("Field work/Empty.txt", bytes: Data())
         _ = try source.file("Field work/.DS_Store", bytes: Data())
-        try DiskDriveStorage.makePrivateDirectory(folder.appendingPathComponent("Empty folder"))
+        try source.createInputDirectory(folder.appendingPathComponent("Empty folder"))
         let code = try LabyrinthFrames.generateCode()
         let archive = try await DriveArchive.export(.finder([folder]), code: code, to: folder)
         let info = try await DriveArchive.inspect(archive, code: code)
