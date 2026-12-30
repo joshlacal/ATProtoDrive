@@ -2275,6 +2275,7 @@ private struct DriveArchiveTreeRowView: View {
             .buttonStyle(.plain)
             .help(selectionState == .all ? "Deselect" : "Select")
             .accessibilityLabel("\(selectionState == .all ? "Deselect" : "Select") \(item.name)")
+            .accessibilityValue(selectionState == .all ? "Selected" : (selectionState == .partial ? "Partially selected" : "Not selected"))
 
             if row.hasChildren {
                 Button(action: onToggleExpanded) {
@@ -2285,6 +2286,7 @@ private struct DriveArchiveTreeRowView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("\(row.isExpanded ? "Collapse" : "Expand") \(item.name)")
+                .accessibilityValue(row.isExpanded ? "Expanded" : "Collapsed")
             } else {
                 Color.clear.frame(width: 12, height: 1)
             }

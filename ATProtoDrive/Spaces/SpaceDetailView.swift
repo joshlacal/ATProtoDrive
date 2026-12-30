@@ -218,6 +218,7 @@ public struct SpaceDetailView: View {
             isPresented: $showingDeleteSpaceConfirmation
         ) {
             Button("Delete Space", role: .destructive) {
+                guard !space.isDriveBackingSpace else { return }
                 if let account {
                     Task {
                         do {
@@ -263,6 +264,7 @@ public struct SpaceDetailView: View {
             }
             .buttonStyle(.plain)
             .help("Dismiss Error")
+            .accessibilityLabel("Dismiss Error")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -275,6 +277,13 @@ public struct SpaceDetailView: View {
 
     // MARK: - Header Section
 
+    private var deleteSpaceMenuHandler: (@MainActor @Sendable () -> Void)? {
+        guard !space.isDriveBackingSpace else { return nil }
+        return {
+            showingDeleteSpaceConfirmation = true
+        }
+    }
+
     private var headerSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 10) {
@@ -286,6 +295,14 @@ public struct SpaceDetailView: View {
                     HStack(spacing: 8) {
                         Text(space.skey)
                             .font(.title2.bold())
+                        if space.isDriveBackingSpace {
+                            Label("Protected Drive Space", systemImage: "lock.shield")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(DriveTheme.subtleSurfaceFill, in: Capsule())
+                        }
                         if let policy = effectivePolicySummary {
                             policyPostureBadge(policy)
                         }
@@ -318,6 +335,7 @@ public struct SpaceDetailView: View {
                     .controlSize(.small)
                     .disabled(model.isLoading)
                     .help("Reload Space Details")
+                    .accessibilityLabel("Reload Space Details")
                 }
 
                 Menu {
@@ -332,9 +350,7 @@ public struct SpaceDetailView: View {
                     ContextMenuEntriesView(
                         items: RecordMenuDescriptors.spaceRowMenu(
                             for: space,
-                            onDelete: {
-                                showingDeleteSpaceConfirmation = true
-                            }
+                            onDelete: deleteSpaceMenuHandler
                         )
                     )
                 } label: {
@@ -343,6 +359,8 @@ public struct SpaceDetailView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
+                .help("Space Actions")
+                .accessibilityLabel("Space Actions")
             }
 
             HStack(spacing: 16) {
@@ -393,6 +411,7 @@ public struct SpaceDetailView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Copy Space URI")
+                .accessibilityLabel(copiedTarget == "space-uri" ? "Copied Space URI" : "Copy Space URI")
             }
         }
         .contextMenu {
@@ -768,6 +787,7 @@ public struct SpaceDetailView: View {
                             .buttonStyle(.plain)
                             .disabled(updatingPolicyControl != nil)
                             .help("Remove \(appURI)")
+                            .accessibilityLabel("Remove \(appURI)")
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
@@ -1145,6 +1165,7 @@ public struct SpaceDetailView: View {
                                     .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("Clear member filter")
                         }
                     }
                     .padding(.horizontal, 8)
@@ -1203,6 +1224,7 @@ public struct SpaceDetailView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .help("Copy member DID")
+                                .accessibilityLabel(copiedTarget == "member-\(memberDID)" ? "Copied member DID" : "Copy member DID")
                             }
 
                             Spacer(minLength: 12)
@@ -1257,6 +1279,7 @@ public struct SpaceDetailView: View {
                                 .buttonStyle(.plain)
                                 .disabled(isUpdating)
                                 .help("Remove Member")
+                                .accessibilityLabel("Remove \(memberDID)")
                             }
                         }
                         .padding(.horizontal, 8)
@@ -1436,6 +1459,7 @@ public struct SpaceDetailView: View {
                                     .foregroundStyle(.tertiary)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("Open \(repo.did)")
                         }
                         .padding(.horizontal, 8)
                         .frame(minHeight: 46)

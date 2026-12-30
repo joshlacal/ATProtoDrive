@@ -967,6 +967,7 @@ private struct LabyrinthVaultInlineContent: View {
                     .foregroundStyle(copiedField == field ? DriveTheme.encryptedGreen : .secondary)
             }
             .buttonStyle(.borderless)
+            .accessibilityLabel(copiedField == field ? "Copied \(field)" : "Copy \(field)")
             .help(copiedField == field ? "Copied" : "Copy")
         }
     }

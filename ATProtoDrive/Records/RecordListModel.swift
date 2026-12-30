@@ -615,7 +615,7 @@ public enum RecordMenuDescriptors {
                 action: { RecordCopyAction.copySpaceRef(space, pasteboard: pasteboard) }
             )
         ]
-        if let onDelete = onDelete, space.isOwnAuthority {
+        if let onDelete = onDelete, space.isOwnAuthority, !space.isDriveBackingSpace {
             items.append(
                 ContextMenuItem(
                     id: "deleteSpace",
@@ -1043,7 +1043,7 @@ public final class RecordListModel {
 
     // MARK: - Pure Static Helpers
 
-    private nonisolated(unsafe) static let prettyJSONEncoder: JSONEncoder = {
+    nonisolated private static let prettyJSONEncoder: JSONEncoder = {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         return encoder

@@ -3221,4 +3221,118 @@ struct BackupServiceTests {
         #expect(alphaNode.copyValue == "hello")
         #expect(BackupJSONTreeNode.allExpandableIDs(in: prepared.nodes) == prepared.allExpandableIDs)
     }
+
+    @Test("BackupStore.exportSelectedRecords forwards precomputedBlobsByCID and produces identical selective export manifests")
+    @MainActor
+    func testBackupStoreExportSelectedRecordsForwardsPrecomputedBlobs() async throws {
+        let rootDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveStorePrecomputedRoot")
+        let exportDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveStorePrecomputedOut")
+        defer {
+            try? FileManager.default.removeItem(at: rootDir)
+            try? FileManager.default.removeItem(at: exportDir)
+        }
+
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let fixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
+        let service = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in fixture.carData },
+            resolveAtprotoSigningKey: { _ in fixture.resolvedSigningKey }
+        ))
+        let store = BackupStore(rootDirectory: rootDir, service: service)
+        let snap = try await store.createPublicBackup(
+            did: Self.aliceDID,
+            handle: "alice.bsky.social",
+            pdsURL: pdsURL
+        )
+
+        let recordWithBlob = BackupRecordEntry(
+            collection: "app.bsky.feed.post",
+            rkey: "3kstoreblob1",
+            cid: "bafyreistoreblob1",
+            prettyJSON: """
+            {
+              "$type": "app.bsky.feed.post",
+              "embed": {
+                "image": {
+                  "$type": "blob",
+                  "ref": { "$link": "bafkreistoreexportblob1" },
+                  "mimeType": "image/jpeg",
+                  "size": 4096
+                }
+              }
+            }
+            """
+        )
+
+        let cache = BackupBlobMetadataCache()
+        let cachedBlobs = cache.blobs(forCID: recordWithBlob.cid, prettyJSON: recordWithBlob.prettyJSON)
+        #expect(cachedBlobs.count == 1)
+
+        let precomputedDest = exportDir.appendingPathComponent("store-precomputed", isDirectory: true)
+        let precomputedSummary = try await store.exportSelectedRecords(
+            [recordWithBlob],
+            from: snap,
+            to: precomputedDest,
+            precomputedBlobsByCID: [recordWithBlob.cid: cachedBlobs]
+        )
+
+        let defaultDest = exportDir.appendingPathComponent("store-default", isDirectory: true)
+        let defaultSummary = try await store.exportSelectedRecords(
+            [recordWithBlob],
+            from: snap,
+            to: defaultDest
+        )
+
+        #expect(precomputedSummary.exportedRecordCount == 1)
+        #expect(precomputedSummary.exportedBlobReferenceCount == 1)
+        #expect(precomputedSummary.exportedRecordCount == defaultSummary.exportedRecordCount)
+        #expect(precomputedSummary.exportedBlobReferenceCount == defaultSummary.exportedBlobReferenceCount)
+    }
+
+    @Test("RecoveryHubTab Codable round-trip and BackupsView / DriveRecoveryView hub initializers remain backwards-compatible")
+    @MainActor
+    func testRecoveryHubTabAndBackupsHubCompatibility() throws {
+        #expect(RecoveryHubTab.allCases == [.encryptedArchives, .repositorySnapshots])
+        #expect(RecoveryHubTab.encryptedArchives.rawValue == "Encrypted Archives")
+        #expect(RecoveryHubTab.repositorySnapshots.rawValue == "Repository Snapshots")
+
+        let encoded = try JSONEncoder().encode(RecoveryHubTab.allCases)
+        let decoded = try JSONDecoder().decode([RecoveryHubTab].self, from: encoded)
+        #expect(decoded == RecoveryHubTab.allCases)
+
+        let rootDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveHubInitTests")
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        let store = BackupStore(rootDirectory: rootDir)
+        let library = DriveLibrary(root: rootDir.appendingPathComponent("Drive", isDirectory: true), isSample: true)
+        let queue = TransferQueue.inMemory()
+        let session = BrowserSession()
+
+        let legacyBackups = BackupsView(accountDID: Self.aliceDID, backupStore: store)
+        #expect(legacyBackups.accountDID == Self.aliceDID)
+        #expect(legacyBackups.embedsInHub == false)
+
+        let hubBackups = BackupsView(
+            accountDID: nil,
+            backupStore: store,
+            embedsInHub: true,
+            driveLibrary: library,
+            transferQueue: queue
+        )
+        #expect(hubBackups.accountDID == nil)
+        #expect(hubBackups.embedsInHub == true)
+
+        let legacyHub = DriveRecoveryView(library: library, store: store, queue: queue, session: session)
+        let snapshotsHub = DriveRecoveryView(
+            library: library,
+            store: store,
+            queue: queue,
+            session: session,
+            refreshToken: 1,
+            initialTab: .repositorySnapshots,
+            initialAccountDID: Self.aliceDID
+        )
+        #expect(legacyHub.refreshToken == 0)
+        #expect(snapshotsHub.refreshToken == 1)
+    }
 }

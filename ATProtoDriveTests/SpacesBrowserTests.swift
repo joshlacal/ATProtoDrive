@@ -431,6 +431,102 @@ struct SpacesBrowserTests {
     }
 
     @MainActor
+    @Test("SpaceListModel.deleteSpace refuses all four Drive backing Space types without network calls")
+    func testDeleteSpaceRefusesAllDriveBackingSpaces() async throws {
+        let account = await makeTestAccount(id: "did:plc:alice123")
+        let protectedTypes = [
+            SpaceDriveStorage.personalType,
+            SpaceDriveStorage.shareType,
+            DriveV3GroupHost.teamDriveSpaceType,
+            DriveSharedFolder.spaceType
+        ]
+        let protectedSpaces = try protectedTypes.enumerated().map { index, spaceType in
+            try SpaceItem(
+                uriString: "at:space/did:plc:alice123/\(spaceType)/item-\(index)",
+                accountDID: account.id
+            )
+        }
+        let regularSpace = try SpaceItem(
+            uriString: "at:space/did:plc:alice123/space.swan.notes/journal",
+            accountDID: account.id
+        )
+
+        #expect(protectedSpaces.allSatisfy { $0.isDriveBackingSpace })
+        #expect(regularSpace.isDriveBackingSpace == false)
+
+        actor CallFlag {
+            var called = false
+            func mark() { called = true }
+        }
+        let transportCalled = CallFlag()
+        let model = SpaceListModel(spaces: protectedSpaces)
+
+        for space in protectedSpaces {
+            await #expect(throws: SpaceDeletionError.protectedDriveSpace(space.spaceType)) {
+                try await model.deleteSpace(
+                    space: space,
+                    account: account,
+                    transport: { _ in
+                        await transportCalled.mark()
+                        return 200
+                    }
+                )
+            }
+        }
+
+        #expect(await transportCalled.called == false)
+        #expect(model.spaces.count == protectedSpaces.count)
+    }
+
+    @MainActor
+    @Test("BrowserSearchFocusTrigger increments request token when action performs")
+    func testBrowserSearchFocusTriggerIncrementsRequest() {
+        let trigger = BrowserSearchFocusTrigger()
+        #expect(trigger.request == 0)
+
+        let action = trigger.action
+        action.perform()
+        #expect(trigger.request == 1)
+
+        trigger.action.perform()
+        #expect(trigger.request == 2)
+    }
+
+    @Test("RecordTableView.filterRows matches collection, rkey, and cid case-insensitively")
+    func testRecordTableFilterRows() {
+        let rows = [
+            RecordRow(
+                uri: "at:space/did:plc:space1/com.atproto.feed/main/did:plc:alice/app.bsky.feed.post/3l3vbfz",
+                collection: "app.bsky.feed.post",
+                rkey: "3l3vbfz",
+                cid: "bafyreih321aaa",
+                json: "{}"
+            ),
+            RecordRow(
+                uri: "at:space/did:plc:space1/com.atproto.feed/main/did:plc:alice/app.bsky.actor.profile/self",
+                collection: "app.bsky.actor.profile",
+                rkey: "self",
+                cid: "bafyreih999zzz",
+                json: "{}"
+            ),
+            RecordRow(
+                uri: "at:space/did:plc:space1/com.atproto.feed/main/did:plc:alice/app.bsky.feed.like/3l3vb99",
+                collection: "app.bsky.feed.like",
+                rkey: "3l3vb99",
+                cid: "bafyreih555mmm",
+                json: "{}"
+            )
+        ]
+
+        #expect(RecordTableView.filterRows(rows, query: "").count == 3)
+        #expect(RecordTableView.filterRows(rows, query: "   \n  ").count == 3)
+        #expect(RecordTableView.filterRows(rows, query: "APP.BSKY.ACTOR.PROFILE").map(\.rkey) == ["self"])
+        #expect(RecordTableView.filterRows(rows, query: "3L3VBFZ").map(\.collection) == ["app.bsky.feed.post"])
+        #expect(RecordTableView.filterRows(rows, query: "BAFYREIH555").map(\.rkey) == ["3l3vb99"])
+        #expect(RecordTableView.filterRows(rows, query: "nonexistent-record-token").isEmpty)
+    }
+
+    @MainActor
     @Test("renders offscreen Create Space sheet and Space Detail snapshots when snapshot dir is configured")
     func captureSpacesSnapshotsIfRequested() async throws {
         guard let dir = try OmniPaletteTests.snapshotOutputDirectory() else {

@@ -6,6 +6,7 @@
 import CoreServices
 import CryptoKit
 import Darwin
+import DriveCore
 import Foundation
 @testable import Petrel
 import PetrelCrypto
@@ -871,6 +872,25 @@ struct RecordListModelPipelineTests {
         )
         #expect(sharedMenu.count == 1)
         #expect(sharedMenu[0].title == "Copy Space Ref")
+
+        // 2b. Owned Drive backing Spaces must omit Delete Space…
+        let protectedDriveSpaceURIs = [
+            "at:space/did:plc:space1/\(SpaceDriveStorage.personalType)/self",
+            "at:space/did:plc:space1/\(SpaceDriveStorage.shareType)/shared-1",
+            "at:space/did:plc:space1/\(DriveV3GroupHost.teamDriveSpaceType)/team-1",
+            "at:space/did:plc:space1/\(DriveSharedFolder.spaceType)/folder-1",
+        ]
+        for uri in protectedDriveSpaceURIs {
+            let driveSpace = try SpaceItem(uriString: uri, accountDID: "did:plc:space1")
+            let menu = RecordMenuDescriptors.spaceRowMenu(
+                for: driveSpace,
+                pasteboard: pasteboard,
+                onDelete: { didCallDeleteSpace = true }
+            )
+            #expect(menu.count == 1)
+            #expect(menu[0].title == "Copy Space Ref")
+            #expect(!menu.contains { $0.id == "deleteSpace" })
+        }
 
         // 3. Inspector menus
         let record = RecordRow(

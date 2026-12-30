@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import SwiftUI
 
 @MainActor
@@ -17,6 +18,19 @@ public struct BrowserFocusSearchAction: Sendable {
     public init(perform: @escaping @MainActor @Sendable () -> Void) {
         self.perform = perform
     }
+}
+
+/// Stable trigger object for views that publish `browserFocusSearchAction`
+/// without churning focused scene values on body re-evaluations.
+@MainActor
+@Observable
+public final class BrowserSearchFocusTrigger {
+    public private(set) var request: Int = 0
+    @ObservationIgnored public lazy var action = BrowserFocusSearchAction { [weak self] in
+        self?.request &+= 1
+    }
+
+    public init() {}
 }
 
 @MainActor
@@ -76,7 +90,7 @@ struct DriveFileCommands: Sendable {
 }
 
 @MainActor
-struct DriveViewCommands: Sendable {
+struct DriveViewCommands {
     let isGrid: Bool
     let showList: @MainActor @Sendable () -> Void
     let showGrid: @MainActor @Sendable () -> Void
@@ -159,6 +173,7 @@ extension FocusedValues {
 }
 
 public struct BrowserCommands: Commands {
+    @AppStorage(BrowserPreferences.showDeveloperToolsKey) private var showDeveloperTools = false
     @FocusedValue(\.driveTextDraft) private var editor
     @FocusedValue(\.folderBrowser) private var folderBrowser
     @FocusedValue(\.browserRefreshAction) private var focusedRefreshAction
@@ -267,6 +282,25 @@ public struct BrowserCommands: Commands {
                 .keyboardShortcut(.delete, modifiers: .command)
                 .disabled(fileCommands?.moveToTrash == nil)
             }
+
+            Divider()
+
+            Button("Add Account…") {
+                session?.isAddAccountSheetPresented = true
+            }
+            .disabled(editor != nil || session == nil)
+
+            if showDeveloperTools {
+                Button("Open Public Repository…") {
+                    session?.isOpenPublicRepositorySheetPresented = true
+                }
+                .disabled(editor != nil || session == nil)
+
+                Button("Open Space by URI…") {
+                    session?.isOpenSpaceSheetPresented = true
+                }
+                .disabled(editor != nil || session == nil)
+            }
         }
         CommandMenu("Go") {
             Button("Enclosing Folder") {
@@ -305,8 +339,7 @@ public struct BrowserCommands: Commands {
             }
 
             Divider()
-            ForEach(DriveSidebarProjection.rows(accounts: [], openedRepositories: [])) { row in
-                if row.source == .global(.openPublicRepository) { Divider() }
+            ForEach(DriveSidebarProjection.rows(accounts: [], openedRepositories: [], showDeveloperTools: showDeveloperTools)) { row in
                 Button(row.title, systemImage: row.symbolName) {
                     switch row.source {
                     case .global(.openPublicRepository):
@@ -314,7 +347,7 @@ public struct BrowserCommands: Commands {
                     case .global(.openSpace):
                         session?.presentOmniPalette(intent: .openSpace)
                     case .global(.addAccount):
-                        session?.presentOmniPalette(intent: .addAccount)
+                        session?.isAddAccountSheetPresented = true
                     default:
                         session?.goToLocation(row.source)
                     }
@@ -376,6 +409,10 @@ public struct BrowserCommands: Commands {
             }
             .keyboardShortcut("i", modifiers: [.option, .command])
             .disabled(editor != nil || session?.supportsInspector != true)
+
+            Divider()
+
+            Toggle("Show Developer Tools", isOn: $showDeveloperTools)
         }
 
         CommandGroup(replacing: .pasteboard) {

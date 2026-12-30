@@ -3671,6 +3671,345 @@ extension DriveExperienceTests {
         #expect(!browser.loaded)
         #expect(browser.catalog.items.isEmpty)
     }
+
+    @Test func finderApprovalStripStateCoversExtensionLoginItemsHelperAndErrors() {
+        // Disabled controller never surfaces an approval banner.
+        #expect(DriveFinderApprovalStripState.resolve(
+            isControllerDisabled: true,
+            isMounted: true,
+            isRegistered: true,
+            isUserEnabled: false,
+            hasAccount: true,
+            needsLoginItemsApproval: true,
+            needsHelperRegistration: true,
+            onboardingMountAttempted: true,
+            lastError: "Failure"
+        ) == nil)
+
+        // Healthy mounted domain without onboarding issues stays hidden.
+        #expect(DriveFinderApprovalStripState.resolve(
+            isControllerDisabled: false,
+            isMounted: true,
+            isRegistered: true,
+            isUserEnabled: true,
+            hasAccount: true,
+            needsLoginItemsApproval: false,
+            needsHelperRegistration: true,
+            onboardingMountAttempted: false,
+            lastError: "Old error"
+        ) == nil)
+
+        // Both File Providers and Login Items approval needed -> combined message + both CTAs.
+        let both = DriveFinderApprovalStripState.resolve(
+            isControllerDisabled: false,
+            isMounted: true,
+            isRegistered: true,
+            isUserEnabled: false,
+            hasAccount: true,
+            needsLoginItemsApproval: true,
+            needsHelperRegistration: true,
+            onboardingMountAttempted: true,
+            lastError: nil
+        )
+        #expect(both == DriveFinderApprovalStripState(
+            message: "Approve ATProtoDrive in File Providers and Login Items in System Settings to finish Finder setup.",
+            showExtensionsSettings: true,
+            showLoginItemsSettings: true,
+            showRegisterHelper: false
+        ))
+
+        // Extension approval only (e.g. local drive with no cloud account).
+        let extOnly = DriveFinderApprovalStripState.resolve(
+            isControllerDisabled: false,
+            isMounted: true,
+            isRegistered: true,
+            isUserEnabled: false,
+            hasAccount: false,
+            needsLoginItemsApproval: true,
+            needsHelperRegistration: false,
+            onboardingMountAttempted: false,
+            lastError: nil
+        )
+        #expect(extOnly?.showExtensionsSettings == true)
+        #expect(extOnly?.showLoginItemsSettings == false)
+        #expect(extOnly?.showRegisterHelper == false)
+        #expect(extOnly?.message.contains("File Providers") == true)
+
+        // Login Items approval only.
+        let loginOnly = DriveFinderApprovalStripState.resolve(
+            isControllerDisabled: false,
+            isMounted: true,
+            isRegistered: true,
+            isUserEnabled: true,
+            hasAccount: true,
+            needsLoginItemsApproval: true,
+            needsHelperRegistration: true,
+            onboardingMountAttempted: true,
+            lastError: nil
+        )
+        #expect(loginOnly?.showExtensionsSettings == false)
+        #expect(loginOnly?.showLoginItemsSettings == true)
+        #expect(loginOnly?.showRegisterHelper == false)
+        #expect(loginOnly?.message.contains("Login Items") == true)
+
+        // Onboarding mount error takes precedence when approvals are satisfied.
+        let errorOnly = DriveFinderApprovalStripState.resolve(
+            isControllerDisabled: false,
+            isMounted: false,
+            isRegistered: false,
+            isUserEnabled: false,
+            hasAccount: true,
+            needsLoginItemsApproval: false,
+            needsHelperRegistration: true,
+            onboardingMountAttempted: true,
+            lastError: "  Could not mount domain.  "
+        )
+        #expect(errorOnly == DriveFinderApprovalStripState(
+            message: "Could not mount domain.",
+            showExtensionsSettings: false,
+            showLoginItemsSettings: false,
+            showRegisterHelper: true
+        ))
+
+        // Helper registration notice surfaces after onboarding attempt when helper is unregistered.
+        let helperOnly = DriveFinderApprovalStripState.resolve(
+            isControllerDisabled: false,
+            isMounted: true,
+            isRegistered: true,
+            isUserEnabled: true,
+            hasAccount: true,
+            needsLoginItemsApproval: false,
+            needsHelperRegistration: true,
+            onboardingMountAttempted: true,
+            lastError: "   "
+        )
+        #expect(helperOnly == DriveFinderApprovalStripState(
+            message: "Background sync helper is not registered yet.",
+            showExtensionsSettings: false,
+            showLoginItemsSettings: false,
+            showRegisterHelper: true
+        ))
+    }
+
+    @Test("Icon-only Button and Menu controls declare VoiceOver labels across audited views")
+    func iconOnlyControlsInOwnedViewsDeclareAccessibilityLabels() throws {
+        // Verify detector catches unlabeled controls and accepts labeled controls.
+        let unlabeledSample = """
+        Button {
+            action()
+        } label: {
+            Image(systemName: "arrow.clockwise")
+        }
+        .buttonStyle(.borderless)
+        """
+        #expect(VoiceOverIconControlAudit.findUnlabeledIconControls(in: unlabeledSample, file: "Sample.swift").count == 1)
+
+        let labeledSample = """
+        Button {
+            action()
+        } label: {
+            Image(systemName: "arrow.clockwise")
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel("Refresh")
+        """
+        #expect(VoiceOverIconControlAudit.findUnlabeledIconControls(in: labeledSample, file: "Sample.swift").isEmpty)
+
+        let testFileURL = URL(fileURLWithPath: #filePath)
+        let repoRootURL = testFileURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let appSourceRootURL = repoRootURL.appendingPathComponent("ATProtoDrive", isDirectory: true)
+        let enumerator = try #require(
+            FileManager.default.enumerator(
+                at: appSourceRootURL,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            )
+        )
+
+        var auditedFiles: [String] = []
+        for case let fileURL as URL in enumerator where fileURL.pathExtension == "swift" {
+            let prefix = repoRootURL.standardizedFileURL.path + "/"
+            let fullPath = fileURL.standardizedFileURL.path
+            if fullPath.hasPrefix(prefix) {
+                auditedFiles.append(String(fullPath.dropFirst(prefix.count)))
+            }
+        }
+        auditedFiles.sort()
+        #expect(auditedFiles.count > 50, "Expected whole-app SwiftUI source scan across ATProtoDrive/**/*.swift")
+
+        var violations: [String] = []
+        for relativePath in auditedFiles {
+            let fileURL = repoRootURL.appendingPathComponent(relativePath)
+            try #require(
+                FileManager.default.fileExists(atPath: fileURL.path),
+                "Missing audited file: \(relativePath)"
+            )
+            let content = try String(contentsOf: fileURL, encoding: .utf8)
+            violations.append(contentsOf: VoiceOverIconControlAudit.findUnlabeledIconControls(in: content, file: relativePath))
+        }
+
+        #expect(
+            violations.isEmpty,
+            "Found unlabeled icon-only Button/Menu controls:\n\(violations.joined(separator: "\n"))"
+        )
+    }
+}
+
+private enum VoiceOverIconControlAudit {
+    static func findUnlabeledIconControls(in source: String, file: String) -> [String] {
+        var violations: [String] = []
+        let nsSource = source as NSString
+        let fullRange = NSRange(location: 0, length: nsSource.length)
+
+        // 1. Check `} label: { ... }` blocks on Button / Menu
+        if let labelRegex = try? NSRegularExpression(pattern: #"\}\s*label:\s*\{"#) {
+            for match in labelRegex.matches(in: source, range: fullRange) {
+                guard let matchRange = Range(match.range, in: source),
+                      let openBrace = source[matchRange].lastIndex(of: "{") else {
+                    continue
+                }
+                let closeBrace = matchingBraceIndex(in: source, from: openBrace)
+                let body = String(source[openBrace...closeBrace])
+                guard body.contains("Image(systemName:"),
+                      !containsTextOrLabel(body) else {
+                    continue
+                }
+                let modifiers = trailingModifierBlock(in: source, after: closeBrace)
+                if !body.contains(".accessibilityLabel(") && !modifiers.contains(".accessibilityLabel(") {
+                    let line = lineNumber(of: openBrace, in: source)
+                    violations.append("\(file):\(line): icon-only label block missing .accessibilityLabel")
+                }
+            }
+        }
+
+        // 2. Check single-closure `Button(action: ...) { ... }`
+        if let actionButtonRegex = try? NSRegularExpression(pattern: #"\bButton\s*\([^)]*action\s*:[^)]*\)\s*\{"#) {
+            for match in actionButtonRegex.matches(in: source, range: fullRange) {
+                guard let matchRange = Range(match.range, in: source),
+                      let openBrace = source[matchRange].lastIndex(of: "{") else {
+                    continue
+                }
+                let closeBrace = matchingBraceIndex(in: source, from: openBrace)
+                let body = String(source[openBrace...closeBrace])
+                guard body.contains("Image(systemName:"),
+                      !containsTextOrLabel(body) else {
+                    continue
+                }
+                let modifiers = trailingModifierBlock(in: source, after: closeBrace)
+                if !body.contains(".accessibilityLabel(") && !modifiers.contains(".accessibilityLabel(") {
+                    let line = lineNumber(of: openBrace, in: source)
+                    violations.append("\(file):\(line): icon-only Button(action:) missing .accessibilityLabel")
+                }
+            }
+        }
+
+        // 3. Check `Menu("…") { ... }`
+        if let ellipsisMenuRegex = try? NSRegularExpression(pattern: #"\bMenu\s*\(\s*"…"\s*\)\s*\{"#) {
+            for match in ellipsisMenuRegex.matches(in: source, range: fullRange) {
+                guard let matchRange = Range(match.range, in: source),
+                      let openBrace = source[matchRange].lastIndex(of: "{") else {
+                    continue
+                }
+                let closeBrace = matchingBraceIndex(in: source, from: openBrace)
+                let modifiers = trailingModifierBlock(in: source, after: closeBrace)
+                if !modifiers.contains(".accessibilityLabel(") {
+                    let line = lineNumber(of: openBrace, in: source)
+                    violations.append("\(file):\(line): Menu(\"…\") missing .accessibilityLabel")
+                }
+            }
+        }
+
+        return violations
+    }
+
+    private static func containsTextOrLabel(_ text: String) -> Bool {
+        guard let regex = try? NSRegularExpression(pattern: #"\b(Text|Label)\s*\("#) else {
+            return false
+        }
+        let range = NSRange(location: 0, length: (text as NSString).length)
+        return regex.firstMatch(in: text, range: range) != nil
+    }
+
+    private static func matchingBraceIndex(in text: String, from openBrace: String.Index) -> String.Index {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var index = openBrace
+
+        while index < text.endIndex {
+            let ch = text[index]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+            } else {
+                if ch == "\"" {
+                    inString = true
+                } else if ch == "/" {
+                    let next = text.index(after: index)
+                    if next < text.endIndex && text[next] == "/" {
+                        if let nl = text[next...].firstIndex(of: "\n") {
+                            index = nl
+                        } else {
+                            return text.index(before: text.endIndex)
+                        }
+                    }
+                } else if ch == "{" {
+                    depth += 1
+                } else if ch == "}" {
+                    depth -= 1
+                    if depth == 0 {
+                        return index
+                    }
+                }
+            }
+            index = text.index(after: index)
+        }
+        return text.index(before: text.endIndex)
+    }
+
+    private static func trailingModifierBlock(in text: String, after closeBrace: String.Index) -> String {
+        let start = text.index(after: closeBrace)
+        guard start < text.endIndex else { return "" }
+        let rest = text[start...]
+        let lines = rest.split(separator: "\n", omittingEmptySubsequences: false)
+        var collected: [Substring] = []
+
+        for line in lines.prefix(24) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("//") {
+                continue
+            }
+            if trimmed.hasPrefix(".") {
+                collected.append(line)
+            } else if !collected.isEmpty
+                && !trimmed.hasPrefix("}")
+                && !trimmed.hasPrefix("Button")
+                && !trimmed.hasPrefix("Menu")
+                && !trimmed.hasPrefix("Text")
+                && !trimmed.hasPrefix("HStack")
+                && !trimmed.hasPrefix("VStack")
+                && !trimmed.hasPrefix("if ")
+                && !trimmed.hasPrefix("Spacer") {
+                collected.append(line)
+            } else if collected.isEmpty && trimmed.hasPrefix(").") {
+                collected.append(line)
+            } else {
+                break
+            }
+        }
+        return collected.joined(separator: "\n")
+    }
+
+    private static func lineNumber(of index: String.Index, in text: String) -> Int {
+        text[..<index].reduce(1) { $0 + ($1 == "\n" ? 1 : 0) }
+    }
 }
 
 private final class ProbeReadableStorage: DriveReadable, @unchecked Sendable {
