@@ -1595,6 +1595,20 @@ extension DriveWorkspace {
     private var finderStatusControl: some View {
         DriveFinderStatusButton(model: model)
     }
+
+    @ViewBuilder
+    var finderApprovalStrip: some View {
+        if !model.readOnly && !(model.account == nil && model.library.isSample) && !dismissedFinderApprovalStrip {
+            DriveFinderApprovalStrip(
+                model: model,
+                onboardingMountAttempted: onboardingFinderMountAttempted,
+                dismiss: {
+                    dismissedFinderApprovalStrip = true
+                    onboardingFinderMountAttempted = false
+                }
+            )
+        }
+    }
 }
 
 private struct DriveActiveTransfersPopover: View {
@@ -2313,6 +2327,135 @@ private struct DriveFinderStatusButton: View {
         case .error: .red
         case .syncing, .pendingUpload: .accentColor
         case .upToDate, .offline, .limited, .paused, .none: .secondary
+        }
+    }
+}
+
+/// Pure presentation state for `DriveFinderApprovalStrip` so macOS File Provider and Login Items
+/// approval banners remain unit-testable without instantiating live system extensions.
+struct DriveFinderApprovalStripState: Equatable, Sendable {
+    let message: String
+    let showExtensionsSettings: Bool
+    let showLoginItemsSettings: Bool
+    let showRegisterHelper: Bool
+
+    nonisolated static func resolve(
+        isControllerDisabled: Bool,
+        isMounted: Bool,
+        isRegistered: Bool,
+        isUserEnabled: Bool,
+        hasAccount: Bool,
+        needsLoginItemsApproval: Bool,
+        needsHelperRegistration: Bool,
+        onboardingMountAttempted: Bool,
+        lastError: String?
+    ) -> DriveFinderApprovalStripState? {
+        guard !isControllerDisabled else { return nil }
+        let needsExtensionApproval = isMounted && isRegistered && !isUserEnabled
+        let needsLoginApproval = isMounted && hasAccount && needsLoginItemsApproval
+        let trimmedError = onboardingMountAttempted
+            ? lastError?.trimmingCharacters(in: .whitespacesAndNewlines)
+            : nil
+        let mountError = (trimmedError?.isEmpty == false) ? trimmedError : nil
+        let showHelperRegistration = onboardingMountAttempted && hasAccount && needsHelperRegistration
+
+        guard needsExtensionApproval || needsLoginApproval || showHelperRegistration || mountError != nil else {
+            return nil
+        }
+
+        let message: String
+        if needsExtensionApproval && needsLoginApproval {
+            message = "Approve ATProtoDrive in File Providers and Login Items in System Settings to finish Finder setup."
+        } else if needsExtensionApproval {
+            message = "Enable ATProtoDrive in System Settings → Login Items & Extensions → File Providers to show this drive in Finder."
+        } else if needsLoginApproval {
+            message = "Allow ATProtoDrive in Login Items so My Drive keeps syncing when the app is closed."
+        } else if let mountError {
+            message = mountError
+        } else {
+            message = "Background sync helper is not registered yet."
+        }
+
+        return DriveFinderApprovalStripState(
+            message: message,
+            showExtensionsSettings: needsExtensionApproval,
+            showLoginItemsSettings: needsLoginApproval,
+            showRegisterHelper: showHelperRegistration && !needsLoginApproval
+        )
+    }
+}
+
+private struct DriveFinderApprovalStrip: View {
+    @Bindable var model: DriveBrowser
+    let onboardingMountAttempted: Bool
+    let dismiss: () -> Void
+    @Environment(DriveFinderController.self) private var finderController: DriveFinderController?
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        if let finderController {
+            let teamURI = model.teamDrive?.spaceURI
+            let domainID = teamURI.map { finderController.domainID(forTeamSpaceURI: $0) }
+                ?? finderController.domainID(for: model.account?.id)
+            let isMounted = teamURI.map { finderController.isMounted(forTeamSpaceURI: $0) }
+                ?? finderController.isMounted(for: model.account?.id)
+            let isUserEnabled = teamURI.map { finderController.isUserEnabled(forTeamSpaceURI: $0) }
+                ?? finderController.isUserEnabled(for: model.account?.id)
+
+            if let stripState = DriveFinderApprovalStripState.resolve(
+                isControllerDisabled: finderController.isDisabled,
+                isMounted: isMounted,
+                isRegistered: finderController.registeredDomainIDs.contains(domainID),
+                isUserEnabled: isUserEnabled,
+                hasAccount: model.account != nil,
+                needsLoginItemsApproval: finderController.needsLoginItemsApproval,
+                needsHelperRegistration: finderController.needsHelperRegistration,
+                onboardingMountAttempted: onboardingMountAttempted,
+                lastError: finderController.lastError
+            ) {
+                VStack(spacing: 0) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(DriveTheme.conflictAmber)
+                            .accessibilityHidden(true)
+                        Text(stripState.message)
+                            .font(.callout)
+                            .lineLimit(2)
+                        Spacer(minLength: 0)
+                        if stripState.showExtensionsSettings {
+                            Button("Open Extensions Settings…") {
+                                finderController.openExtensionsSettings()
+                            }
+                            .controlSize(.small)
+                            .fixedSize()
+                        }
+                        if stripState.showLoginItemsSettings {
+                            Button("Open Login Items…") {
+                                finderController.openLoginItemsSettings()
+                            }
+                            .controlSize(.small)
+                            .fixedSize()
+                        }
+                        if stripState.showRegisterHelper {
+                            Button("Register Helper") {
+                                Task { await finderController.retryRegisterBackgroundAgent() }
+                            }
+                            .controlSize(.small)
+                            .fixedSize()
+                        }
+                        Button("Dismiss", systemImage: "xmark", action: dismiss)
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.plain)
+                            .help("Dismiss Finder setup notice")
+                            .accessibilityLabel("Dismiss Finder setup notice")
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(DriveTheme.recessedFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency))
+                    DriveHairline(.horizontal)
+                }
+            }
         }
     }
 }
