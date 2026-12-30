@@ -128,13 +128,13 @@ extension TransferQueue {
             }
         }
         onStart(id)
-        await withTaskCancellationHandler {
+        let finishedJob = await withTaskCancellationHandler {
             await waitForJob(id: id)
         } onCancel: {
             Task { @MainActor in self.cancel(jobID: id) }
         }
         try Task.checkCancellation()
-        if let state = job(id: id)?.state, state == .cancelled || state == .interrupted { throw CancellationError() }
+        if let state = finishedJob?.state, state == .cancelled || state == .interrupted { throw CancellationError() }
         return try await result.value()
     }
 }

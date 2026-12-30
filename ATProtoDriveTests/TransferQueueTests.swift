@@ -1149,6 +1149,115 @@ struct TransferQueueTests {
         #expect(try store.load(normalizeInFlight: false).isEmpty)
     }
 
+    @Test("saturated failure limit keeps preview terminal URL available to waiters while preserving retryable failures")
+    func saturatedFailureLimitPreservesPreviewResultAndRetryableWork() async throws {
+        // Default 200-entry limit saturated with retryable failures.
+        let defaultQueue = TransferQueue.inMemory()
+        var seededFailedIDs: [UUID] = []
+        seededFailedIDs.reserveCapacity(TransferQueue.defaultMaxFinishedHistoryCount)
+        for index in 0..<TransferQueue.defaultMaxFinishedHistoryCount {
+            let failedID = defaultQueue.enqueueAndRun(
+                kind: .blobDownload,
+                title: "failed-\(index)",
+                allowRetry: true
+            ) { _ in
+                throw TransferTestError.transientFailure
+            }
+            seededFailedIDs.append(failedID)
+        }
+        for failedID in seededFailedIDs {
+            await defaultQueue.waitForJob(id: failedID)
+        }
+
+        #expect(defaultQueue.finishedCount == TransferQueue.defaultMaxFinishedHistoryCount)
+        #expect(defaultQueue.retryableCount == TransferQueue.defaultMaxFinishedHistoryCount)
+
+        let previewURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("preview-saturated-\(UUID().uuidString).png")
+        let previewID = defaultQueue.enqueueAndRun(
+            kind: .blobPreview,
+            title: "preview.png"
+        ) { _ in
+            previewURL
+        }
+        let finishedPreviewRecord = await defaultQueue.waitForJob(id: previewID)
+        let finishedPreview = try #require(finishedPreviewRecord)
+        #expect(finishedPreview.state == .completed)
+        #expect(finishedPreview.destinationURL == previewURL)
+        #expect(defaultQueue.terminalResult(for: previewID) == finishedPreview)
+        #expect(defaultQueue.job(id: previewID) == nil)
+        #expect(defaultQueue.finishedCount == TransferQueue.defaultMaxFinishedHistoryCount)
+        #expect(defaultQueue.retryableCount == TransferQueue.defaultMaxFinishedHistoryCount)
+        #expect(seededFailedIDs.allSatisfy { defaultQueue.canRetry(jobID: $0) })
+
+        // Limit of 1 with one retryable failure also preserves both preview URL and retryable failure.
+        let singleQueue = TransferQueue.inMemory(maxFinishedHistoryCount: 1)
+        let singleFailedID = singleQueue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "single-failed",
+            allowRetry: true
+        ) { _ in
+            throw TransferTestError.transientFailure
+        }
+        await singleQueue.waitForJob(id: singleFailedID)
+
+        let singlePreviewURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("preview-single-\(UUID().uuidString).png")
+        let singlePreviewID = singleQueue.enqueueAndRun(
+            kind: .blobPreview,
+            title: "single-preview.png"
+        ) { _ in
+            singlePreviewURL
+        }
+        let singleFinishedRecord = await singleQueue.waitForJob(id: singlePreviewID)
+        let singleFinished = try #require(singleFinishedRecord)
+        #expect(singleFinished.state == .completed)
+        #expect(singleFinished.destinationURL == singlePreviewURL)
+        #expect(singleQueue.job(id: singlePreviewID) == nil)
+        #expect(singleQueue.job(id: singleFailedID)?.state == .failed)
+        #expect(singleQueue.canRetry(jobID: singleFailedID))
+    }
+
+    @Test("saturated failure limit preserves successful download feedback instead of reporting history cleared")
+    func saturatedFailureLimitPreservesDownloadFeedbackAndRetryableWork() async throws {
+        let queue = TransferQueue.inMemory(maxFinishedHistoryCount: 1)
+        let failedID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "existing-failed",
+            allowRetry: true
+        ) { _ in
+            throw TransferTestError.transientFailure
+        }
+        await queue.waitForJob(id: failedID)
+
+        let destinationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("verified-report.pdf")
+        let downloadID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "verified-report.pdf",
+            allowRetry: false
+        ) { _ in
+            destinationURL
+        }
+        let tracking = BlobDownloadFeedback.tracking(downloadID)
+        let finishedRecord = await queue.waitForJob(id: downloadID)
+        let finished = try #require(finishedRecord)
+
+        #expect(finished.state == .completed)
+        #expect(finished.destinationURL == destinationURL)
+        #expect(tracking.resolved(for: finished) == .saved("verified-report.pdf"))
+        #expect(tracking.resolved(in: queue) == .saved("verified-report.pdf"))
+        #expect(queue.job(id: downloadID) == nil)
+        #expect(queue.finishedCount == 1)
+        #expect(queue.job(id: failedID)?.state == .failed)
+        #expect(queue.canRetry(jobID: failedID))
+
+        // Explicit Clear Finished still clears terminal results so cleared feedback remains accurate.
+        queue.clearFinished()
+        #expect(queue.terminalResult(for: downloadID) == nil)
+        #expect(tracking.resolved(in: queue) == .cleared)
+    }
+
     @Test("out-of-order immediate write flushes newer pending debounced snapshot immediately without waiting for timer")
     func immediateWriteNotDelayedByNewerDebouncedRevision() async throws {
         let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-actor-hop-race")
