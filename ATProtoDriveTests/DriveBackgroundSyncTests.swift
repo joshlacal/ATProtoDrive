@@ -3325,6 +3325,7 @@ struct DriveBackgroundSyncTests {
             _ = try await DriveSharedAuthClient.makePersonalStorage(
                 for: "did:plc:absent",
                 configStore: configStore,
+                locksRoot: dir.root.appendingPathComponent("Locks"),
                 clientFactory: { _, _ in (dummyClient, "did:plc:absent") }
             )
         }
@@ -3343,6 +3344,7 @@ struct DriveBackgroundSyncTests {
             _ = try await DriveSharedAuthClient.makePersonalStorage(
                 for: owner,
                 configStore: configStore,
+                locksRoot: dir.root.appendingPathComponent("Locks"),
                 clientFactory: { _, _ in throw InitFailure() }
             )
         }
@@ -3361,6 +3363,7 @@ struct DriveBackgroundSyncTests {
             _ = try await DriveSharedAuthClient.makePersonalStorage(
                 for: owner,
                 configStore: configStore,
+                locksRoot: dir.root.appendingPathComponent("Locks"),
                 clientFactory: { _, _ in (dummyClient, nil) }
             )
         }
