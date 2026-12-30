@@ -984,8 +984,11 @@ public struct LocalBackupBrowserView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(DriveTheme.workspaceCanvas)
-        .focusedSceneValue(\.browserFocusSearchAction, find.action)
-        .onChange(of: find.request) { isSearchFocused = true }
+        .focusedSceneValue(\.browserFocusSearchAction, (loadError == nil && exportError == nil) ? find.action : nil)
+        .onChange(of: find.request) { _, _ in
+            guard loadError == nil, exportError == nil else { return }
+            isSearchFocused = true
+        }
         .task(id: LoadRequest(packageID: package.id, attempt: reloadAttempt)) {
             #if DEBUG
             if skipInitialLoadForPreview { return }
@@ -1087,12 +1090,13 @@ public struct LocalBackupBrowserView: View {
                         .font(.body.weight(.medium))
                 }
                 .buttonStyle(.borderless)
-                .help("Back to Backups")
+                .help("Back to Repository Snapshots")
+                .accessibilityLabel("Back to Repository Snapshots")
             }
 
-            // Breadcrumb: Backups > @handle > Dec 27 Snapshot
+            // Breadcrumb: Repository Snapshots > @handle > Dec 27 Snapshot
             HStack(spacing: 5) {
-                Text("Backups")
+                Text("Repository Snapshots")
                     .foregroundStyle(.secondary)
                     .onTapGesture { onBack?() }
                 Image(systemName: "chevron.right")
@@ -1217,6 +1221,7 @@ public struct LocalBackupBrowserView: View {
             .menuIndicator(.hidden)
             .fixedSize()
             .help("Snapshot actions")
+            .accessibilityLabel("Snapshot actions")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -1773,6 +1778,8 @@ public struct LocalBackupBrowserView: View {
             }
             .buttonStyle(.plain)
             .help(state == .on ? "Deselect all records" : "Select all records")
+            .accessibilityLabel(state == .on ? "Deselect all records" : "Select all records")
+            .accessibilityValue(state == .on ? "Selected" : (state == .mixed ? "Partially selected" : "Not selected"))
 
             Image(systemName: "tray.full")
                 .font(.caption)
@@ -1817,6 +1824,8 @@ public struct LocalBackupBrowserView: View {
             }
             .buttonStyle(.plain)
             .help(state == .on ? "Deselect \(group.nsid)" : "Select all records in \(group.nsid)")
+            .accessibilityLabel(state == .on ? "Deselect \(group.nsid)" : "Select all records in \(group.nsid)")
+            .accessibilityValue(state == .on ? "Selected" : (state == .mixed ? "Partially selected" : "Not selected"))
 
             Image(systemName: "folder.fill")
                 .font(.caption)
@@ -1970,6 +1979,8 @@ public struct LocalBackupBrowserView: View {
             .buttonStyle(.plain)
             .frame(width: 18)
             .help(headerState == .on ? "Deselect visible records" : "Select all visible records")
+            .accessibilityLabel(headerState == .on ? "Deselect visible records" : "Select all visible records")
+            .accessibilityValue(headerState == .on ? "Selected" : (headerState == .mixed ? "Partially selected" : "Not selected"))
 
             // Spacer for hover drag handle column
             Color.clear.frame(width: 10, height: 1)
@@ -2230,6 +2241,7 @@ public struct LocalBackupBrowserView: View {
                 }
                 .buttonStyle(.borderless)
                 .help("Copy JSON")
+                .accessibilityLabel("Copy JSON")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
@@ -2998,7 +3010,8 @@ public struct LocalBackupBrowserView: View {
     private func exportRecords(_ recordsToExport: [BackupRecordEntry]) {
         guard !recordsToExport.isEmpty else { return }
         let targetPkg = activePackage
-        let exportService = backupStore?.service ?? service
+        let store = backupStore
+        let localService = service
         var precomputedBlobsByCID: [String: [BackupReferencedBlob]] = [:]
         precomputedBlobsByCID.reserveCapacity(recordsToExport.count)
         for record in recordsToExport where !record.cid.isEmpty {
@@ -3009,20 +3022,31 @@ public struct LocalBackupBrowserView: View {
         let capturedBlobsByCID = precomputedBlobsByCID
         Task {
             do {
-                let savePanel = NSSavePanel()
-                savePanel.title = "Export Selected Records"
-                savePanel.nameFieldStringValue = "selected-records-\(recordsToExport.count)"
-                savePanel.canCreateDirectories = true
-                guard savePanel.runModal() == .OK, let targetURL = savePanel.url else { return }
-                let summary = try await Self.runOffMainActor {
-                    try exportService.exportSelectedRecords(
+                let summary: BackupSelectiveExportSummary?
+                if let store {
+                    summary = try await store.exportSelectedRecordsToFolder(
                         recordsToExport,
-                        from: targetPkg.packageURL,
-                        to: targetURL,
+                        from: targetPkg,
                         precomputedBlobsByCID: capturedBlobsByCID
                     )
+                } else {
+                    let savePanel = NSSavePanel()
+                    savePanel.title = "Export Selected Records"
+                    savePanel.nameFieldStringValue = "selected-records-\(recordsToExport.count)"
+                    savePanel.canCreateDirectories = true
+                    guard savePanel.runModal() == .OK, let targetURL = savePanel.url else { return }
+                    summary = try await Self.runOffMainActor {
+                        try localService.exportSelectedRecords(
+                            recordsToExport,
+                            from: targetPkg.packageURL,
+                            to: targetURL,
+                            precomputedBlobsByCID: capturedBlobsByCID
+                        )
+                    }
                 }
-                showTransientStatus("Exported \(summary.exportedRecordCount) \(summary.exportedRecordCount == 1 ? "record" : "records")")
+                if let summary {
+                    showTransientStatus("Exported \(summary.exportedRecordCount) \(summary.exportedRecordCount == 1 ? "record" : "records")")
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -3123,6 +3147,12 @@ private struct BackupRecordRowView: View {
             }
             .buttonStyle(.plain)
             .frame(width: 18)
+            .accessibilityLabel(
+                isChecked
+                    ? "Deselect \(entry.collection) \(entry.rkey)"
+                    : "Select \(entry.collection) \(entry.rkey) for export"
+            )
+            .accessibilityValue(isChecked ? "Selected" : "Not selected")
 
             Image(systemName: "line.3.horizontal")
                 .font(.caption2)
@@ -3256,6 +3286,12 @@ private struct BackupJSONTreeRowView: View {
                         .frame(width: 10)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(
+                    row.isExpanded
+                        ? "Collapse \(node.key ?? "section")"
+                        : "Expand \(node.key ?? "section")"
+                )
+                .accessibilityValue(row.isExpanded ? "Expanded" : "Collapsed")
             } else {
                 Color.clear.frame(width: 10, height: 1)
             }
@@ -3281,6 +3317,7 @@ private struct BackupJSONTreeRowView: View {
             }
             .buttonStyle(.plain)
             .help("Copy node value")
+            .accessibilityLabel("Copy \(node.key ?? "value")")
         }
         .padding(.vertical, 2)
     }

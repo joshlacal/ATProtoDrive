@@ -153,6 +153,10 @@ enum DriveDeepLinkResolver {
         }
         return defaultToLocalWhenEmpty ? .local : .unresolved
     }
+
+    static func parseShareLinkURL(_ url: URL) -> SpaceRef? {
+        DriveShareLink.parse(url)
+    }
 }
 
 @MainActor
@@ -166,6 +170,8 @@ private struct BrowserSceneRoot: View {
     @Environment(\.openSettings) private var openSettings
     @Environment(\.openWindow) private var openWindow
     @State private var pendingArchive: DriveArchive.OpenFile?
+    @State private var pendingShareLink: SpaceRef?
+    @State private var shareLinkNotice: String?
     @State private var queuedDeepLink: DriveDeepLinkRoute?
     @State private var session: BrowserSession
     @State private var publicRepositoryStore: PublicRepositoryStore
@@ -183,11 +189,18 @@ private struct BrowserSceneRoot: View {
         isFixtureMode: Bool = false
     ) {
         #if DEBUG
-        let startInSpaces = ProcessInfo.processInfo.environment["ATPROTODRIVE_INITIAL_DESTINATION"] == "spaces"
+        let env = ProcessInfo.processInfo.environment
+        let startInSpaces = env["ATPROTODRIVE_INITIAL_DESTINATION"] == "spaces"
+        let isPublicBrowserFixture = env["ATPROTODRIVE_FIXTURE_MODE"] == "public-browser"
+        let forceDeveloperTools = startInSpaces || isPublicBrowserFixture
         #else
         let startInSpaces = false
+        let forceDeveloperTools = false
         #endif
-        _session = State(initialValue: BrowserSession(selectedSource: startInSpaces || isFixtureMode ? nil : .global(.localDrive)))
+        _session = State(initialValue: BrowserSession(
+            selectedSource: startInSpaces || isFixtureMode ? nil : .global(.localDrive),
+            forceDeveloperTools: forceDeveloperTools
+        ))
         _publicRepositoryStore = State(initialValue: PublicRepositoryStore(
             service: publicRepositoryService,
             blobService: publicBlobService
@@ -243,6 +256,9 @@ private struct BrowserSceneRoot: View {
             if let backup = DriveArchive.OpenFile(url) {
                 DriveAppCoordinator.activateMainWindow(openWindow: openWindow)
                 pendingArchive = backup
+            } else if let shareRef = DriveDeepLinkResolver.parseShareLinkURL(url) {
+                DriveAppCoordinator.activateMainWindow(openWindow: openWindow)
+                routeShareLink(shareRef, allowDeferUntilRestore: true)
             } else if let route = DriveDeepLinkRoute.parse(url) {
                 handleDeepLink(route, allowDeferUntilRestore: true)
             } else if url.scheme?.caseInsensitiveCompare(DriveOAuthConfiguration.callbackScheme) == .orderedSame {
@@ -266,14 +282,57 @@ private struct BrowserSceneRoot: View {
             }
         }
         .onChange(of: appCoordinator.hasCompletedInitialRestore) { _, restored in
-            guard restored, let deferred = queuedDeepLink else { return }
-            queuedDeepLink = nil
-            handleDeepLink(deferred, allowDeferUntilRestore: false)
+            guard restored else { return }
+            if let deferred = queuedDeepLink {
+                queuedDeepLink = nil
+                handleDeepLink(deferred, allowDeferUntilRestore: false)
+            }
+            if let pending = pendingShareLink {
+                if let account = preferredAccount(for: pending) {
+                    pendingShareLink = nil
+                    shareLinkNotice = nil
+                    openShareLink(pending, in: account)
+                } else {
+                    shareLinkNotice = "Connect an ATProto account to open this shared copy. Once signed in, ATProtoDrive will open it automatically."
+                }
+            }
         }
         .onChange(of: accountStore.accounts.count) { _, _ in
-            guard let deferred = queuedDeepLink else { return }
-            queuedDeepLink = nil
-            handleDeepLink(deferred, allowDeferUntilRestore: !appCoordinator.hasCompletedInitialRestore)
+            if let deferred = queuedDeepLink {
+                queuedDeepLink = nil
+                handleDeepLink(deferred, allowDeferUntilRestore: !appCoordinator.hasCompletedInitialRestore)
+            }
+            if let pending = pendingShareLink, let account = preferredAccount(for: pending) {
+                pendingShareLink = nil
+                shareLinkNotice = nil
+                openShareLink(pending, in: account)
+            }
+        }
+        .onChange(of: accountStore.activeAccount?.id) { _, _ in
+            if let pending = pendingShareLink, let account = preferredAccount(for: pending) {
+                pendingShareLink = nil
+                shareLinkNotice = nil
+                openShareLink(pending, in: account)
+            }
+        }
+        .alert(
+            "Sign In to Open Shared Copy",
+            isPresented: Binding(
+                get: { shareLinkNotice != nil },
+                set: { if !$0 { shareLinkNotice = nil } }
+            )
+        ) {
+            Button("Sign In…") {
+                shareLinkNotice = nil
+                session.isAddAccountSheetPresented = true
+            }
+            Button("OK", role: .cancel) {
+                shareLinkNotice = nil
+            }
+        } message: {
+            if let shareLinkNotice {
+                Text(shareLinkNotice)
+            }
         }
         .sheet(item: $pendingArchive) { file in
             DriveArchiveSheet(source: nil, library: library, store: backupStore, queue: transferQueue, initialURL: file.url) {
@@ -537,12 +596,12 @@ private struct BrowserSceneRoot: View {
                 }
             }
         case .account(let did):
-            let source = BrowserSource.account(did: did, destination: .drive)
+            let source = section.accountSource(for: did)
             var path = BrowserPath(source: source)
             path.driveFolder = section == .files ? folderID : nil
             path.driveSelection = itemID
             path.driveSection = section.rawValue
-            if session.selectedSource == source {
+            if session.selectedSource?.accountDriveDID == did {
                 session.navigate(to: path)
             } else {
                 session.selectSource(source)
@@ -564,6 +623,33 @@ private struct BrowserSceneRoot: View {
         case .unresolved:
             break
         }
+    }
+
+    private func preferredAccount(for shareRef: SpaceRef) -> AccountStore.Account? {
+        if let active = accountStore.activeAccount {
+            return active
+        }
+        return accountStore.accounts.first
+    }
+
+    private func routeShareLink(_ shareRef: SpaceRef, allowDeferUntilRestore: Bool) {
+        if let account = preferredAccount(for: shareRef) {
+            shareLinkNotice = nil
+            openShareLink(shareRef, in: account)
+        } else {
+            pendingShareLink = shareRef
+            if !allowDeferUntilRestore || appCoordinator.hasCompletedInitialRestore {
+                shareLinkNotice = "Connect an ATProto account to open this shared copy. Once signed in, ATProtoDrive will open it automatically."
+            }
+        }
+    }
+
+    private func openShareLink(_ shareRef: SpaceRef, in account: AccountStore.Account) {
+        let source: BrowserSource = .account(did: account.id, destination: .sharedDrive)
+        session.selectSource(source)
+        var path = BrowserPath(source: source)
+        path.driveShareURI = shareRef.uriString()
+        session.navigate(to: path)
     }
 }
 
@@ -806,6 +892,7 @@ private struct DriveGeneralSettingsTab: View {
     @AppStorage("ATProtoDrive.showGrid") private var showGrid = false
     @AppStorage("ATProtoDrive.inspectorWidth") private var inspectorWidth = Double(DriveInspectorLayout.inspectorWidth)
     @AppStorage("ATProtoDrive.showRepresentedURL") private var showRepresentedURL = true
+    @AppStorage(BrowserPreferences.showDeveloperToolsKey) private var showDeveloperTools = false
 
     var body: some View {
         Form {
@@ -848,6 +935,13 @@ private struct DriveGeneralSettingsTab: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+            }
+
+            Section("Developer Tools") {
+                Toggle("Show Developer Tools", isOn: $showDeveloperTools)
+                Text("Reveals AT Protocol inspection tools (Overview, Public Records, Public Files, Spaces, Private App State, Opened & Recent repositories, and direct URI actions) in the sidebar and menus.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("Documentation") {
@@ -924,6 +1018,7 @@ private struct DriveFinderSettingsTab: View {
                         .buttonStyle(.borderless)
                         .disabled(finderController.isDisabled)
                         .help("Refresh Finder status")
+                        .accessibilityLabel("Refresh Finder status")
                     }
                 }
 
