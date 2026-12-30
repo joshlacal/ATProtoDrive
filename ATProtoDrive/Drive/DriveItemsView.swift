@@ -75,6 +75,8 @@ struct DriveDragSession: Sendable {
     let snapshot: DriveCatalog
     let storage: any DriveReadable
     let sourceAccounts: Set<String>
+    let trustOrigin: DriveTrustOrigin
+    let applyQuarantine: DriveQuarantine.Applier
     let createdAt: Date
     let expiresAt: Date
     let onError: (@Sendable (any Error) -> Void)?
@@ -148,6 +150,8 @@ final class DriveDragCoordinator: @unchecked Sendable {
         snapshot: DriveCatalog,
         storage: any DriveReadable,
         sourceAccounts: Set<String> = [],
+        trustOrigin: DriveTrustOrigin = .localPersonal,
+        applyQuarantine: @escaping DriveQuarantine.Applier = DriveQuarantine.applyAttribute(to:),
         now: Date? = nil,
         onError: (@Sendable (any Error) -> Void)? = nil
     ) -> DriveDrag {
@@ -161,6 +165,8 @@ final class DriveDragCoordinator: @unchecked Sendable {
             snapshot: snapshot,
             storage: storage,
             sourceAccounts: sourceAccounts,
+            trustOrigin: trustOrigin,
+            applyQuarantine: applyQuarantine,
             createdAt: currentTime,
             expiresAt: currentTime.addingTimeInterval(sessionTTL),
             onError: onError
@@ -196,6 +202,8 @@ final class DriveDragCoordinator: @unchecked Sendable {
             snapshot: model.catalog,
             storage: model.storage,
             sourceAccounts: model.accounts,
+            trustOrigin: model.trustOrigin,
+            applyQuarantine: model.quarantineApplier,
             onError: { [weak model] error in
                 Task { @MainActor in
                     model?.recordError(DriveBrowser.describe(error), in: .workspace)
@@ -330,7 +338,8 @@ enum DriveDragExporter {
         drag: DriveDrag,
         coordinator: DriveDragCoordinator = .shared,
         rootDirectory: URL = defaultExportRootDirectory,
-        cleanupDelay: Duration? = .seconds(60)
+        cleanupDelay: Duration? = .seconds(60),
+        applyQuarantine: DriveQuarantine.Applier? = nil
     ) async throws -> URL {
         guard let session = coordinator.session(for: drag.token) else {
             throw DriveError.missing
@@ -343,7 +352,9 @@ enum DriveDragExporter {
                 drag.ids,
                 from: session.snapshot,
                 storage: session.storage,
-                rootDirectory: rootDirectory
+                rootDirectory: rootDirectory,
+                trustOrigin: session.trustOrigin,
+                applyQuarantine: applyQuarantine ?? session.applyQuarantine
             )
             if let cleanupDelay {
                 scheduleCleanup(of: exportDirectory, after: cleanupDelay)
@@ -360,6 +371,8 @@ enum DriveDragExporter {
         from snapshot: DriveCatalog,
         storage: any DriveReadable,
         rootDirectory: URL = defaultExportRootDirectory,
+        trustOrigin: DriveTrustOrigin = .localPersonal,
+        applyQuarantine: DriveQuarantine.Applier = DriveQuarantine.applyAttribute(to:),
         maximumExpandedBytes: Int64 = DriveFormat.maximumExpandedBytes,
         expansionBaselineBytes: Int64 = DriveFormat.expansionBaselineBytes,
         maximumExpansionFactor: Int64 = DriveFormat.maximumExpansionFactor,
@@ -386,6 +399,8 @@ enum DriveDragExporter {
                 subset,
                 from: storage,
                 to: exportDirectory,
+                trustOrigin: trustOrigin,
+                applyQuarantine: applyQuarantine,
                 maximumExpandedBytes: maximumExpandedBytes,
                 expansionBaselineBytes: expansionBaselineBytes,
                 maximumExpansionFactor: maximumExpansionFactor,
@@ -750,6 +765,8 @@ private final class DriveFilePromiseDragHostView: NSView, NSDraggingSource {
             snapshot: model.catalog,
             storage: model.storage,
             sourceAccounts: model.accounts,
+            trustOrigin: model.trustOrigin,
+            applyQuarantine: model.quarantineApplier,
             onError: { [weak model] error in
                 Task { @MainActor in
                     model?.recordError(DriveBrowser.describe(error), in: .workspace)

@@ -183,11 +183,13 @@ extension DriveWorkspace {
         }
         let snapshot = model.catalog
         let storage = model.storage
+        let trustOrigin = model.trustOrigin
+        let quarantine = model.quarantineApplier
         let browser = model
         Task {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ATD-open-with-\(UUID().uuidString)", isDirectory: true)
             do {
-                let directory = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("ATD-open-with-\(UUID().uuidString)", isDirectory: true)
                 let exportedURL: URL = try await Task.detached(priority: .userInitiated) {
                     let subset = try snapshot.projection(of: [item.id])
                     if subset.byteCount > DriveFormat.maximumQuickLookBytes {
@@ -199,6 +201,8 @@ extension DriveWorkspace {
                         subset,
                         from: storage,
                         to: directory,
+                        trustOrigin: trustOrigin,
+                        applyQuarantine: quarantine,
                         maximumExpandedBytes: DriveFormat.maximumQuickLookBytes
                     )
                     try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: exported.path)
@@ -207,8 +211,10 @@ extension DriveWorkspace {
                 NSWorkspace.shared.open(exportedURL)
                 browser.notice = "Opened a read-only copy of “\(item.name)” in its default app."
             } catch is CancellationError {
+                try? FileManager.default.removeItem(at: directory)
                 return
             } catch {
+                try? FileManager.default.removeItem(at: directory)
                 browser.problem = DriveBrowser.describe(error)
             }
         }

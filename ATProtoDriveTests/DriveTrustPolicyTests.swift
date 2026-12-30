@@ -93,6 +93,32 @@ struct DriveTrustPolicyTests {
         #expect(!DrivePreviewTrustPolicy.isSafePreviewContent(Data("#!/bin/sh\necho pwned\n".utf8), fileName: "disguised.txt"))
         #expect(!DrivePreviewTrustPolicy.isSafePreviewContent(Data([0xCF, 0xFA, 0xED, 0xFE, 0x00, 0x00]), fileName: "binary.png"))
         #expect(!DrivePreviewTrustPolicy.isSafePreviewContent(Data("bplist00\u{00}".utf8), fileName: "archive.txt"))
+
+        // Plain UTF-8 in-app SwiftUI text previews allow .md/.json/.csv/.swift/etc. without widening Quick Look.
+        let inAppTextOnlyNames = [
+            "README.md", "notes.markdown", "config.json", "table.csv",
+            "App.swift", "settings.yaml", "ci.yml", "Cargo.toml", "lib.rs"
+        ]
+        for name in inAppTextOnlyNames {
+            #expect(
+                DrivePreviewTrustPolicy.isSafeInAppTextPreviewFileName(name),
+                "Expected \(name) to be allowed for plain UTF-8 in-app SwiftUI text preview"
+            )
+            #expect(
+                !DrivePreviewTrustPolicy.isSafePreviewFileName(name),
+                "Expected \(name) to remain outside the strict Quick Look passive allowlist"
+            )
+        }
+        for name in blockedNames {
+            #expect(
+                !DrivePreviewTrustPolicy.isSafeInAppTextPreviewFileName(name),
+                "Expected active/binary format \(name) to remain blocked for in-app text preview"
+            )
+        }
+        #expect(DrivePreviewTrustPolicy.isValidUTF8TextPrefix(Data("# Heading\nHello 🌍".utf8)))
+        #expect(DrivePreviewTrustPolicy.isValidUTF8TextPrefix(Data("Hello 🌍".utf8), maxBytes: 8))
+        #expect(!DrivePreviewTrustPolicy.isValidUTF8TextPrefix(Data("null\u{00}byte".utf8)))
+        #expect(!DrivePreviewTrustPolicy.isValidUTF8TextPrefix(Data([0xFF, 0xFE, 0x00, 0x01])))
     }
 
     @Test("DriveQLPreviewRepresentable defaults autostarts to false")
@@ -336,6 +362,144 @@ struct DriveTrustPolicyTests {
         sharedCopyBrowser.openInlinePreview(for: htmlItem)
         #expect(sharedCopyBrowser.preview == nil)
         #expect(sharedCopyBrowser.blockedPreviewNotice?.origin == .sharedCopy)
+    }
+
+    @MainActor
+    @Test("Team Shared Drive and Shared Copy allow plain UTF-8 in-app SwiftUI text previews while blocking Quick Look Pop Out")
+    func teamDriveAllowsInAppUTF8TextPreviewButBlocksQuickLookPopOut() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let library = DriveLibrary(root: dir.root, isSample: true)
+        let mdStep = try await DriveFiles.text("# Release Notes\nAll checks passed.", named: "README.md", parent: nil, catalog: DriveCatalog(), storage: library.disk)
+        let mdID = try #require(mdStep.selection.first)
+        let jsonStep = try await DriveFiles.text("{\"ok\": true}\n", named: "Config.json", parent: nil, catalog: mdStep.catalog, storage: library.disk)
+        let jsonID = try #require(jsonStep.selection.first)
+        let csvStep = try await DriveFiles.text("name,count\nalpha,1\n", named: "Metrics.csv", parent: nil, catalog: jsonStep.catalog, storage: library.disk)
+        let csvID = try #require(csvStep.selection.first)
+        let swiftStep = try await DriveFiles.text("struct Greeter { let name: String }\n", named: "Greeter.swift", parent: nil, catalog: csvStep.catalog, storage: library.disk)
+        let swiftID = try #require(swiftStep.selection.first)
+        let binarySwiftStep = try await DriveFiles.text("not text\u{0000}binary", named: "Disguised.swift", parent: nil, catalog: swiftStep.catalog, storage: library.disk)
+        let binarySwiftID = try #require(binarySwiftStep.selection.first)
+
+        let teamBrowser = DriveBrowser(
+            storage: library.disk,
+            library: library,
+            queue: .inMemory(),
+            teamDrive: Self.makeTeamDriveMetadata()
+        )
+        defer { teamBrowser.clearPreview() }
+        await teamBrowser.load(synchronize: false)
+        #expect(teamBrowser.trustOrigin == .teamSharedDrive)
+
+        for allowedID in [mdID, jsonID, csvID, swiftID] {
+            let item = try #require(teamBrowser.catalog.items[allowedID])
+            teamBrowser.selection = [allowedID]
+            teamBrowser.openInlinePreview(for: item)
+            try await Self.waitUntil {
+                teamBrowser.preview?.lastPathComponent == item.name || teamBrowser.blockedPreviewNotice != nil
+            }
+            let previewURL = try #require(teamBrowser.preview)
+            #expect(previewURL.lastPathComponent == item.name)
+            #expect(teamBrowser.blockedPreviewNotice == nil)
+            #expect(DriveQuarantine.hasAttribute(at: previewURL))
+            #expect(!teamBrowser.orderedPopOutPreviewItems(including: previewURL).contains(previewURL))
+
+            // Quick Look Pop Out remains governed by the strict passive allowlist.
+            await teamBrowser.preparePopOutPreview()
+            #expect(teamBrowser.popOutPreview == nil)
+            #expect(!teamBrowser.quickLookPopOut(item))
+            #expect(teamBrowser.popOutPreview == nil)
+        }
+
+        // Binary/NUL bytes disguised under a text extension are rejected post-export and fail closed.
+        let disguisedItem = try #require(teamBrowser.catalog.items[binarySwiftID])
+        teamBrowser.selection = [binarySwiftID]
+        teamBrowser.openInlinePreview(for: disguisedItem)
+        try await Self.waitUntil { teamBrowser.blockedPreviewNotice != nil }
+        #expect(teamBrowser.preview == nil)
+        #expect(teamBrowser.blockedPreviewNotice?.fileName == "Disguised.swift")
+        #expect(teamBrowser.blockedPreviewNotice?.origin == .teamSharedDrive)
+    }
+
+    @MainActor
+    @Test("DriveDragExporter enforces quarantine and fail-closed cleanup for cross-boundary drag exports")
+    func dragExporterEnforcesQuarantineAndFailClosedCleanup() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let library = DriveLibrary(root: dir.root, isSample: true)
+        var catalog = DriveCatalog()
+        let folderID = try catalog.createFolder(named: "SharedBundle", parent: nil)
+        let first = try await DriveFiles.text("team doc", named: "Plan.md", parent: folderID, catalog: catalog, storage: library.disk)
+        _ = try await DriveFiles.text("<html>active</html>", named: "Preview.html", parent: folderID, catalog: first.catalog, storage: library.disk)
+        let fileID = try #require(first.selection.first)
+
+        let teamBrowser = DriveBrowser(
+            storage: library.disk,
+            library: library,
+            queue: .inMemory(),
+            teamDrive: Self.makeTeamDriveMetadata()
+        )
+        await teamBrowser.load(synchronize: false)
+        #expect(teamBrowser.trustOrigin == .teamSharedDrive)
+
+        let exportRoot = dir.root.appendingPathComponent("DragExports-\(UUID().uuidString)", isDirectory: true)
+        let coordinator = DriveDragCoordinator()
+
+        // 1. Single-file drag from Team Shared Drive applies verified quarantine.
+        let singleDrag = coordinator.makeDrag(from: teamBrowser, itemID: fileID)
+        let singleURL = try await DriveDragExporter.export(
+            drag: singleDrag,
+            coordinator: coordinator,
+            rootDirectory: exportRoot,
+            cleanupDelay: nil
+        )
+        #expect(DriveQuarantine.hasAttribute(at: singleURL))
+
+        // 2. Folder drag from Team Shared Drive quarantines every nested regular file.
+        let appliedNames = OSAllocatedUnfairLock(initialState: Set<String>())
+        let folderDrag = coordinator.makeDrag(from: teamBrowser, itemID: folderID)
+        let folderURL = try await DriveDragExporter.export(
+            drag: folderDrag,
+            coordinator: coordinator,
+            rootDirectory: exportRoot,
+            cleanupDelay: nil,
+            applyQuarantine: { url in
+                try DriveQuarantine.applyAttribute(to: url)
+                appliedNames.withLock { $0.insert(url.lastPathComponent) }
+            }
+        )
+        #expect(appliedNames.withLock { $0 } == Set(["Plan.md", "Preview.html"]))
+        #expect(DriveQuarantine.hasAttribute(at: folderURL.appendingPathComponent("Plan.md")))
+        #expect(DriveQuarantine.hasAttribute(at: folderURL.appendingPathComponent("Preview.html")))
+
+        // 3. Quarantine failure fails closed and removes the temporary export directory.
+        let failRoot = dir.root.appendingPathComponent("DragFailClosed-\(UUID().uuidString)", isDirectory: true)
+        let sharedCopyBrowser = DriveBrowser(
+            storage: library.disk,
+            library: library,
+            queue: .inMemory(),
+            readOnly: true
+        )
+        await sharedCopyBrowser.load(synchronize: false)
+        #expect(sharedCopyBrowser.trustOrigin == .sharedCopy)
+        sharedCopyBrowser.quarantineApplier = { url in
+            throw DriveError.quarantineFailed(path: url.path, reason: "injected drag failure")
+        }
+
+        let failingDrag = coordinator.makeDrag(from: sharedCopyBrowser, itemID: fileID)
+        await #expect(throws: DriveError.self) {
+            _ = try await DriveDragExporter.export(
+                drag: failingDrag,
+                coordinator: coordinator,
+                rootDirectory: failRoot,
+                cleanupDelay: nil
+            )
+        }
+        let leftover = try FileManager.default.contentsOfDirectory(atPath: failRoot.path)
+        #expect(leftover.isEmpty)
+        #expect(coordinator.activeSessionCount == 0)
     }
 
     @MainActor

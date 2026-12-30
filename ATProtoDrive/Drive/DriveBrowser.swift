@@ -3409,7 +3409,15 @@ final class DriveBrowser {
         }
         let origin = trustOrigin
         let quarantine = quarantineApplier
+        let isInAppTextPreview: Bool
+        if case .text = DriveQuickPreviewKind.classify(item: item),
+           DrivePreviewTrustPolicy.isSafeInAppTextPreviewFileName(item.name, contentType: item.contentType) {
+            isInAppTextPreview = true
+        } else {
+            isInAppTextPreview = false
+        }
         if origin.enforcesPassivePreviewAllowlist,
+           !isInAppTextPreview,
            !DrivePreviewTrustPolicy.isSafePreviewFileName(item.name, contentType: item.contentType) {
             cancelPreview()
             clearPreview()
@@ -3503,12 +3511,21 @@ final class DriveBrowser {
                     maximumExpandedBytes: DriveFormat.maximumQuickLookBytes,
                     progress: onProgress
                 )
-                try DrivePreviewTrustPolicy.validatePreview(
-                    fileName: item.name,
-                    contentType: item.contentType,
-                    origin: origin,
-                    fileURL: exported
-                )
+                if isInAppTextPreview {
+                    try DrivePreviewTrustPolicy.validateInAppTextPreview(
+                        fileName: item.name,
+                        contentType: item.contentType,
+                        origin: origin,
+                        fileURL: exported
+                    )
+                } else {
+                    try DrivePreviewTrustPolicy.validatePreview(
+                        fileName: item.name,
+                        contentType: item.contentType,
+                        origin: origin,
+                        fileURL: exported
+                    )
+                }
                 return exported
             }
             self.previewRead = read
@@ -3574,7 +3591,12 @@ final class DriveBrowser {
     func orderedPopOutPreviewItems(including currentURL: URL? = nil) -> [URL] {
         var urls: [URL] = []
         var seen = Set<URL>()
+        let enforceQuickLookAllowlist = trustOrigin.enforcesPassivePreviewAllowlist
         for item in visible where canQuickLook(item) {
+            if enforceQuickLookAllowlist,
+               !DrivePreviewTrustPolicy.isSafePreviewFileName(item.name, contentType: item.contentType) {
+                continue
+            }
             guard let versionID = item.current?.id,
                   let cached = cachedPreviews[item.id],
                   cached.versionID == versionID,
@@ -3583,8 +3605,23 @@ final class DriveBrowser {
                 urls.append(cached.file)
             }
         }
-        if let currentURL, seen.insert(currentURL).inserted {
-            urls.append(currentURL)
+        if let currentURL {
+            let allowCurrent: Bool
+            if enforceQuickLookAllowlist {
+                if case .quickPreview(let stageItem) = stage {
+                    allowCurrent = DrivePreviewTrustPolicy.isSafePreviewFileName(
+                        stageItem.name,
+                        contentType: stageItem.contentType
+                    )
+                } else {
+                    allowCurrent = DrivePreviewTrustPolicy.isSafePreviewFileName(currentURL.lastPathComponent)
+                }
+            } else {
+                allowCurrent = true
+            }
+            if allowCurrent, seen.insert(currentURL).inserted {
+                urls.append(currentURL)
+            }
         }
         return urls
     }
@@ -3593,10 +3630,32 @@ final class DriveBrowser {
     /// from `visible` and presents system Quick Look on the active preview.
     func preparePopOutPreview() async {
         guard let currentURL = preview else { return }
+        let origin = trustOrigin
+        if origin.enforcesPassivePreviewAllowlist {
+            let currentName: String
+            let currentContentType: UTType?
+            if case .quickPreview(let stageItem) = stage {
+                currentName = stageItem.name
+                currentContentType = stageItem.contentType
+            } else {
+                currentName = currentURL.lastPathComponent
+                currentContentType = nil
+            }
+            do {
+                try DrivePreviewTrustPolicy.validatePreview(
+                    fileName: currentName,
+                    contentType: currentContentType,
+                    origin: origin,
+                    fileURL: currentURL
+                )
+            } catch {
+                recordError(Self.describe(error), in: .quickPreview)
+                return
+            }
+        }
         if hasLocalContent {
             let snapshot = catalog
             let source = storage
-            let origin = trustOrigin
             let quarantine = quarantineApplier
             let candidates = visible.filter { item in
                 guard canQuickLook(item),

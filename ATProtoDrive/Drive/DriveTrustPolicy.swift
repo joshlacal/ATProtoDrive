@@ -238,7 +238,17 @@ enum DrivePreviewTrustPolicy {
         "webloc", "url", "inetloc", "term", "terminal", "mobileconfig", "plist"
     ]
 
+    /// File extensions rendered purely as plain UTF-8 text inside SwiftUI (`DriveQuickPreviewStage`)
+    /// rather than handed off to Quick Look (`QLPreviewView`) or external viewers.
+    /// Active, scriptable, and markup formats in `blockedActiveExtensions` remain excluded.
+    static let safeInAppTextPreviewExtensions: Set<String> = [
+        "c", "cc", "cpp", "css", "csv", "go", "h", "hpp", "ini",
+        "java", "json", "kt", "log", "markdown", "md", "rs",
+        "sql", "swift", "text", "toml", "txt", "yaml", "yml"
+    ]
+
     private static let maxContentInspectionBytes = 4096
+    private static let maxInAppTextPreviewBytes = 512 * 1024
 
     static func normalizedMIMEType(_ raw: String?) -> String? {
         guard let raw else { return nil }
@@ -262,7 +272,8 @@ enum DrivePreviewTrustPolicy {
         return safeInlineImageMIMETypes.contains(normalized)
     }
 
-    /// Evaluates whether a file name and optional UTType belong to the passive preview allowlist.
+    /// Evaluates whether a file name and optional UTType belong to the passive Quick Look
+    /// and external-viewer preview allowlist.
     static func isSafePreviewFileName(_ fileName: String, contentType: UTType? = nil) -> Bool {
         let ext = (fileName as NSString).pathExtension.lowercased()
         guard !ext.isEmpty, !blockedActiveExtensions.contains(ext) else {
@@ -278,6 +289,89 @@ enum DrivePreviewTrustPolicy {
             }
         }
         return true
+    }
+
+    /// Evaluates whether a file name and optional UTType are eligible for plain UTF-8 in-app
+    /// SwiftUI text preview (never handed off to Quick Look or external viewers).
+    static func isSafeInAppTextPreviewFileName(_ fileName: String, contentType: UTType? = nil) -> Bool {
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        guard !ext.isEmpty, !blockedActiveExtensions.contains(ext) else {
+            return false
+        }
+        if let contentType, isDisallowedInAppTextUTType(contentType) {
+            return false
+        }
+        if safeInAppTextPreviewExtensions.contains(ext) {
+            return true
+        }
+        if let contentType, contentType.conforms(to: .plainText) {
+            return true
+        }
+        return false
+    }
+
+    /// Validates that a bounded byte prefix decodes cleanly as UTF-8 text without NUL bytes.
+    static func isValidUTF8TextPrefix(
+        _ chunk: Data,
+        maxBytes: Int = maxInAppTextPreviewBytes
+    ) -> Bool {
+        let truncated = chunk.count > maxBytes
+        var endOffset = truncated ? maxBytes : chunk.count
+
+        if truncated && endOffset > 0 {
+            let base = chunk.startIndex
+            let lastByte = chunk[base + endOffset - 1]
+            if lastByte >= 0x80 {
+                var leadOffset = endOffset - 1
+                var continuations = 0
+                while leadOffset > 0 && (chunk[base + leadOffset] & 0xC0) == 0x80 && continuations < 3 {
+                    leadOffset -= 1
+                    continuations += 1
+                }
+                let leadByte = chunk[base + leadOffset]
+                let expectedLength: Int?
+                if (leadByte & 0xE0) == 0xC0 {
+                    expectedLength = 2
+                } else if (leadByte & 0xF0) == 0xE0 {
+                    expectedLength = 3
+                } else if (leadByte & 0xF8) == 0xF0 {
+                    expectedLength = 4
+                } else {
+                    expectedLength = nil
+                }
+                if let expectedLength, (endOffset - leadOffset) < expectedLength {
+                    endOffset = leadOffset
+                }
+            }
+        }
+
+        let usable = chunk.prefix(endOffset)
+        guard let text = String(data: Data(usable), encoding: .utf8) else {
+            return false
+        }
+        return !text.utf8.contains(0)
+    }
+
+    /// Inspects a materialized file on disk to confirm it is valid plain UTF-8 text
+    /// suitable for in-app SwiftUI text preview without falling back to Quick Look.
+    static func isSafeInAppTextPreviewFile(
+        at fileURL: URL,
+        fileName: String? = nil,
+        contentType: UTType? = nil,
+        maxBytes: Int = maxInAppTextPreviewBytes
+    ) -> Bool {
+        let effectiveName = fileName ?? fileURL.lastPathComponent
+        guard isSafeInAppTextPreviewFileName(effectiveName, contentType: contentType) else {
+            return false
+        }
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
+            return false
+        }
+        defer { try? handle.close() }
+        guard let chunk = try? handle.read(upToCount: maxBytes + 1) else {
+            return false
+        }
+        return isValidUTF8TextPrefix(chunk, maxBytes: maxBytes)
     }
 
     /// Checks a leading byte prefix for disguised active or executable content (such as HTML,
@@ -400,6 +494,32 @@ enum DrivePreviewTrustPolicy {
         }
     }
 
+    /// Validates that `fileName` (and optionally the materialized file at `fileURL`) is permitted
+    /// for plain UTF-8 in-app SwiftUI text preview under `origin` (never handed to Quick Look).
+    static func validateInAppTextPreview(
+        fileName: String,
+        contentType: UTType? = nil,
+        origin: DriveTrustOrigin,
+        fileURL: URL? = nil
+    ) throws {
+        guard origin.enforcesPassivePreviewAllowlist else { return }
+        if let fileURL {
+            guard isSafeInAppTextPreviewFile(at: fileURL, fileName: fileName, contentType: contentType) else {
+                throw DriveError.previewFormatNotAllowed(
+                    fileName: fileName,
+                    format: formatLabel(for: fileName, contentType: contentType)
+                )
+            }
+        } else {
+            guard isSafeInAppTextPreviewFileName(fileName, contentType: contentType) else {
+                throw DriveError.previewFormatNotAllowed(
+                    fileName: fileName,
+                    format: formatLabel(for: fileName, contentType: contentType)
+                )
+            }
+        }
+    }
+
     private static func isDisallowedUTType(_ type: UTType) -> Bool {
         let disallowed: [UTType] = [
             .html,
@@ -414,6 +534,26 @@ enum DrivePreviewTrustPolicy {
             .webArchive,
             .propertyList,
             .sourceCode
+        ]
+        for forbidden in disallowed where type.conforms(to: forbidden) {
+            return true
+        }
+        return false
+    }
+
+    private static func isDisallowedInAppTextUTType(_ type: UTType) -> Bool {
+        let disallowed: [UTType] = [
+            .html,
+            .xml,
+            .svg,
+            .script,
+            .executable,
+            .application,
+            .applicationBundle,
+            .package,
+            .diskImage,
+            .webArchive,
+            .propertyList
         ]
         for forbidden in disallowed where type.conforms(to: forbidden) {
             return true
