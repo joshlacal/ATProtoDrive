@@ -21,25 +21,22 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout ATProtoDrive
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: ATProtoDrive
           persist-credentials: false
 
-      - name: Prepare workspace with sibling Swift repositories
-        run: |
-          set -euo pipefail
-          ws="$(mktemp -d "${RUNNER_TEMP}/atprotodrive-compat.XXXXXX")"
-          cp -a . "${ws}/ATProtoDrive"
-          git clone --depth 1 https://github.com/joshlacal/Swan.git "${ws}/Swan"
-          git clone --depth 1 https://github.com/joshlacal/Petrel.git "${ws}/Petrel"
-          echo "COMPAT_REPO=${ws}/ATProtoDrive" >> "${GITHUB_ENV}"
+      - name: Checkout pinned Swift sibling repositories
+        working-directory: ATProtoDrive
+        run: ./.github/scripts/checkout-siblings.sh Swan Petrel
 
       - name: Run manifest compatibility unit tests
-        working-directory: ${{ env.COMPAT_REPO }}
+        working-directory: ATProtoDrive
         run: python3 -m unittest discover -s script -p 'test_swan_manifest_compat.py' -v
 
       - name: Verify Drive and Swan SwiftPM manifests are resolvable together
-        working-directory: ${{ env.COMPAT_REPO }}
+        working-directory: ATProtoDrive
         run: python3 script/verify_swan_manifest_compat.py
 
   audit:
@@ -50,25 +47,22 @@ jobs:
       OSV_SCANNER_VERSION: "v2.8.1"
       OSV_SCANNER_SHA256: "57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f"
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout ATProtoDrive
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: ATProtoDrive
           persist-credentials: false
 
-      - name: Prepare workspace with sibling Rust repositories
-        run: |
-          set -euo pipefail
-          ws="$(mktemp -d "${RUNNER_TEMP}/atprotodrive-audit.XXXXXX")"
-          cp -a . "${ws}/ATProtoDrive"
-          git clone --depth 1 https://github.com/joshlacal/labyrinth.git "${ws}/labyrinth"
-          git clone --depth 1 https://github.com/joshlacal/Petrel.git "${ws}/Petrel"
-          echo "CI_REPO=${ws}/ATProtoDrive" >> "${GITHUB_ENV}"
+      - name: Checkout pinned Rust sibling repositories
+        working-directory: ATProtoDrive
+        run: ./.github/scripts/checkout-siblings.sh labyrinth Petrel catbird-atproto
 
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-deny
 
       - name: Run cargo-deny advisory check
-        working-directory: ${{ env.CI_REPO }}/DriveLabyrinth
+        working-directory: ATProtoDrive/DriveLabyrinth
         run: cargo-deny check advisories
 
       - name: Install verified osv-scanner
@@ -82,13 +76,13 @@ jobs:
           echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
 
       - name: Run OSV-Scanner on DriveLabyrinth/Cargo.lock
-        working-directory: ${{ env.CI_REPO }}
+        working-directory: ATProtoDrive
         run: >
           osv-scanner scan source
           --lockfile=DriveLabyrinth/Cargo.lock
 
       - name: Run OSV-Scanner on SwiftPM Package.resolved
-        working-directory: ${{ env.CI_REPO }}
+        working-directory: ATProtoDrive
         run: >
           osv-scanner scan source
           --lockfile=ATProtoDrive.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
