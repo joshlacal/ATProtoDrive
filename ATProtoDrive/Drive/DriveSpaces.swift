@@ -178,12 +178,11 @@ struct DriveSpaces: Sendable {
             let (status, output) = try await account.client.com.atproto.space.createRecord(input: input)
             guard (200...299).contains(status), let output else { throw DriveError.invalidData }
             return output
-        }, put: { input in
+        }, applyWrites: { input in
             try await checkAccount()
             guard access != .reader, owned else { throw DriveError.readOnly }
-            let (status, output) = try await account.client.com.atproto.space.putRecord(input: input)
-            guard (200...299).contains(status), let output else { throw DriveError.invalidData }
-            return output
+            let (status, _) = try await account.client.com.atproto.space.applyWrites(input: input)
+            guard (200...299).contains(status) else { throw DriveError.invalidData }
         }, getLatestCommit: getLatestCommit, listRepoOps: listRepoOps)
     }
 

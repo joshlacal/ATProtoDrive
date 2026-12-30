@@ -243,6 +243,55 @@ struct LabyrinthVaultCeremonyTests {
         #expect(authorized == .authorized(.password))
     }
 
+    @MainActor
+    @Test func driveBrowserEnforcesOwnerAuthenticationBoundaryForRecoveryCodeRevealAndRotation() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+
+        let host = DriveV3FakeHost()
+        let vaultCode = try DriveSpaceCipher.generateRecoveryCode()
+        let desk = try DriveV3Desk(host, in: folder.root.appendingPathComponent("BrowserVaultDesk"), code: vaultCode)
+        let v3Storage = try desk.storage()
+        _ = try await v3Storage.create(recoveryCode: vaultCode)
+
+        let cloudLibrary = DriveLibrary(root: folder.root.appendingPathComponent("BrowserCloudDrive"))
+        let browser = DriveBrowser(
+            storage: v3Storage,
+            library: cloudLibrary,
+            queue: .inMemory(),
+            ownerAuthenticator: StubDeviceOwnerAuthenticator(result: .cancelled)
+        )
+
+        // Non-secret presence check works without exposing the secret.
+        #expect(try await browser.hasStoredRecoveryCode())
+
+        // Default denying authenticator blocks both reveal and rotation authorization.
+        let deniedReveal = try await browser.revealStoredRecoveryCode()
+        if case .denied(let message) = deniedReveal {
+            #expect(message.contains("cancelled"))
+        } else {
+            Issue.record("Expected .denied from DriveBrowser.revealStoredRecoveryCode(), got \(deniedReveal)")
+        }
+
+        let deniedRotate = await browser.authorizeRecoveryCodeRotation()
+        if case .denied = deniedRotate {
+            // Expected
+        } else {
+            Issue.record("Expected .denied from DriveBrowser.authorizeRecoveryCodeRotation(), got \(deniedRotate)")
+        }
+
+        // Passing an authenticated owner check reveals the code and authorizes rotation.
+        let revealed = try await browser.revealStoredRecoveryCode(
+            authenticator: StubDeviceOwnerAuthenticator(result: .authenticated(.touchID))
+        )
+        #expect(revealed == .revealed(code: vaultCode, method: .touchID))
+
+        let authorized = await browser.authorizeRecoveryCodeRotation(
+            authenticator: StubDeviceOwnerAuthenticator(result: .authenticated(.password))
+        )
+        #expect(authorized == .authorized(.password))
+    }
+
     @Test func archiveRecoveryCardIncludesFilenameAndRoundTripsToCanonicalV2Code() throws {
         let generated = try LabyrinthFrames.generateCode()
         let parsed = try #require(LabyrinthRecoveryCode.parse(generated))

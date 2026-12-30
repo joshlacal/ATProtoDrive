@@ -267,7 +267,7 @@ struct DriveEncryptionSheet: View {
 
     private func refreshStoredKeychainStatus() async {
         do {
-            hasStoredKeychainCode = try await model.storedRecoveryCode() != nil
+            hasStoredKeychainCode = try await model.hasStoredRecoveryCode()
         } catch {
             hasStoredKeychainCode = false
             model.problem = DriveBrowser.describe(error)
@@ -305,10 +305,9 @@ struct DriveEncryptionSheet: View {
         authNotice = nil
         rotationCompleted = false
         do {
-            let outcome = try await DriveRecoveryAuthGate.revealSecret(
-                using: authenticator,
+            let outcome = try await model.revealStoredRecoveryCode(
                 reason: "reveal your Labyrinth recovery code",
-                fetchSecret: { try await model.storedRecoveryCode() }
+                authenticator: authenticator
             )
             switch outcome {
             case .revealed(let secret, let method):
@@ -341,9 +340,9 @@ struct DriveEncryptionSheet: View {
         authNotice = nil
         rotationCompleted = false
 
-        let outcome = await DriveRecoveryAuthGate.authorizeAction(
-            using: authenticator,
-            reason: "rotate your Labyrinth recovery code"
+        let outcome = await model.authorizeRecoveryCodeRotation(
+            reason: "rotate your Labyrinth recovery code",
+            authenticator: authenticator
         )
         switch outcome {
         case .authorized(let method):

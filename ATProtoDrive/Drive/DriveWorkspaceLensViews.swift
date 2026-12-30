@@ -778,10 +778,16 @@ private struct LabyrinthVaultInlineContent: View {
     @Bindable var model: DriveBrowser
     let location: String
     let compactInspector: Bool
+    var authenticator: (any DeviceOwnerAuthenticating)?
+    var revealTimeout: Duration = .seconds(60)
 
     @State private var descriptor: DriveSpaceVaultDescriptor?
     @State private var hasStoredKeychainCode = false
     @State private var revealedCode: String?
+    @State private var revealAuthMethod: DeviceOwnerAuthenticationMethod?
+    @State private var revealAutoHideTask: Task<Void, Never>?
+    @State private var authNotice: String?
+    @State private var isAuthenticating = false
     @State private var showingVerify = false
     @State private var verifyCode = LabyrinthRecoveryCode()
     @State private var verifyValidationMessage: String?
@@ -922,14 +928,32 @@ private struct LabyrinthVaultInlineContent: View {
             Divider()
         }
 
+        if let authNotice {
+            Label(authNotice, systemImage: "exclamationmark.shield")
+                .font(.callout)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
         if let revealedCode {
-            LabyrinthRevealedCodeCard(
-                rawCode: revealedCode,
-                accountHandle: model.teamDrive?.groupHandle ?? model.account?.handle,
-                spaceURI: model.spaceStorage?.spaceURI,
-                compact: compactInspector,
-                onHide: { self.revealedCode = nil }
-            )
+            VStack(alignment: .leading, spacing: 6) {
+                if let method = revealAuthMethod {
+                    HStack {
+                        Spacer()
+                        Label(method.verifiedLabel, systemImage: method.symbolName)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(DriveTheme.encryptedGreen)
+                    }
+                }
+                LabyrinthRevealedCodeCard(
+                    rawCode: revealedCode,
+                    accountHandle: model.teamDrive?.groupHandle ?? model.account?.handle,
+                    spaceURI: model.spaceStorage?.spaceURI,
+                    title: "Recovery code (auto-hides after 60 seconds):",
+                    compact: compactInspector,
+                    onHide: { hideRevealedCode() }
+                )
+            }
         } else {
             vaultActionButtons
         }
@@ -974,24 +998,14 @@ private struct LabyrinthVaultInlineContent: View {
     @ViewBuilder
     private var vaultActionButtons: some View {
         let revealButton = Button {
-            Task {
-                do {
-                    model.clearError(for: .workspace)
-                    revealedCode = try await model.storedRecoveryCode()
-                    showingVerify = false
-                    confirmingLock = false
-                    verifyCode.clear()
-                    verificationStatus = nil
-                } catch {
-                    model.recordError(DriveBrowser.describe(error), in: .workspace)
-                }
-            }
+            Task { await authenticateAndRevealRecoveryCode() }
         } label: {
             Label("Reveal Recovery Code", systemImage: "eye")
                 .frame(maxWidth: compactInspector ? .infinity : nil)
         }
         .buttonStyle(.bordered)
         .controlSize(.regular)
+        .disabled(isAuthenticating || model.busy != nil || !hasStoredKeychainCode)
 
         let verifyButton = Button {
             showingVerify.toggle()
@@ -1242,15 +1256,74 @@ private struct LabyrinthVaultInlineContent: View {
 
     private func refreshStoredKeychainStatus() async {
         do {
-            hasStoredKeychainCode = try await model.storedRecoveryCode() != nil
+            hasStoredKeychainCode = try await model.hasStoredRecoveryCode()
         } catch {
             hasStoredKeychainCode = false
             model.recordError(DriveBrowser.describe(error), in: .workspace)
         }
     }
 
-    private func clearAllTransientBuffers() {
+    private func hideRevealedCode() {
+        revealAutoHideTask?.cancel()
+        revealAutoHideTask = nil
         revealedCode = nil
+        revealAuthMethod = nil
+    }
+
+    private func scheduleRevealAutoHide() {
+        revealAutoHideTask?.cancel()
+        let timeout = revealTimeout
+        revealAutoHideTask = Task {
+            do {
+                try await Task.sleep(for: timeout)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            revealedCode = nil
+            revealAuthMethod = nil
+            revealAutoHideTask = nil
+        }
+    }
+
+    private func authenticateAndRevealRecoveryCode() async {
+        guard !isAuthenticating else { return }
+        isAuthenticating = true
+        defer { isAuthenticating = false }
+        model.clearError(for: .workspace)
+        authNotice = nil
+        do {
+            let outcome = try await model.revealStoredRecoveryCode(
+                reason: "reveal your \(location) recovery code",
+                authenticator: authenticator
+            )
+            switch outcome {
+            case .revealed(let secret, let method):
+                revealedCode = secret
+                revealAuthMethod = method
+                showingVerify = false
+                confirmingLock = false
+                verifyCode.clear()
+                verifyValidationMessage = nil
+                verificationStatus = nil
+                scheduleRevealAutoHide()
+            case .unavailable(let message):
+                hasStoredKeychainCode = false
+                hideRevealedCode()
+                authNotice = message
+            case .denied(let message):
+                hideRevealedCode()
+                authNotice = message
+            }
+        } catch {
+            hideRevealedCode()
+            model.recordError(DriveBrowser.describe(error), in: .workspace)
+        }
+    }
+
+    private func clearAllTransientBuffers() {
+        hideRevealedCode()
+        authNotice = nil
         showingVerify = false
         confirmingLock = false
         hasPendingEdits = false

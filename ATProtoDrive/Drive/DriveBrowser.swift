@@ -365,6 +365,7 @@ final class DriveBrowser {
     private let locksRoot: URL
     private let syncStateRoot: URL
     private let vaultKeyStore: any DriveVaultKeyStore
+    private let ownerAuthenticator: any DeviceOwnerAuthenticating
     var spaceStorage: SpaceDriveStorage? { source as? SpaceDriveStorage }
     var teamStorage: TeamDriveStorage? { source as? TeamDriveStorage }
     var libraryKey: String? { teamDrive.map { TeamDriveMetadata.replicaKey(for: $0.spaceURI) } ?? account?.id }
@@ -1006,7 +1007,8 @@ final class DriveBrowser {
          queue: TransferQueue, readOnly: Bool = false, teamDrive: TeamDriveMetadata? = nil,
          locksRoot: URL = DriveSharedContainer.locksRootURL(),
          syncStateRoot: URL = DriveSharedContainer.syncStateRootURL(),
-         vaultKeyStore: any DriveVaultKeyStore = KeychainDriveVaultKeyStore()) {
+         vaultKeyStore: any DriveVaultKeyStore = KeychainDriveVaultKeyStore(),
+         ownerAuthenticator: any DeviceOwnerAuthenticating = LocalDeviceOwnerAuthenticator()) {
         self.source = storage
         self.teamDrive = teamDrive
         if readOnly {
@@ -1024,6 +1026,7 @@ final class DriveBrowser {
         self.locksRoot = locksRoot
         self.syncStateRoot = syncStateRoot
         self.vaultKeyStore = vaultKeyStore
+        self.ownerAuthenticator = ownerAuthenticator
         if let targetSpaceURI = self.vaultSpaceURI {
             self.vaultLockObserver = NotificationCenter.default.addObserver(
                 forName: SpaceVaultLockRegistry.vaultDidLockNotification,
@@ -1318,18 +1321,23 @@ final class DriveBrowser {
 
     func rotateRecoveryCode(to recoveryCode: String) {
         guard let space = spaceStorage, let owner = account?.id, !readOnly, loaded, isEncrypted else { return }
-        run("Rotating Recovery Code") {
+        let scope: DriveErrorScope = (dialog != nil || comparison != nil) ? .sheet : .workspace
+        let remoteLockURL = DriveCrossProcessLock.remoteLockURL(forAccountDID: owner, locksRoot: locksRoot)
+        run("Rotating Recovery Code", scope: scope) {
             let updated = try await self.queue.driveOperation(
                 "Rotating recovery code",
                 accounts: [owner],
                 onStart: { self.job = $0 },
                 perform: { report in
-                    try await space.rotateRecoveryCode(to: recoveryCode, progress: report)
+                    try await DriveCrossProcessLock.withLock(at: remoteLockURL, timeout: .seconds(30)) {
+                        try await space.rotateRecoveryCode(to: recoveryCode, progress: report)
+                    }
                 }
             )
+            let builtIndex = await Self.buildIndex(for: updated)
             self.isEncrypted = true
             self.vaultLocked = false
-            self.install(updated)
+            self.install(updated, index: builtIndex)
             self.library.changed(owner)
             self.lastToken = self.library.token(owner)
             self.onVaultUnlocked?(owner)
@@ -1503,8 +1511,35 @@ final class DriveBrowser {
         selection = []
     }
 
-    func storedRecoveryCode() async throws -> String? {
-        try await cloud?.storedRecoveryCode()
+    /// Non-secret presence check for whether this Mac's Keychain holds a recovery code for the active drive.
+    func hasStoredRecoveryCode() async throws -> Bool {
+        guard let stored = try await cloud?.storedRecoveryCode() else { return false }
+        return !stored.isEmpty
+    }
+
+    /// Single non-bypassable owner-authentication boundary for revealing a stored recovery code in UI.
+    func revealStoredRecoveryCode(
+        reason: String = "reveal your Labyrinth recovery code",
+        authenticator: (any DeviceOwnerAuthenticating)? = nil
+    ) async throws -> DriveRecoveryAuthGate.RevealOutcome {
+        let gateAuthenticator = authenticator ?? ownerAuthenticator
+        return try await DriveRecoveryAuthGate.revealSecret(
+            using: gateAuthenticator,
+            reason: reason,
+            fetchSecret: { try await self.cloud?.storedRecoveryCode() }
+        )
+    }
+
+    /// Single non-bypassable owner-authentication boundary for starting a recovery code rotation in UI.
+    func authorizeRecoveryCodeRotation(
+        reason: String = "rotate your Labyrinth recovery code",
+        authenticator: (any DeviceOwnerAuthenticating)? = nil
+    ) async -> DriveRecoveryAuthGate.ActionOutcome {
+        let gateAuthenticator = authenticator ?? ownerAuthenticator
+        return await DriveRecoveryAuthGate.authorizeAction(
+            using: gateAuthenticator,
+            reason: reason
+        )
     }
 
     /// Exclusive lifecycle/modal track (vault unlock/lock, setup, repair, encryption upgrade, share).
