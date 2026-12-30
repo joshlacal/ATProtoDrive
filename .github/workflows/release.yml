@@ -44,14 +44,6 @@ jobs:
       dry_run: ${{ steps.meta.outputs.dry_run }}
       format: ${{ steps.meta.outputs.format }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
-      petrel_repo: ${{ steps.pins.outputs.petrel_repo }}
-      petrel_ref: ${{ steps.pins.outputs.petrel_ref }}
-      swan_repo: ${{ steps.pins.outputs.swan_repo }}
-      swan_ref: ${{ steps.pins.outputs.swan_ref }}
-      labyrinth_repo: ${{ steps.pins.outputs.labyrinth_repo }}
-      labyrinth_ref: ${{ steps.pins.outputs.labyrinth_ref }}
-      catbird_atproto_repo: ${{ steps.pins.outputs.catbird_atproto_repo }}
-      catbird_atproto_ref: ${{ steps.pins.outputs.catbird_atproto_ref }}
     steps:
       - name: Checkout ATProtoDrive
         uses: actions/checkout@v4
@@ -125,15 +117,13 @@ jobs:
             echo "prerelease=$PRERELEASE"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Verify and load sibling repository pins
-        id: pins
+      - name: Verify sibling repository pins
         env:
           GITHUB_TOKEN: ${{ secrets.SIBLING_REPOS_TOKEN || github.token }}
         run: |
           set -euo pipefail
-          ./script/verify_sibling_pins.sh \
-            --verify-remote \
-            --github-output "$GITHUB_OUTPUT"
+          python3 .github/scripts/check-sibling-pins.py
+          ./script/verify_sibling_pins.sh --verify-remote
 
   build-linux-recovery:
     name: Build Linux atd-recover (${{ matrix.label }})
@@ -155,29 +145,19 @@ jobs:
         with:
           path: workspace/ATProtoDrive
 
-      - name: Checkout pinned Petrel (Rust sibling dependency)
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ needs.prepare.outputs.petrel_repo }}
-          ref: ${{ needs.prepare.outputs.petrel_ref }}
-          token: ${{ secrets.SIBLING_REPOS_TOKEN || github.token }}
-          path: workspace/Petrel
-
-      - name: Checkout pinned labyrinth
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ needs.prepare.outputs.labyrinth_repo }}
-          ref: ${{ needs.prepare.outputs.labyrinth_ref }}
-          token: ${{ secrets.SIBLING_REPOS_TOKEN || github.token }}
-          path: workspace/labyrinth
-
-      - name: Checkout pinned catbird-atproto
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ needs.prepare.outputs.catbird_atproto_repo }}
-          ref: ${{ needs.prepare.outputs.catbird_atproto_ref }}
-          token: ${{ secrets.SIBLING_REPOS_TOKEN || github.token }}
-          path: workspace/catbird-atproto
+      - name: Checkout pinned Rust siblings
+        working-directory: workspace/ATProtoDrive
+        env:
+          SIBLING_REPOS_TOKEN: ${{ secrets.SIBLING_REPOS_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${SIBLING_REPOS_TOKEN:-}" ]]; then
+            AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$SIBLING_REPOS_TOKEN" | base64 | tr -d '\n')"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+            export GIT_CONFIG_VALUE_0="$AUTH_HEADER"
+          fi
+          ./.github/scripts/checkout-siblings.sh labyrinth Petrel catbird-atproto
 
       - name: Install musl-tools
         run: |
@@ -228,37 +208,19 @@ jobs:
           fetch-depth: 0
           path: workspace/ATProtoDrive
 
-      - name: Checkout pinned Petrel
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ needs.prepare.outputs.petrel_repo }}
-          ref: ${{ needs.prepare.outputs.petrel_ref }}
-          token: ${{ secrets.SIBLING_REPOS_TOKEN || github.token }}
-          path: workspace/Petrel
-
-      - name: Checkout pinned Swan
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ needs.prepare.outputs.swan_repo }}
-          ref: ${{ needs.prepare.outputs.swan_ref }}
-          token: ${{ secrets.SIBLING_REPOS_TOKEN || github.token }}
-          path: workspace/Swan
-
-      - name: Checkout pinned labyrinth
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ needs.prepare.outputs.labyrinth_repo }}
-          ref: ${{ needs.prepare.outputs.labyrinth_ref }}
-          token: ${{ secrets.SIBLING_REPOS_TOKEN || github.token }}
-          path: workspace/labyrinth
-
-      - name: Checkout pinned catbird-atproto
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ needs.prepare.outputs.catbird_atproto_repo }}
-          ref: ${{ needs.prepare.outputs.catbird_atproto_ref }}
-          token: ${{ secrets.SIBLING_REPOS_TOKEN || github.token }}
-          path: workspace/catbird-atproto
+      - name: Checkout all pinned sibling repositories
+        working-directory: workspace/ATProtoDrive
+        env:
+          SIBLING_REPOS_TOKEN: ${{ secrets.SIBLING_REPOS_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${SIBLING_REPOS_TOKEN:-}" ]]; then
+            AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$SIBLING_REPOS_TOKEN" | base64 | tr -d '\n')"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+            export GIT_CONFIG_VALUE_0="$AUTH_HEADER"
+          fi
+          ./.github/scripts/checkout-siblings.sh --all
 
       - name: Download prebuilt Linux recovery binaries
         uses: actions/download-artifact@v4

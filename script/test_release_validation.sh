@@ -6,7 +6,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERIFY_SCRIPT="$ROOT_DIR/script/verify_sibling_pins.sh"
 RELEASE_SCRIPT="$ROOT_DIR/script/release.sh"
-PINS_FILE="$ROOT_DIR/.github/sibling-pins.env"
+PINS_FILE="$ROOT_DIR/.github/sibling-pins.json"
+LEGACY_PINS_FILE="$ROOT_DIR/.github/sibling-pins.env"
+CHECK_PINS_SCRIPT="$ROOT_DIR/.github/scripts/check-sibling-pins.py"
 WORKFLOW_FILE="$ROOT_DIR/.github/workflows/release.yml"
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/atd-release-validation.XXXXXX")"
@@ -28,10 +30,18 @@ write_pins_variant() {
   local dest="$1"
   local key="$2"
   local new_val="$3"
-  awk -F= -v k="$key" -v v="$new_val" '
-    $1 == k { print k "=" v; next }
-    { print }
-  ' "$PINS_FILE" > "$dest"
+  python3 - "$PINS_FILE" "$dest" "$key" "$new_val" <<'PY'
+import json
+import sys
+
+src, dst, key, val = sys.argv[1:5]
+with open(src, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+data[key] = val
+with open(dst, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2, sort_keys=True)
+    fh.write("\n")
+PY
 }
 
 expect_verify_rejects() {
@@ -49,7 +59,16 @@ expect_verify_rejects() {
 
 echo "==> Running local no-publish release pin validation tests"
 
-# 1. Checked-in .github/sibling-pins.env passes and emits 40-char hex SHAs to GITHUB_OUTPUT
+# 0. Single source of truth: .github/sibling-pins.env must not exist, and check-sibling-pins.py passes
+if [[ -e "$LEGACY_PINS_FILE" ]]; then
+  fail "duplicate sibling pin file still exists: $LEGACY_PINS_FILE"
+fi
+pass "no duplicate .github/sibling-pins.env file exists"
+
+python3 "$CHECK_PINS_SCRIPT" >/dev/null
+pass ".github/scripts/check-sibling-pins.py validates .github/sibling-pins.json and all workflows"
+
+# 1. Checked-in .github/sibling-pins.json passes and emits 40-char hex SHAs to GITHUB_OUTPUT
 GH_OUT="$TMP_DIR/github_output.txt"
 "$VERIFY_SCRIPT" --pins-file "$PINS_FILE" --github-output "$GH_OUT" >/dev/null
 for key in petrel_ref swan_ref labyrinth_ref catbird_atproto_ref; do
@@ -58,55 +77,76 @@ for key in petrel_ref swan_ref labyrinth_ref catbird_atproto_ref; do
     fail "checked-in pins emitted non-40-char SHA for $key: '$val'"
   fi
 done
-pass "checked-in .github/sibling-pins.env validates and emits exact 40-char SHAs"
+pass "checked-in .github/sibling-pins.json validates and emits exact 40-char SHAs"
 
 # 2. Rejects symbolic 'main' branch ref for each of the four siblings
-for var in PETREL_REF SWAN_REF LABYRINTH_REF CATBIRD_ATPROTO_REF; do
-  bad_file="$TMP_DIR/symbolic-main-${var}.env"
-  write_pins_variant "$bad_file" "$var" "main"
-  expect_verify_rejects "rejects symbolic ref 'main' in ${var}" "$bad_file"
+for repo in Petrel Swan labyrinth catbird-atproto; do
+  bad_file="$TMP_DIR/symbolic-main-${repo}.json"
+  write_pins_variant "$bad_file" "$repo" "main"
+  expect_verify_rejects "rejects symbolic ref 'main' in ${repo}" "$bad_file"
 done
 
 # 3. Rejects other symbolic refs (HEAD, refs/heads/*, tags, remote branches)
 for sym_ref in "HEAD" "refs/heads/main" "v1.0.0" "refs/tags/v1.0.0" "origin/main"; do
-  bad_file="$TMP_DIR/symbolic-${TESTS_RUN}.env"
-  write_pins_variant "$bad_file" "PETREL_REF" "$sym_ref"
+  bad_file="$TMP_DIR/symbolic-${TESTS_RUN}.json"
+  write_pins_variant "$bad_file" "Petrel" "$sym_ref"
   expect_verify_rejects "rejects symbolic ref '${sym_ref}'" "$bad_file"
 done
 
 # 4. Rejects abbreviated, overlong, uppercase, and non-hex SHAs
 for bad_sha in \
-  "c89d4f2" \
-  "c89d4f2fd1b9c880f2b1768ef2125a92d349d0d" \
-  "c89d4f2fd1b9c880f2b1768ef2125a92d349d0d20" \
-  "C89D4F2FD1B9C880F2B1768EF2125A92D349D0D2" \
+  "fdfb032" \
+  "fdfb032a8dfb4ebeda4d48d53e92161d0e4f63f" \
+  "fdfb032a8dfb4ebeda4d48d53e92161d0e4f63f30" \
+  "FDFB032A8DFB4EBEDA4D48D53E92161D0E4F63F3" \
   "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" \
   ""; do
-  bad_file="$TMP_DIR/bad-sha-${TESTS_RUN}.env"
-  write_pins_variant "$bad_file" "LABYRINTH_REF" "$bad_sha"
+  bad_file="$TMP_DIR/bad-sha-${TESTS_RUN}.json"
+  write_pins_variant "$bad_file" "labyrinth" "$bad_sha"
   expect_verify_rejects "rejects invalid SHA '${bad_sha}'" "$bad_file"
 done
 
-# 5. Rejects missing key, malformed repo, duplicate key, and unexpected key
-missing_file="$TMP_DIR/missing-ref.env"
-grep -v '^SWAN_REF=' "$PINS_FILE" > "$missing_file"
-expect_verify_rejects "rejects missing SWAN_REF" "$missing_file"
+# 5. Rejects missing key, duplicate JSON key, unexpected key, invalid JSON, and empty object
+missing_file="$TMP_DIR/missing-ref.json"
+python3 - "$PINS_FILE" "$missing_file" <<'PY'
+import json
+import sys
 
-bad_repo_file="$TMP_DIR/bad-repo.env"
-write_pins_variant "$bad_repo_file" "SWAN_REPO" "not-a-repo"
-expect_verify_rejects "rejects malformed SWAN_REPO" "$bad_repo_file"
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+del data["Swan"]
+with open(sys.argv[2], "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2)
+    fh.write("\n")
+PY
+expect_verify_rejects "rejects missing Swan key" "$missing_file"
 
-dup_file="$TMP_DIR/dup-key.env"
-cp "$PINS_FILE" "$dup_file"
-echo "PETREL_REF=c89d4f2fd1b9c880f2b1768ef2125a92d349d0d2" >> "$dup_file"
-expect_verify_rejects "rejects duplicate key" "$dup_file"
+dup_file="$TMP_DIR/dup-key.json"
+cat > "$dup_file" <<'JSON'
+{
+  "Petrel": "fdfb032a8dfb4ebeda4d48d53e92161d0e4f63f3",
+  "Petrel": "fdfb032a8dfb4ebeda4d48d53e92161d0e4f63f3",
+  "Swan": "cdc75e67ea908047e91817493a84c2d2fd1a75ba",
+  "catbird-atproto": "a5b4438fddddcbecbdb22b48fbe8b5c2a05eac7a",
+  "labyrinth": "f3471a9eacced352fed7310aafe789b45bdb1aaf"
+}
+JSON
+expect_verify_rejects "rejects duplicate JSON key" "$dup_file"
 
-unknown_file="$TMP_DIR/unknown-key.env"
-cp "$PINS_FILE" "$unknown_file"
-echo "EXTRA_REF=main" >> "$unknown_file"
-expect_verify_rejects "rejects unexpected key" "$unknown_file"
+unknown_file="$TMP_DIR/unknown-key.json"
+write_pins_variant "$unknown_file" "extra-repo" "fdfb032a8dfb4ebeda4d48d53e92161d0e4f63f3"
+expect_verify_rejects "rejects unexpected sibling key" "$unknown_file"
+
+invalid_json="$TMP_DIR/invalid.json"
+printf '{not valid json\n' > "$invalid_json"
+expect_verify_rejects "rejects invalid JSON" "$invalid_json"
+
+empty_json="$TMP_DIR/empty.json"
+printf '{}\n' > "$empty_json"
+expect_verify_rejects "rejects empty JSON object" "$empty_json"
 
 # 6. Verify release.yml gates all downstream jobs on prepare's remote pin verification
+#    and consumes .github/sibling-pins.json via .github/scripts/checkout-siblings.sh
 python3 - "$WORKFLOW_FILE" <<'PY'
 import pathlib
 import re
@@ -131,9 +171,12 @@ for idx, m in enumerate(job_headers):
 
 assert "prepare" in jobs, "missing prepare job in release.yml"
 prepare_body = jobs["prepare"]
-assert "./script/verify_sibling_pins.sh" in prepare_body, "prepare job must run ./script/verify_sibling_pins.sh"
-assert "--verify-remote" in prepare_body, "prepare job must verify remote commits with --verify-remote"
-assert '--github-output "$GITHUB_OUTPUT"' in prepare_body, "prepare job must emit verified outputs to GITHUB_OUTPUT"
+assert "python3 .github/scripts/check-sibling-pins.py" in prepare_body, (
+    "prepare job must run python3 .github/scripts/check-sibling-pins.py"
+)
+assert "./script/verify_sibling_pins.sh --verify-remote" in prepare_body, (
+    "prepare job must run ./script/verify_sibling_pins.sh --verify-remote"
+)
 
 downstream_jobs = [name for name in jobs if name != "prepare"]
 assert downstream_jobs, "expected downstream release jobs"
@@ -142,14 +185,16 @@ for name in downstream_jobs:
     has_single = bool(re.search(r"^    needs:\s*prepare\s*$", body, re.MULTILINE))
     has_list = bool(re.search(r"^    needs:\n(?:      - .+\n)*      - prepare\s*$", body, re.MULTILINE))
     assert has_single or has_list, f"job '{name}' must depend on 'prepare' before running"
-
-# Ensure every actions/checkout ref uses needs.prepare.outputs.*_ref (never a symbolic ref)
-for ref_line in re.findall(r"^\s*ref:\s*(.+?)\s*$", text, re.MULTILINE):
-    assert re.match(r"^\$\{\{\s*needs\.prepare\.outputs\.[a-z_]+_ref\s*\}\}$", ref_line), (
-        f"unexpected checkout ref in release.yml: {ref_line}"
+    assert "./.github/scripts/checkout-siblings.sh" in body, (
+        f"job '{name}' must check out siblings via ./.github/scripts/checkout-siblings.sh"
     )
+
+assert "sibling-pins.env" not in text, "release.yml must not reference legacy sibling-pins.env"
+assert not re.search(r"^\s*ref:\s*", text, re.MULTILINE), (
+    "release.yml must not use inline checkout ref: overrides; use checkout-siblings.sh instead"
+)
 PY
-pass "release.yml gates all downstream jobs on prepare remote pin verification"
+pass "release.yml gates all downstream jobs on prepare pin checks and uses checkout-siblings.sh"
 
 # 7. Local no-publish release.sh pre-flight check (no signing, no publishing, no tag creation)
 TAGS_BEFORE="$(git -C "$ROOT_DIR" tag --list)"
@@ -166,8 +211,8 @@ if [[ ! -f "$GOOD_OUT/RELEASE_NOTES.md" ]]; then
 fi
 pass "no-publish release.sh pre-flight passes with checked-in exact SHAs"
 
-BAD_PINS="$TMP_DIR/release-symbolic.env"
-write_pins_variant "$BAD_PINS" "PETREL_REF" "main"
+BAD_PINS="$TMP_DIR/release-symbolic.json"
+write_pins_variant "$BAD_PINS" "Petrel" "main"
 BAD_OUT="$TMP_DIR/release-bad"
 if ATD_SIBLING_PINS_FILE="$BAD_PINS" "$RELEASE_SCRIPT" \
   --dry-run \

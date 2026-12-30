@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Validates .github/sibling-pins.env so release workflows and local release runs
+# Validates .github/sibling-pins.json so release workflows and local release runs
 # only accept exact 40-character lowercase hex commit SHAs for all four siblings.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PINS_FILE="$ROOT_DIR/.github/sibling-pins.env"
+PINS_FILE="$ROOT_DIR/.github/sibling-pins.json"
+REPO_OWNER="${SIBLING_REPO_OWNER:-joshlacal}"
 VERIFY_REMOTE=0
 GITHUB_OUTPUT_FILE=""
 
@@ -13,7 +14,8 @@ usage() {
 usage: verify_sibling_pins.sh [options]
 
 Options:
-  --pins-file <path>      Path to sibling-pins.env (default: .github/sibling-pins.env)
+  --pins-file <path>      Path to sibling-pins.json (default: .github/sibling-pins.json)
+  --owner <owner>         GitHub owner/org for remote verification (default: joshlacal)
   --verify-remote         Verify each pinned commit exists on GitHub via the GitHub REST API
                           (uses SIBLING_REPOS_TOKEN or GITHUB_TOKEN if set)
   --github-output <path>  Write validated pin outputs in GitHub Actions GITHUB_OUTPUT format
@@ -25,6 +27,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --pins-file)
       PINS_FILE="${2:-}"
+      shift 2
+      ;;
+    --owner)
+      REPO_OWNER="${2:-}"
       shift 2
       ;;
     --verify-remote)
@@ -52,82 +58,71 @@ if [[ -z "$PINS_FILE" || ! -f "$PINS_FILE" ]]; then
   exit 1
 fi
 
-PETREL_REPO=""
-PETREL_REF=""
-SWAN_REPO=""
-SWAN_REF=""
-LABYRINTH_REPO=""
-LABYRINTH_REF=""
-CATBIRD_ATPROTO_REPO=""
-CATBIRD_ATPROTO_REF=""
+if [[ ! "$REPO_OWNER" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  echo "error: invalid GitHub owner '${REPO_OWNER}'" >&2
+  exit 1
+fi
 
-set_unique() {
-  local key="$1"
-  local current="$2"
-  local line_no="$3"
-  if [[ -n "$current" ]]; then
-    echo "error: ${PINS_FILE}:${line_no}: duplicate key '$key'" >&2
-    exit 1
-  fi
-}
+echo "==> Validating sibling repository pins in $PINS_FILE"
 
-line_no=0
-while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
-  line_no=$((line_no + 1))
-  line="${raw_line%$'\r'}"
-  if [[ "$line" =~ ^[[:space:]]*$ || "$line" =~ ^[[:space:]]*# ]]; then
-    continue
-  fi
-  if [[ "$line" != *=* ]]; then
-    echo "error: ${PINS_FILE}:${line_no}: expected KEY=VALUE assignment" >&2
-    exit 1
-  fi
-  key="${line%%=*}"
-  value="${line#*=}"
-  case "$key" in
-    PETREL_REPO)
-      set_unique "$key" "$PETREL_REPO" "$line_no"
-      PETREL_REPO="$value"
-      ;;
-    PETREL_REF)
-      set_unique "$key" "$PETREL_REF" "$line_no"
-      PETREL_REF="$value"
-      ;;
-    SWAN_REPO)
-      set_unique "$key" "$SWAN_REPO" "$line_no"
-      SWAN_REPO="$value"
-      ;;
-    SWAN_REF)
-      set_unique "$key" "$SWAN_REF" "$line_no"
-      SWAN_REF="$value"
-      ;;
-    LABYRINTH_REPO)
-      set_unique "$key" "$LABYRINTH_REPO" "$line_no"
-      LABYRINTH_REPO="$value"
-      ;;
-    LABYRINTH_REF)
-      set_unique "$key" "$LABYRINTH_REF" "$line_no"
-      LABYRINTH_REF="$value"
-      ;;
-    CATBIRD_ATPROTO_REPO)
-      set_unique "$key" "$CATBIRD_ATPROTO_REPO" "$line_no"
-      CATBIRD_ATPROTO_REPO="$value"
-      ;;
-    CATBIRD_ATPROTO_REF)
-      set_unique "$key" "$CATBIRD_ATPROTO_REF" "$line_no"
-      CATBIRD_ATPROTO_REF="$value"
-      ;;
-    *)
-      echo "error: ${PINS_FILE}:${line_no}: unexpected key '$key'" >&2
-      exit 1
-      ;;
-  esac
-done < "$PINS_FILE"
+PARSED_PINS="$(python3 - "$PINS_FILE" <<'PY'
+import json
+import re
+import sys
+
+REQUIRED = ("Petrel", "Swan", "labyrinth", "catbird-atproto")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+pins_path = sys.argv[1]
+
+
+def reject_duplicates(pairs):
+    seen = {}
+    for key, val in pairs:
+        if key in seen:
+            raise ValueError(f"{pins_path}: duplicate key {key!r}")
+        seen[key] = val
+    return seen
+
+
+try:
+    with open(pins_path, "r", encoding="utf-8") as fh:
+        data = json.load(fh, object_pairs_hook=reject_duplicates)
+except (OSError, json.JSONDecodeError, ValueError) as exc:
+    print(f"error: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+if not isinstance(data, dict) or not data:
+    print(f"error: {pins_path}: must be a non-empty JSON object", file=sys.stderr)
+    sys.exit(1)
+
+unexpected = sorted(set(data.keys()) - set(REQUIRED))
+if unexpected:
+    print(
+        f"error: {pins_path}: unexpected sibling key(s): {', '.join(unexpected)}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+for name in REQUIRED:
+    if name not in data:
+        print(f"error: {pins_path}: missing required sibling pin {name!r}", file=sys.stderr)
+        sys.exit(1)
+    sha = data[name]
+    if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
+        print(
+            f"error: {pins_path}: {name} must be an exact 40-character lowercase "
+            f"hexadecimal commit SHA; symbolic refs and short SHAs are rejected (got: {sha!r})",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    print(f"{name}\t{sha}")
+PY
+)"
 
 verify_remote_commit() {
   local name="$1"
-  local repo="$2"
-  local ref="$3"
+  local repo="${REPO_OWNER}/${name}"
+  local ref="$2"
   local api_url="https://api.github.com/repos/${repo}/commits/${ref}"
   local token="${SIBLING_REPOS_TOKEN:-${GITHUB_TOKEN:-}}"
   local -a curl_args=(
@@ -161,50 +156,33 @@ verify_remote_commit() {
   echo "    verified remote commit: ${repo}@${ref}"
 }
 
-validate_pin() {
-  local name="$1"
-  local repo_var="$2"
-  local ref_var="$3"
-  local repo="$4"
-  local ref="$5"
+PETREL_REF=""
+SWAN_REF=""
+LABYRINTH_REF=""
+CATBIRD_ATPROTO_REF=""
 
-  if [[ -z "$repo" ]]; then
-    echo "error: ${repo_var} is missing or empty in ${PINS_FILE}" >&2
-    exit 1
-  fi
-  if [[ ! "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
-    echo "error: ${repo_var} must be in 'owner/repo' format (got: '${repo}')" >&2
-    exit 1
-  fi
-  if [[ -z "$ref" ]]; then
-    echo "error: ${ref_var} is missing or empty in ${PINS_FILE}" >&2
-    exit 1
-  fi
-  if [[ ! "$ref" =~ ^[0-9a-f]{40}$ ]]; then
-    echo "error: ${ref_var} must be an exact 40-character lowercase hexadecimal commit SHA; symbolic refs and short SHAs are rejected (got: '${ref}')" >&2
-    exit 1
-  fi
-
+while IFS=$'\t' read -r name sha; do
+  [[ -z "$name" ]] && continue
+  case "$name" in
+    Petrel) PETREL_REF="$sha" ;;
+    Swan) SWAN_REF="$sha" ;;
+    labyrinth) LABYRINTH_REF="$sha" ;;
+    catbird-atproto) CATBIRD_ATPROTO_REF="$sha" ;;
+  esac
   if (( VERIFY_REMOTE )); then
-    verify_remote_commit "$name" "$repo" "$ref"
+    verify_remote_commit "$name" "$sha"
   fi
-}
-
-echo "==> Validating sibling repository pins in $PINS_FILE"
-validate_pin "Petrel" "PETREL_REPO" "PETREL_REF" "$PETREL_REPO" "$PETREL_REF"
-validate_pin "Swan" "SWAN_REPO" "SWAN_REF" "$SWAN_REPO" "$SWAN_REF"
-validate_pin "labyrinth" "LABYRINTH_REPO" "LABYRINTH_REF" "$LABYRINTH_REPO" "$LABYRINTH_REF"
-validate_pin "catbird-atproto" "CATBIRD_ATPROTO_REPO" "CATBIRD_ATPROTO_REF" "$CATBIRD_ATPROTO_REPO" "$CATBIRD_ATPROTO_REF"
+done <<< "$PARSED_PINS"
 
 if [[ -n "$GITHUB_OUTPUT_FILE" ]]; then
   {
-    echo "petrel_repo=${PETREL_REPO}"
+    echo "petrel_repo=${REPO_OWNER}/Petrel"
     echo "petrel_ref=${PETREL_REF}"
-    echo "swan_repo=${SWAN_REPO}"
+    echo "swan_repo=${REPO_OWNER}/Swan"
     echo "swan_ref=${SWAN_REF}"
-    echo "labyrinth_repo=${LABYRINTH_REPO}"
+    echo "labyrinth_repo=${REPO_OWNER}/labyrinth"
     echo "labyrinth_ref=${LABYRINTH_REF}"
-    echo "catbird_atproto_repo=${CATBIRD_ATPROTO_REPO}"
+    echo "catbird_atproto_repo=${REPO_OWNER}/catbird-atproto"
     echo "catbird_atproto_ref=${CATBIRD_ATPROTO_REF}"
   } >> "$GITHUB_OUTPUT_FILE"
 fi
