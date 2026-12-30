@@ -568,7 +568,7 @@ enum DriveConflictStateReconciler {
         waitForLock: Duration? = nil,
         conflictLockTimeout: Duration? = .seconds(5),
         retryLockTimeout: Duration? = .seconds(30),
-        syncStateRoot: URL = DriveSharedContainer.syncStateRoot(),
+        syncStateRoot: URL = DriveSharedContainer.syncStateRootURL(),
         onNotifyChange: (@Sendable (String) async -> Void)? = nil,
         progress: @escaping DriveProgress = { _, _ in }
     ) async throws -> DriveReplica.Snapshot {
