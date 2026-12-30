@@ -31,7 +31,7 @@ final class DriveScaleTests: XCTestCase {
         _ = try source.file("Public sample/Hidden/Retired.txt", bytes: Data("Trashed".utf8))
         _ = try source.file("Public sample/Été – 京都.txt", bytes: Data("Winter".utf8))
         _ = try source.file("Public sample/.empty", bytes: Data())
-        try DiskDriveStorage.makePrivateDirectory(root.appendingPathComponent("Subfolder"))
+        try source.createInputDirectory(root.appendingPathComponent("Subfolder"))
         var data = Data(repeating: 0x52, count: 2 * DriveFormat.blockSize)
         data.append(Data("Final block".utf8))
         let binary = try source.file("Public sample/Subfolder/Data.bin", bytes: data)
@@ -67,7 +67,7 @@ final class DriveScaleTests: XCTestCase {
         defer { source.cleanUp(); output.cleanUp() }
         let library = source.disk
         let root = source.root.appendingPathComponent("Export", isDirectory: true)
-        try DiskDriveStorage.makePrivateDirectory(root)
+        try source.createInputDirectory(root)
         for index in 0..<count {
             _ = try source.file("Export/Set \(index / 64)/Note \(index).txt", bytes: Data("Public fixture \(index)\n".utf8))
         }
