@@ -16,7 +16,7 @@ struct LogRedactionTests {
 
         var errorDescription: String? {
             switch self {
-            case let .failed(path, did):
+            case .failed(let path, let did):
                 return "Failed reading \(path) for \(did)"
             }
         }
@@ -24,11 +24,13 @@ struct LogRedactionTests {
 
     @Test("NSError redacts localizedDescription, paths, DIDs, and handles while preserving domain and code")
     func testNSErrorRedaction() {
+        let sensitiveDescription =
+            "Could not open /Users/alice/Documents/alice.example.com-did:plc:alice123456.atprotodrivebackup"
         let error = NSError(
             domain: NSCocoaErrorDomain,
             code: NSFileReadNoSuchFileError,
             userInfo: [
-                NSLocalizedDescriptionKey: "Could not open /Users/alice/Documents/alice.example.com-did:plc:alice123456.atprotodrivebackup",
+                NSLocalizedDescriptionKey: sensitiveDescription,
                 NSFilePathErrorKey: "/Users/alice/Documents/secret.atprotodrivebackup"
             ]
         )
@@ -50,12 +52,16 @@ struct LogRedactionTests {
 
     @Test("URLError redacts failing URLs and localized descriptions while preserving domain and code")
     func testURLErrorRedaction() {
-        let failingURLString = "https://pds.example.com/xrpc/com.atproto.space.getSpace?space=at:space/did:plc:alice123/com.example.drive/private-skey"
+        let failingURLString =
+            "https://pds.example.com/xrpc/com.atproto.space.getSpace"
+            + "?space=at:space/did:plc:alice123/com.example.drive/private-skey"
+        let offlineDescription =
+            "The Internet connection appears to be offline for alice.example.com (\(failingURLString))"
         let error = URLError(
             .notConnectedToInternet,
             userInfo: [
                 NSURLErrorFailingURLStringErrorKey: failingURLString,
-                NSLocalizedDescriptionKey: "The Internet connection appears to be offline for alice.example.com (\(failingURLString))"
+                NSLocalizedDescriptionKey: offlineDescription
             ]
         )
 
@@ -226,6 +232,18 @@ struct LogRedactionTests {
         #expect(!exchangeSummary.contains("Upstream error"))
     }
 
+    @Test("SpaceDeletionError logs fixed domain without leaking spaceType")
+    func testSpaceDeletionErrorRedaction() {
+        let error = SpaceDeletionError.protectedDriveSpace(SpaceDriveStorage.personalType)
+        let metadata = error.redactedLogMetadata
+        let summary = error.redactedLogSummary
+
+        #expect(metadata.domain == "SpaceDeletionError")
+        #expect(summary == "domain=SpaceDeletionError code=\(metadata.code)")
+        #expect(!summary.contains(SpaceDriveStorage.personalType))
+        #expect(!summary.contains("Cannot delete"))
+    }
+
     @Test("Unfamiliar custom Swift LocalizedError falls back to unknown domain and excludes errorDescription")
     func testCustomSwiftLocalizedErrorRedaction() {
         let error = SamplePrivateError.failed(
@@ -316,6 +334,10 @@ struct LogRedactionTests {
         }
 
         #expect(swiftFileCount > 0)
-        #expect(violations.isEmpty, "Found forbidden privacy: .public interpolations:\n\(violations.joined(separator: "\n"))")
+        let violationSummary = violations.joined(separator: "\n")
+        #expect(
+            violations.isEmpty,
+            "Found forbidden privacy: .public interpolations:\n\(violationSummary)"
+        )
     }
 }

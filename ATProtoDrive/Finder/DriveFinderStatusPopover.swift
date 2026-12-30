@@ -4,7 +4,7 @@ import SwiftUI
 
 struct DriveFinderStatusPopover: View {
     @Bindable var model: DriveBrowser
-    var onOpenDeepLink: (@MainActor (URL) -> Bool)? = nil
+    var onOpenDeepLink: (@MainActor (URL) -> Bool)?
     var dismissPopover: () -> Void
     @Environment(DriveFinderController.self) private var finderController
     @Environment(DriveAppCoordinator.self) private var appCoordinator: DriveAppCoordinator?
@@ -466,6 +466,7 @@ struct DriveFinderStatusPopover: View {
                             .buttonStyle(.borderless)
                             .foregroundStyle(copiedPath ? .green : .secondary)
                             .help("Copy CloudStorage path")
+                            .accessibilityLabel(copiedPath ? "Copied CloudStorage path" : "Copy CloudStorage path")
                         }
                     }
                 }
@@ -614,6 +615,7 @@ struct DriveFinderStatusPopover: View {
             .buttonStyle(.borderless)
             .foregroundStyle(.secondary)
             .help("Reveal in Finder")
+            .accessibilityLabel("Reveal \(item.filename) in Finder")
         }
     }
 

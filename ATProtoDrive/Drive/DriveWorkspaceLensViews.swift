@@ -39,13 +39,15 @@ struct DriveWorkspaceLensHeaderBar: View {
                 lensTabButton(title: "Offline Sync", isSelected: activeLens == .offlineSync) {
                     model.openLens(.offlineSync)
                 }
+            }
+            if model.supportsVaultLens {
                 lensTabButton(title: "Labyrinth Vault", isSelected: activeLens == .vault) {
                     model.openLens(.vault)
                 }
-                if model.rolledBack {
-                    lensTabButton(title: "Server Repair", isSelected: false, tint: DriveTheme.conflictAmber) {
-                        model.openServerRollbackRepair()
-                    }
+            }
+            if model.supportsSyncAndVaultLenses && model.rolledBack {
+                lensTabButton(title: "Server Repair", isSelected: false, tint: DriveTheme.conflictAmber) {
+                    model.openServerRollbackRepair()
                 }
             }
             lensTabButton(title: "Storage", isSelected: activeLens == .storage) {
@@ -165,10 +167,23 @@ struct DriveOfflineSyncLensView: View {
     let close: () -> Void
     let reveal: (DriveItem) -> Void
 
+    @Environment(DriveFinderController.self) private var finderController: DriveFinderController?
     @State private var filterText = ""
     @State private var availabilityFilter: AvailabilityFilter = .all
     @State private var confirmingRemoveOffline = false
     @State private var hoveredItemID: UUID?
+
+    private var isMountedInFinder: Bool {
+        if let finderController, !finderController.isDisabled {
+            if let teamURI = model.teamDrive?.spaceURI {
+                return finderController.isTeamDriveMountedInFinder(teamURI)
+            }
+            if let accountID = model.account?.id {
+                return finderController.isAccountMountedInFinder(accountID)
+            }
+        }
+        return model.isMountedInFinder
+    }
 
     /// Precomputes recursive logical byte totals for every non-trashed folder in O(N) time.
     nonisolated static func folderLogicalSizes(in catalog: DriveCatalog) -> [UUID: Int64] {
@@ -473,9 +488,13 @@ struct DriveOfflineSyncLensView: View {
             Image(systemName: "trash")
                 .foregroundStyle(DriveTheme.destructiveRed)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Remove this offline copy?")
+                Text(isMountedInFinder ? "Unmount from Finder and remove offline copy?" : "Remove this offline copy?")
                     .font(.callout.weight(.semibold))
-                Text("The files in your personal Space will stay on the server. You’ll need a connection to open \(location).")
+                Text(
+                    isMountedInFinder
+                        ? "Finder uses the same local replica for \(location). ATProtoDrive will unmount it from Finder first, then move the offline copy to Finder Trash."
+                        : "The files in your personal Space will stay on the server. You’ll need a connection to open \(location)."
+                )
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -485,9 +504,9 @@ struct DriveOfflineSyncLensView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            Button("Move to Finder Trash", role: .destructive) {
+            Button(isMountedInFinder ? "Unmount from Finder and Move to Trash" : "Move to Finder Trash", role: .destructive) {
                 confirmingRemoveOffline = false
-                model.stopKeepingOffline()
+                model.stopKeepingOffline(unmountFromFinder: isMountedInFinder)
             }
             .buttonStyle(.borderedProminent)
             .tint(.red)
@@ -947,6 +966,7 @@ private struct LabyrinthVaultInlineContent: View {
                     .foregroundStyle(copiedField == field ? DriveTheme.encryptedGreen : .secondary)
             }
             .buttonStyle(.borderless)
+            .accessibilityLabel(copiedField == field ? "Copied \(field)" : "Copy \(field)")
             .help(copiedField == field ? "Copied" : "Copy")
         }
     }
@@ -956,14 +976,14 @@ private struct LabyrinthVaultInlineContent: View {
         let revealButton = Button {
             Task {
                 do {
-                    model.problem = nil
+                    model.clearError(for: .workspace)
                     revealedCode = try await model.storedRecoveryCode()
                     showingVerify = false
                     confirmingLock = false
                     verifyCode.clear()
                     verificationStatus = nil
                 } catch {
-                    model.problem = DriveBrowser.describe(error)
+                    model.recordError(DriveBrowser.describe(error), in: .workspace)
                 }
             }
         } label: {
@@ -1190,7 +1210,7 @@ private struct LabyrinthVaultInlineContent: View {
                     guard let parsed = LabyrinthRecoveryCode.parse(raw),
                           let challenge = LabyrinthRecoveryVerificationChallenge(code: parsed)
                     else {
-                        model.problem = DriveBrowser.describe(DriveError.invalidCode)
+                        model.recordError(DriveBrowser.describe(DriveError.invalidCode), in: .workspace)
                         return
                     }
                     pendingCode = parsed
@@ -1199,7 +1219,7 @@ private struct LabyrinthVaultInlineContent: View {
                     pendingSecondAnswer = ""
                     pendingHasRecordedCard = false
                 } catch {
-                    model.problem = DriveBrowser.describe(error)
+                    model.recordError(DriveBrowser.describe(error), in: .workspace)
                 }
             }
             .buttonStyle(.borderedProminent)
@@ -1225,7 +1245,7 @@ private struct LabyrinthVaultInlineContent: View {
             hasStoredKeychainCode = try await model.storedRecoveryCode() != nil
         } catch {
             hasStoredKeychainCode = false
-            model.problem = DriveBrowser.describe(error)
+            model.recordError(DriveBrowser.describe(error), in: .workspace)
         }
     }
 

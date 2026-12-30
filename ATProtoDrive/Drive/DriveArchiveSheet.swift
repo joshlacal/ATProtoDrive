@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import QuickLook
 import SwiftUI
 
@@ -85,8 +86,13 @@ struct DriveArchiveTreeNode: Identifiable, Sendable {
     let depth: Int
     let children: [DriveArchiveTreeNode]
     let collision: DriveArchiveCollision
-    let descendantIDs: Set<UUID>
+    let preOrderIndex: Int
+    let descendantCount: Int
     let hasDescendantConflict: Bool
+
+    var descendantRange: Range<Int> {
+        (preOrderIndex + 1)..<(preOrderIndex + 1 + descendantCount)
+    }
 }
 
 /// Flattened visible row for rendering the expandable archive tree.
@@ -122,9 +128,16 @@ struct DriveArchiveTree: Sendable {
     let allItemIDs: Set<UUID>
     let expandableFolderIDs: Set<UUID>
     let conflictCount: Int
-    private let parentMap: [UUID: UUID?]
+    /// Flat DFS pre-order list of all node IDs across `filesRoots` followed by `trashRoots`.
+    let preOrderIDs: [UUID]
+    /// Maps each node ID to its index in `preOrderIDs`.
+    let preOrderIndexByID: [UUID: Int]
+    /// Maps each node ID to the exclusive end index of its subtree in `preOrderIDs`.
+    private let subtreeEndByID: [UUID: Int]
+    /// Tree-structure parent map (roots in both Files and Trash sections are omitted).
+    private let parentMap: [UUID: UUID]
+    /// Direct child IDs in tree order.
     private let childrenMap: [UUID: [UUID]]
-    private let descendantMap: [UUID: Set<UUID>]
 
     static func normalizedPath(of item: DriveItem, in catalog: DriveCatalog) -> String {
         let components = catalog.ancestors(of: item).map(\.name) + [item.name]
@@ -134,35 +147,63 @@ struct DriveArchiveTree: Sendable {
     static func build(archive: DriveCatalog, local: DriveCatalog?) -> DriveArchiveTree {
         var localByPath: [String: DriveItem] = [:]
         if let local {
-            for item in local.items.values where !local.isTrashed(item) {
-                localByPath[normalizedPath(of: item, in: local)] = item
+            var localChildren: [UUID?: [DriveItem]] = [:]
+            localChildren.reserveCapacity(local.items.count)
+            for item in local.items.values where item.trashedAt == nil {
+                localChildren[item.parent, default: []].append(item)
             }
+            localByPath.reserveCapacity(local.items.count)
+            func indexLocal(parentID: UUID?, normalizedPrefix: String, depth: Int) {
+                guard depth < DriveFormat.maximumDepth, let children = localChildren[parentID] else { return }
+                for item in children {
+                    let component = DriveFormat.nameKey(item.name)
+                    let normalized = normalizedPrefix.isEmpty ? component : "\(normalizedPrefix)/\(component)"
+                    localByPath[normalized] = item
+                    indexLocal(parentID: item.id, normalizedPrefix: normalized, depth: depth + 1)
+                }
+            }
+            indexLocal(parentID: nil, normalizedPrefix: "", depth: 0)
         }
 
         var childrenByParent: [UUID?: [DriveItem]] = [:]
-        var parentMap: [UUID: UUID?] = [:]
+        childrenByParent.reserveCapacity(archive.items.count)
         for item in archive.items.values {
-            parentMap[item.id] = item.parent
-            childrenByParent[item.parent, default: []].append(item)
+            let parentID = item.parent.flatMap { archive.items[$0] != nil ? $0 : nil }
+            childrenByParent[parentID, default: []].append(item)
+        }
+
+        func itemOrder(_ lhs: DriveItem, _ rhs: DriveItem) -> Bool {
+            if lhs.isFolder != rhs.isFolder { return lhs.isFolder }
+            let order = lhs.name.localizedStandardCompare(rhs.name)
+            return order == .orderedSame ? lhs.id.uuidString < rhs.id.uuidString : order == .orderedAscending
         }
 
         for key in childrenByParent.keys {
-            childrenByParent[key]?.sort { lhs, rhs in
-                if lhs.isFolder != rhs.isFolder { return lhs.isFolder }
-                let order = lhs.name.localizedStandardCompare(rhs.name)
-                return order == .orderedSame ? lhs.id.uuidString < rhs.id.uuidString : order == .orderedAscending
-            }
+            childrenByParent[key]?.sort(by: itemOrder)
         }
 
+        let itemCount = archive.items.count
+        var preOrderIDs: [UUID] = []
+        preOrderIDs.reserveCapacity(itemCount)
+        var preOrderIndexByID: [UUID: Int] = [:]
+        preOrderIndexByID.reserveCapacity(itemCount)
+        var subtreeEndByID: [UUID: Int] = [:]
+        subtreeEndByID.reserveCapacity(itemCount)
+        var parentMap: [UUID: UUID] = [:]
+        parentMap.reserveCapacity(itemCount)
         var childrenIDMap: [UUID: [UUID]] = [:]
-        var descendantMap: [UUID: Set<UUID>] = [:]
+        childrenIDMap.reserveCapacity(itemCount)
         var expandableIDs = Set<UUID>()
+        var discoveredTrashRoots: [(item: DriveItem, displayPrefix: String)] = []
         var conflicts = 0
 
-        func collision(for item: DriveItem, inSection section: DriveArchiveTreeNode.Section) -> DriveArchiveCollision {
+        func collision(
+            for item: DriveItem,
+            normalizedPath: String,
+            inSection section: DriveArchiveTreeNode.Section
+        ) -> DriveArchiveCollision {
             guard section == .files else { return .new }
-            let key = normalizedPath(of: item, in: archive)
-            guard let existing = localByPath[key] else { return .new }
+            guard let existing = localByPath[normalizedPath] else { return .new }
             if item.isFolder && existing.isFolder {
                 return .folderExists
             }
@@ -185,32 +226,78 @@ struct DriveArchiveTree: Sendable {
         func makeNode(
             _ item: DriveItem,
             section: DriveArchiveTreeNode.Section,
-            depth: Int
+            depth: Int,
+            parentInTree: UUID?,
+            displayPrefix: String,
+            normalizedPrefix: String
         ) -> DriveArchiveTreeNode {
-            let directChildren: [DriveItem]
-            if section == .files {
-                directChildren = (childrenByParent[item.id] ?? []).filter { $0.trashedAt == nil }
-            } else {
-                directChildren = childrenByParent[item.id] ?? []
+            let myIndex = preOrderIDs.count
+            preOrderIDs.append(item.id)
+            preOrderIndexByID[item.id] = myIndex
+            if let parentInTree {
+                parentMap[item.id] = parentInTree
             }
-            let childNodes = directChildren.map { makeNode($0, section: section, depth: depth + 1) }
+
+            let displayPath = displayPrefix.isEmpty ? item.name : "\(displayPrefix)/\(item.name)"
+            let normalizedPath: String
+            if section == .files {
+                let component = DriveFormat.nameKey(item.name)
+                normalizedPath = normalizedPrefix.isEmpty ? component : "\(normalizedPrefix)/\(component)"
+            } else {
+                normalizedPath = ""
+            }
+
+            let rawChildren = depth < DriveFormat.maximumDepth ? (childrenByParent[item.id] ?? []) : []
+            var childNodes: [DriveArchiveTreeNode] = []
+            var anyChildConflict = false
+
+            if section == .files {
+                childNodes.reserveCapacity(rawChildren.count)
+                for child in rawChildren {
+                    if child.trashedAt != nil {
+                        discoveredTrashRoots.append((item: child, displayPrefix: displayPath))
+                    } else {
+                        let node = makeNode(
+                            child,
+                            section: .files,
+                            depth: depth + 1,
+                            parentInTree: item.id,
+                            displayPrefix: displayPath,
+                            normalizedPrefix: normalizedPath
+                        )
+                        if node.collision.isConflict || node.hasDescendantConflict {
+                            anyChildConflict = true
+                        }
+                        childNodes.append(node)
+                    }
+                }
+            } else {
+                childNodes.reserveCapacity(rawChildren.count)
+                for child in rawChildren {
+                    let node = makeNode(
+                        child,
+                        section: .trash,
+                        depth: depth + 1,
+                        parentInTree: item.id,
+                        displayPrefix: displayPath,
+                        normalizedPrefix: ""
+                    )
+                    if node.collision.isConflict || node.hasDescendantConflict {
+                        anyChildConflict = true
+                    }
+                    childNodes.append(node)
+                }
+            }
+
+            let subtreeEnd = preOrderIDs.count
+            subtreeEndByID[item.id] = subtreeEnd
+            let descendantCount = subtreeEnd - (myIndex + 1)
             childrenIDMap[item.id] = childNodes.map(\.id)
             if !childNodes.isEmpty {
                 expandableIDs.insert(item.id)
             }
 
-            var descendants = Set<UUID>()
-            var anyChildConflict = false
-            for child in childNodes {
-                descendants.insert(child.id)
-                descendants.formUnion(child.descendantIDs)
-                if child.collision.isConflict || child.hasDescendantConflict {
-                    anyChildConflict = true
-                }
-            }
-            descendantMap[item.id] = descendants
-
-            let itemCollision = collision(for: item, inSection: section)
+            let itemCollision = collision(for: item, normalizedPath: normalizedPath, inSection: section)
             if itemCollision.isConflict {
                 conflicts += 1
             }
@@ -219,29 +306,47 @@ struct DriveArchiveTree: Sendable {
                 id: item.id,
                 item: item,
                 section: section,
-                relativePath: archive.relativePath(of: item),
+                relativePath: displayPath,
                 depth: depth,
                 children: childNodes,
                 collision: itemCollision,
-                descendantIDs: descendants,
+                preOrderIndex: myIndex,
+                descendantCount: descendantCount,
                 hasDescendantConflict: anyChildConflict
             )
         }
 
-        let filesRoots = (childrenByParent[nil] ?? [])
-            .filter { $0.trashedAt == nil }
-            .map { makeNode($0, section: .files, depth: 0) }
+        var filesRoots: [DriveArchiveTreeNode] = []
+        let topLevel = childrenByParent[nil] ?? []
+        filesRoots.reserveCapacity(topLevel.count)
+        for item in topLevel {
+            if item.trashedAt != nil {
+                discoveredTrashRoots.append((item: item, displayPrefix: ""))
+            } else {
+                filesRoots.append(
+                    makeNode(
+                        item,
+                        section: .files,
+                        depth: 0,
+                        parentInTree: nil,
+                        displayPrefix: "",
+                        normalizedPrefix: ""
+                    )
+                )
+            }
+        }
 
-        let trashRootItems = archive.items.values
-            .filter { item in
-                item.trashedAt != nil && !archive.ancestors(of: item).contains(where: { $0.trashedAt != nil })
-            }
-            .sorted { lhs, rhs in
-                if lhs.isFolder != rhs.isFolder { return lhs.isFolder }
-                let order = lhs.name.localizedStandardCompare(rhs.name)
-                return order == .orderedSame ? lhs.id.uuidString < rhs.id.uuidString : order == .orderedAscending
-            }
-        let trashRoots = trashRootItems.map { makeNode($0, section: .trash, depth: 0) }
+        discoveredTrashRoots.sort { itemOrder($0.item, $1.item) }
+        let trashRoots = discoveredTrashRoots.map { entry in
+            makeNode(
+                entry.item,
+                section: .trash,
+                depth: 0,
+                parentInTree: nil,
+                displayPrefix: entry.displayPrefix,
+                normalizedPrefix: ""
+            )
+        }
 
         return DriveArchiveTree(
             filesRoots: filesRoots,
@@ -249,10 +354,35 @@ struct DriveArchiveTree: Sendable {
             allItemIDs: Set(archive.items.keys),
             expandableFolderIDs: expandableIDs,
             conflictCount: conflicts,
+            preOrderIDs: preOrderIDs,
+            preOrderIndexByID: preOrderIndexByID,
+            subtreeEndByID: subtreeEndByID,
             parentMap: parentMap,
-            childrenMap: childrenIDMap,
-            descendantMap: descendantMap
+            childrenMap: childrenIDMap
         )
+    }
+
+    func descendantRange(of id: UUID) -> Range<Int> {
+        guard let start = preOrderIndexByID[id], let end = subtreeEndByID[id], start + 1 <= end else {
+            return 0..<0
+        }
+        return (start + 1)..<end
+    }
+
+    func descendantCount(of id: UUID) -> Int {
+        descendantRange(of: id).count
+    }
+
+    func descendantIDs(of id: UUID) -> ArraySlice<UUID> {
+        preOrderIDs[descendantRange(of: id)]
+    }
+
+    func parentID(of id: UUID) -> UUID? {
+        parentMap[id]
+    }
+
+    func childIDs(of id: UUID) -> [UUID] {
+        childrenMap[id] ?? []
     }
 
     func flattenedRows(
@@ -295,19 +425,19 @@ struct DriveArchiveTree: Sendable {
             let matchesConflict = !conflictsOnly || node.collision.isConflict
             let selfMatches = matchesQuery && matchesConflict
 
-            var childRows: [DriveArchiveTreeRow] = []
+            let slotIndex = rows.count
+            rows.append(DriveArchiveTreeRow(node: node, hasChildren: !node.children.isEmpty, isExpanded: false))
             var anyChildMatches = false
-            for child in node.children {
-                let before = rows.count
-                if visitFiltered(child) {
-                    anyChildMatches = true
-                    childRows.append(contentsOf: rows[before...])
-                }
-                rows.removeSubrange(before...)
+            for child in node.children where visitFiltered(child) {
+                anyChildMatches = true
             }
-            guard selfMatches || anyChildMatches else { return false }
-            rows.append(DriveArchiveTreeRow(node: node, hasChildren: !node.children.isEmpty, isExpanded: anyChildMatches))
-            rows.append(contentsOf: childRows)
+            guard selfMatches || anyChildMatches else {
+                rows.removeLast()
+                return false
+            }
+            if anyChildMatches {
+                rows[slotIndex] = DriveArchiveTreeRow(node: node, hasChildren: !node.children.isEmpty, isExpanded: true)
+            }
             return true
         }
         for root in roots { visitFiltered(root) }
@@ -318,14 +448,18 @@ struct DriveArchiveTree: Sendable {
         if selection.contains(id) {
             return .all
         }
-        guard let descendants = descendantMap[id], !descendants.isEmpty else {
+        let range = descendantRange(of: id)
+        guard !range.isEmpty else {
             return .none
         }
-        let selectedDescendants = descendants.intersection(selection)
-        if selectedDescendants.isEmpty {
+        var selectedCount = 0
+        for index in range where selection.contains(preOrderIDs[index]) {
+            selectedCount += 1
+        }
+        if selectedCount == 0 {
             return .none
         }
-        return selectedDescendants.count == descendants.count ? .all : .partial
+        return selectedCount == range.count ? .all : .partial
     }
 
     /// Computes exact item counts, effective byte total, and Finder extraction eligibility
@@ -338,9 +472,7 @@ struct DriveArchiveTree: Sendable {
         } else {
             var expanded = selection
             for id in selection {
-                if let descendants = descendantMap[id] {
-                    expanded.formUnion(descendants)
-                }
+                expanded.formUnion(descendantIDs(of: id))
             }
             effectiveIDs = expanded
         }
@@ -386,38 +518,313 @@ struct DriveArchiveTree: Sendable {
     /// Toggles `id` with cascading folder selection while preserving exact child deselection
     /// when unchecking an item inside a previously selected folder.
     func toggleSelection(of id: UUID, in selection: inout Set<UUID>) {
-        let descendants = descendantMap[id] ?? []
+        let descendants = descendantIDs(of: id)
         let currentlySelected = selectionState(for: id, in: selection) == .all
 
         if currentlySelected {
             // If an ancestor folder was selected as a whole, expand it into its remaining children first.
             var chain: [UUID] = []
-            var cursor = parentMap[id] ?? nil
+            var cursor = parentID(of: id)
             while let parentID = cursor {
                 chain.append(parentID)
-                cursor = parentMap[parentID] ?? nil
+                cursor = self.parentID(of: parentID)
             }
             for ancestorID in chain.reversed() where selection.contains(ancestorID) {
                 selection.remove(ancestorID)
-                for childID in childrenMap[ancestorID] ?? [] {
+                for childID in childIDs(of: ancestorID) {
                     selection.insert(childID)
                 }
             }
             selection.remove(id)
-            selection.subtract(descendants)
+            for descendantID in descendants {
+                selection.remove(descendantID)
+            }
         } else {
             selection.insert(id)
-            selection.formUnion(descendants)
+            for descendantID in descendants {
+                selection.insert(descendantID)
+            }
             // Promote parent folders whose children are now all selected.
-            var cursor = parentMap[id] ?? nil
+            var cursor = parentID(of: id)
             while let parentID = cursor {
-                let children = childrenMap[parentID] ?? []
+                let children = childIDs(of: parentID)
                 if !children.isEmpty && children.allSatisfy({ selection.contains($0) }) {
                     selection.insert(parentID)
                 }
-                cursor = parentMap[parentID] ?? nil
+                cursor = self.parentID(of: parentID)
             }
         }
+    }
+}
+
+/// Observable explorer state owned by `DriveArchiveSheet`.
+/// Caches flattened rows so focus, preview loading, and selection changes never re-flatten the tree,
+/// and tracks per-folder selected descendant counts so `selectionState(for:)` executes in O(1) time.
+@MainActor @Observable
+final class DriveArchiveExplorerState {
+    private(set) var archiveTree: DriveArchiveTree?
+    private(set) var expandedFolders: Set<UUID> = []
+    private(set) var selection: Set<UUID> = []
+    var focusedItemID: UUID?
+    var loadingPreviewID: UUID?
+    var conflictsOnly = false {
+        didSet {
+            if !suppressFlatten && oldValue != conflictsOnly {
+                recomputeRows()
+            }
+        }
+    }
+    var search = "" {
+        didSet {
+            if !suppressFlatten && oldValue != search {
+                recomputeRows()
+            }
+        }
+    }
+
+    private(set) var filesRows: [DriveArchiveTreeRow] = []
+    private(set) var trashRows: [DriveArchiveTreeRow] = []
+    private(set) var allVisibleRows: [DriveArchiveTreeRow] = []
+
+    private var selectedDescendantCounts: [UUID: Int] = [:]
+
+    @ObservationIgnored
+    private var suppressFlatten = false
+
+    @ObservationIgnored
+    private(set) var flattenCount = 0
+
+    var hasMatches: Bool { !allVisibleRows.isEmpty }
+    var isSelective: Bool { !selection.isEmpty }
+
+    func load(
+        tree: DriveArchiveTree?,
+        initialExpanded: Set<UUID>? = nil,
+        initialSelection: Set<UUID> = [],
+        initialFocusedID: UUID? = nil
+    ) {
+        suppressFlatten = true
+        archiveTree = tree
+        selection = initialSelection
+        selectedDescendantCounts = [:]
+        focusedItemID = initialFocusedID
+        loadingPreviewID = nil
+        conflictsOnly = false
+        search = ""
+        if let tree {
+            expandedFolders = initialExpanded ?? Set(tree.filesRoots.filter { !$0.children.isEmpty }.map(\.id))
+            if !initialSelection.isEmpty {
+                rebuildSelectedDescendantCounts(in: tree)
+            }
+        } else {
+            expandedFolders = []
+        }
+        suppressFlatten = false
+        recomputeRows()
+    }
+
+    func reset() {
+        load(tree: nil)
+    }
+
+    func resetFilters() {
+        guard conflictsOnly || !search.isEmpty else { return }
+        suppressFlatten = true
+        conflictsOnly = false
+        search = ""
+        suppressFlatten = false
+        recomputeRows()
+    }
+
+    func toggleExpanded(_ id: UUID) {
+        if expandedFolders.contains(id) {
+            expandedFolders.remove(id)
+        } else {
+            expandedFolders.insert(id)
+        }
+        recomputeRows()
+    }
+
+    func setExpanded(_ ids: Set<UUID>) {
+        guard expandedFolders != ids else { return }
+        expandedFolders = ids
+        recomputeRows()
+    }
+
+    func selectionState(for id: UUID) -> DriveArchiveTree.SelectionState {
+        if selection.contains(id) {
+            return .all
+        }
+        guard let tree = archiveTree else { return .none }
+        let totalDescendants = tree.descendantCount(of: id)
+        guard totalDescendants > 0 else { return .none }
+        let selectedCount = selectedDescendantCounts[id] ?? 0
+        if selectedCount <= 0 {
+            return .none
+        }
+        return selectedCount == totalDescendants ? .all : .partial
+    }
+
+    func selectAll() {
+        guard let tree = archiveTree else { return }
+        selection = tree.allItemIDs
+        var counts: [UUID: Int] = [:]
+        counts.reserveCapacity(tree.preOrderIDs.count)
+        for id in tree.preOrderIDs {
+            let count = tree.descendantCount(of: id)
+            if count > 0 {
+                counts[id] = count
+            }
+        }
+        selectedDescendantCounts = counts
+    }
+
+    func clearSelection() {
+        guard !selection.isEmpty else { return }
+        selection = []
+        selectedDescendantCounts = [:]
+    }
+
+    func toggleSelection(of id: UUID) {
+        guard let tree = archiveTree, tree.preOrderIndexByID[id] != nil else { return }
+        let descendants = tree.descendantIDs(of: id)
+        let currentlySelected = selectionState(for: id) == .all
+
+        if currentlySelected {
+            // If an ancestor folder was selected as a whole, expand it into its remaining children first.
+            var chain: [UUID] = []
+            var cursor = tree.parentID(of: id)
+            while let parentID = cursor {
+                chain.append(parentID)
+                cursor = tree.parentID(of: parentID)
+            }
+            for ancestorID in chain.reversed() where selection.contains(ancestorID) {
+                removeSingleFromSelection(ancestorID, in: tree)
+                for childID in tree.childIDs(of: ancestorID) {
+                    insertSingleIntoSelection(childID, in: tree)
+                }
+            }
+
+            let wasSelected = selection.contains(id) ? 1 : 0
+            let prevDescSelected = selectedDescendantCounts[id] ?? 0
+            let removedCount = wasSelected + prevDescSelected
+
+            selection.remove(id)
+            selectedDescendantCounts.removeValue(forKey: id)
+            for descendantID in descendants {
+                selection.remove(descendantID)
+                selectedDescendantCounts.removeValue(forKey: descendantID)
+            }
+
+            if removedCount > 0 {
+                var ancestorCursor = tree.parentID(of: id)
+                while let ancestorID = ancestorCursor {
+                    let next = (selectedDescendantCounts[ancestorID] ?? 0) - removedCount
+                    if next <= 0 {
+                        selectedDescendantCounts.removeValue(forKey: ancestorID)
+                    } else {
+                        selectedDescendantCounts[ancestorID] = next
+                    }
+                    ancestorCursor = tree.parentID(of: ancestorID)
+                }
+            }
+        } else {
+            let prevDescSelected = selectedDescendantCounts[id] ?? 0
+            let totalSubtreeNodes = 1 + descendants.count
+            let newlySelected = totalSubtreeNodes - prevDescSelected
+
+            selection.insert(id)
+            if !descendants.isEmpty {
+                selectedDescendantCounts[id] = descendants.count
+            }
+            for descendantID in descendants {
+                selection.insert(descendantID)
+                let count = tree.descendantCount(of: descendantID)
+                if count > 0 {
+                    selectedDescendantCounts[descendantID] = count
+                }
+            }
+
+            if newlySelected > 0 {
+                var ancestorCursor = tree.parentID(of: id)
+                while let ancestorID = ancestorCursor {
+                    selectedDescendantCounts[ancestorID, default: 0] += newlySelected
+                    ancestorCursor = tree.parentID(of: ancestorID)
+                }
+            }
+
+            // Promote parent folders whose children are now all selected.
+            var promoteCursor = tree.parentID(of: id)
+            while let ancestorID = promoteCursor {
+                let children = tree.childIDs(of: ancestorID)
+                if !children.isEmpty && children.allSatisfy({ selection.contains($0) }) {
+                    insertSingleIntoSelection(ancestorID, in: tree)
+                }
+                promoteCursor = tree.parentID(of: ancestorID)
+            }
+        }
+    }
+
+    private func rebuildSelectedDescendantCounts(in tree: DriveArchiveTree) {
+        var counts: [UUID: Int] = [:]
+        for selectedID in selection {
+            var cursor = tree.parentID(of: selectedID)
+            while let ancestorID = cursor {
+                counts[ancestorID, default: 0] += 1
+                cursor = tree.parentID(of: ancestorID)
+            }
+        }
+        selectedDescendantCounts = counts
+    }
+
+    private func insertSingleIntoSelection(_ id: UUID, in tree: DriveArchiveTree) {
+        guard selection.insert(id).inserted else { return }
+        var cursor = tree.parentID(of: id)
+        while let ancestorID = cursor {
+            selectedDescendantCounts[ancestorID, default: 0] += 1
+            cursor = tree.parentID(of: ancestorID)
+        }
+    }
+
+    private func removeSingleFromSelection(_ id: UUID, in tree: DriveArchiveTree) {
+        guard selection.remove(id) != nil else { return }
+        var cursor = tree.parentID(of: id)
+        while let ancestorID = cursor {
+            let next = (selectedDescendantCounts[ancestorID] ?? 0) - 1
+            if next <= 0 {
+                selectedDescendantCounts.removeValue(forKey: ancestorID)
+            } else {
+                selectedDescendantCounts[ancestorID] = next
+            }
+            cursor = tree.parentID(of: ancestorID)
+        }
+    }
+
+    private func recomputeRows() {
+        guard let tree = archiveTree else {
+            filesRows = []
+            trashRows = []
+            allVisibleRows = []
+            return
+        }
+        flattenCount += 1
+        let nextFilesRows = tree.flattenedRows(
+            section: .files,
+            expanded: expandedFolders,
+            filter: search,
+            conflictsOnly: conflictsOnly
+        )
+        let nextTrashRows = conflictsOnly
+            ? []
+            : tree.flattenedRows(
+                section: .trash,
+                expanded: expandedFolders,
+                filter: search,
+                conflictsOnly: false
+            )
+        filesRows = nextFilesRows
+        trashRows = nextTrashRows
+        allVisibleRows = nextFilesRows + nextTrashRows
     }
 }
 
@@ -481,18 +888,11 @@ struct DriveArchiveSheet: View {
     @State private var input: URL?
     @State private var hovering = false
     @State private var summary: DriveArchive.Summary?
-    @State private var archiveTree: DriveArchiveTree?
-    @State private var expandedFolders = Set<UUID>()
-    @State private var selection = Set<UUID>()
-    @State private var conflictsOnly = false
-    @State private var focusedItemID: UUID?
-    @State private var hoveredRowID: UUID?
-    @State private var search = ""
+    @State private var explorer = DriveArchiveExplorerState()
     @FocusState private var searchFocused: Bool
     @FocusState private var codeFieldFocused: Bool
     @State private var previewURL: URL?
     @State private var previewDirectory: URL?
-    @State private var loadingPreviewID: UUID?
     @State private var previewTask: Task<Void, Never>?
     @State private var success: String?
     @State private var output: URL?
@@ -540,16 +940,20 @@ struct DriveArchiveSheet: View {
         self.initialURL = previewInputURL
         _input = State(initialValue: previewInputURL)
         _summary = State(initialValue: previewVerifiedSummary)
-        _archiveTree = State(initialValue: previewTree)
-        _expandedFolders = State(initialValue: previewTree.expandableFolderIDs)
-        _selection = State(initialValue: previewSelection)
-        _focusedItemID = State(initialValue: previewTree.filesRoots.first?.children.first?.id ?? previewTree.filesRoots.first?.id)
+        let previewExplorer = DriveArchiveExplorerState()
+        previewExplorer.load(
+            tree: previewTree,
+            initialExpanded: previewTree.expandableFolderIDs,
+            initialSelection: previewSelection,
+            initialFocusedID: previewTree.filesRoots.first?.children.first?.id ?? previewTree.filesRoots.first?.id
+        )
+        _explorer = State(initialValue: previewExplorer)
     }
     #endif
 
     private var creating: Bool { source != nil }
     private var isVerifiedDriveTree: Bool { summary?.catalog != nil && success == nil }
-    private var isSelective: Bool { !selection.isEmpty }
+    private var isSelective: Bool { explorer.isSelective }
     private var practiceCode: String? { DriveRecoveryResources.practiceCode(for: input) }
     private var recoveryCode: String { practiceCode ?? code }
     private var busy: Bool { task != nil || job != nil }
@@ -679,10 +1083,11 @@ struct DriveArchiveSheet: View {
                         "Opening encrypted backup",
                         accounts: accounts,
                         kind: .blobDownload,
-                        onStart: { job = $0 }
-                    ) { report in
-                        try await attachment.materialize(in: folder, progress: report)
-                    }
+                        onStart: { job = $0 },
+                        perform: { report in
+                            try await attachment.materialize(in: folder, progress: report)
+                        }
+                    )
                     if practiceCode == nil {
                         codeFieldFocused = true
                     }
@@ -845,8 +1250,8 @@ struct DriveArchiveSheet: View {
 
     private var footerBar: some View {
         let selectionSummary: DriveArchiveTree.SelectionSummary? = {
-            guard isVerifiedDriveTree, let catalog = summary?.catalog, let tree = archiveTree else { return nil }
-            return tree.selectionSummary(for: selection, in: catalog)
+            guard isVerifiedDriveTree, let catalog = summary?.catalog, let tree = explorer.archiveTree else { return nil }
+            return tree.selectionSummary(for: explorer.selection, in: catalog)
         }()
 
         return HStack(spacing: 10) {
@@ -1084,7 +1489,6 @@ struct DriveArchiveSheet: View {
             Group {
                 if showCode {
                     Text(code)
-                        .textSelection(.enabled)
                 } else {
                     Text(String(repeating: "•••• ", count: 10).trimmingCharacters(in: .whitespaces))
                         .textSelection(.disabled)
@@ -1252,7 +1656,7 @@ struct DriveArchiveSheet: View {
             if let summary {
                 verifiedStatusStrip(summary: summary)
 
-                if let catalog = summary.catalog, let tree = archiveTree {
+                if let catalog = summary.catalog, let tree = explorer.archiveTree {
                     archiveTreeExplorer(catalog: catalog, tree: tree)
                     destinationExplanationBar
                 } else {
@@ -1335,9 +1739,9 @@ struct DriveArchiveSheet: View {
             .foregroundStyle(DriveTheme.encryptedGreen)
             .monospacedDigit()
 
-            if let tree = archiveTree, tree.conflictCount > 0 {
+            if let tree = explorer.archiveTree, tree.conflictCount > 0 {
                 Button {
-                    conflictsOnly.toggle()
+                    explorer.conflictsOnly.toggle()
                 } label: {
                     Label(
                         "\(tree.conflictCount) \(tree.conflictCount == 1 ? "collision" : "collisions") with On My Mac",
@@ -1349,16 +1753,16 @@ struct DriveArchiveSheet: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(
-                        conflictsOnly ? DriveTheme.conflictAmber.opacity(0.22) : DriveTheme.conflictAmber.opacity(0.10),
+                        explorer.conflictsOnly ? DriveTheme.conflictAmber.opacity(0.22) : DriveTheme.conflictAmber.opacity(0.10),
                         in: Capsule()
                     )
                     .overlay(
                         Capsule()
-                            .strokeBorder(conflictsOnly ? DriveTheme.conflictAmber : DriveTheme.conflictAmber.opacity(0.35), lineWidth: 1)
+                            .strokeBorder(explorer.conflictsOnly ? DriveTheme.conflictAmber : DriveTheme.conflictAmber.opacity(0.35), lineWidth: 1)
                     )
                 }
                 .buttonStyle(.plain)
-                .help(conflictsOnly ? "Show all archived items" : "Filter to items that differ from On My Mac")
+                .help(explorer.conflictsOnly ? "Show all archived items" : "Filter to items that differ from On My Mac")
             }
 
             Spacer()
@@ -1381,10 +1785,11 @@ struct DriveArchiveSheet: View {
     }
 
     private func archiveTreeExplorer(catalog: DriveCatalog, tree: DriveArchiveTree) -> some View {
-        let filesRows = tree.flattenedRows(section: .files, expanded: expandedFolders, filter: search, conflictsOnly: conflictsOnly)
-        let trashRows = conflictsOnly ? [] : tree.flattenedRows(section: .trash, expanded: expandedFolders, filter: search, conflictsOnly: false)
-        let allVisibleRows = filesRows + trashRows
-        let hasMatches = !allVisibleRows.isEmpty
+        @Bindable var bindableExplorer = explorer
+        let filesRows = explorer.filesRows
+        let trashRows = explorer.trashRows
+        let allVisibleRows = explorer.allVisibleRows
+        let hasMatches = explorer.hasMatches
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -1393,16 +1798,16 @@ struct DriveArchiveSheet: View {
                         .foregroundStyle(.secondary)
                         .font(.caption)
                         .accessibilityHidden(true)
-                    TextField("Filter files and folders…", text: $search)
+                    TextField("Filter files and folders…", text: $bindableExplorer.search)
                         .textFieldStyle(.plain)
                         .focused($searchFocused)
                         .onExitCommand {
-                            search = ""
+                            explorer.search = ""
                             searchFocused = false
                         }
-                    if !search.isEmpty {
+                    if !explorer.search.isEmpty {
                         Button("Clear Search", systemImage: "xmark.circle.fill") {
-                            search = ""
+                            explorer.search = ""
                         }
                         .labelStyle(.iconOnly)
                         .buttonStyle(.plain)
@@ -1418,33 +1823,33 @@ struct DriveArchiveSheet: View {
                 )
 
                 if !tree.expandableFolderIDs.isEmpty {
-                    let allExpanded = tree.expandableFolderIDs.isSubset(of: expandedFolders)
+                    let allExpanded = tree.expandableFolderIDs.isSubset(of: explorer.expandedFolders)
                     Button(allExpanded ? "Collapse" : "Expand") {
-                        expandedFolders = allExpanded ? [] : tree.expandableFolderIDs
+                        explorer.setExpanded(allExpanded ? [] : tree.expandableFolderIDs)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .help(allExpanded ? "Collapse all folders" : "Expand all folders")
                 }
 
-                Button(selection.isEmpty ? "Select All" : "Clear Selection") {
-                    if selection.isEmpty {
-                        selection = tree.allItemIDs
+                Button(explorer.selection.isEmpty ? "Select All" : "Clear Selection") {
+                    if explorer.selection.isEmpty {
+                        explorer.selectAll()
                     } else {
-                        selection = []
+                        explorer.clearSelection()
                     }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
-                if let focusedID = focusedItemID,
+                if let focusedID = explorer.focusedItemID,
                    let focused = catalog.items[focusedID],
                    !focused.isFolder,
                    focused.current != nil {
                     Button {
                         previewFile(focused)
                     } label: {
-                        if loadingPreviewID == focused.id {
+                        if explorer.loadingPreviewID == focused.id {
                             ProgressView().controlSize(.mini)
                         } else {
                             Label("Quick Look", systemImage: "eye")
@@ -1452,7 +1857,7 @@ struct DriveArchiveSheet: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(loadingPreviewID != nil)
+                    .disabled(explorer.loadingPreviewID != nil)
                     .help("Quick Look selected file (Space)")
                 }
             }
@@ -1462,14 +1867,14 @@ struct DriveArchiveSheet: View {
                     if !filesRows.isEmpty {
                         treeSectionHeader("Files", count: filesRows.count, symbol: "folder")
                         ForEach(filesRows) { row in
-                            archiveTreeRow(row, tree: tree)
+                            archiveTreeRow(row)
                             Divider().opacity(0.55)
                         }
                     }
                     if !trashRows.isEmpty {
                         treeSectionHeader("Trash", count: trashRows.count, symbol: "trash")
                         ForEach(trashRows) { row in
-                            archiveTreeRow(row, tree: tree)
+                            archiveTreeRow(row)
                             Divider().opacity(0.55)
                         }
                     }
@@ -1485,13 +1890,12 @@ struct DriveArchiveSheet: View {
             .overlay {
                 if !hasMatches {
                     VStack(spacing: 8) {
-                        Text(conflictsOnly ? "No matching collisions." : (search.isEmpty ? "This archive is empty." : "No matching files or folders."))
+                        Text(explorer.conflictsOnly ? "No matching collisions." : (explorer.search.isEmpty ? "This archive is empty." : "No matching files or folders."))
                             .font(.callout)
                             .foregroundStyle(.secondary)
-                        if conflictsOnly || !search.isEmpty {
+                        if explorer.conflictsOnly || !explorer.search.isEmpty {
                             Button("Reset Filters") {
-                                conflictsOnly = false
-                                search = ""
+                                explorer.resetFilters()
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
@@ -1508,7 +1912,7 @@ struct DriveArchiveSheet: View {
             }
             .onKeyPress(.space) {
                 guard !searchFocused,
-                      let focusedID = focusedItemID,
+                      let focusedID = explorer.focusedItemID,
                       let item = catalog.items[focusedID],
                       !item.isFolder,
                       item.current != nil else {
@@ -1523,12 +1927,12 @@ struct DriveArchiveSheet: View {
 
     private func moveFocus(in rows: [DriveArchiveTreeRow], delta: Int) -> KeyPress.Result {
         guard !searchFocused, !rows.isEmpty else { return .ignored }
-        if let currentID = focusedItemID,
+        if let currentID = explorer.focusedItemID,
            let idx = rows.firstIndex(where: { $0.id == currentID }) {
             let next = max(0, min(rows.count - 1, idx + delta))
-            focusedItemID = rows[next].id
+            explorer.focusedItemID = rows[next].id
         } else {
-            focusedItemID = delta > 0 ? rows.first?.id : rows.last?.id
+            explorer.focusedItemID = delta > 0 ? rows.first?.id : rows.last?.id
         }
         return .handled
     }
@@ -1552,168 +1956,41 @@ struct DriveArchiveSheet: View {
         .background(.quaternary.opacity(0.45))
     }
 
-    private func archiveTreeRow(_ row: DriveArchiveTreeRow, tree: DriveArchiveTree) -> some View {
+    private func archiveTreeRow(_ row: DriveArchiveTreeRow) -> some View {
         let node = row.node
         let item = node.item
-        let state = tree.selectionState(for: node.id, in: selection)
-        let isFocused = focusedItemID == node.id
-        let isHovered = hoveredRowID == node.id
-
-        return HStack(spacing: 8) {
-            Color.clear
-                .frame(width: CGFloat(node.depth) * 16, height: 1)
-
-            Button {
-                tree.toggleSelection(of: node.id, in: &selection)
-            } label: {
-                Image(systemName: selectionSymbol(for: state))
-                    .foregroundStyle(state == .none ? Color.secondary : DriveTheme.systemAccent)
-                    .font(.body)
-            }
-            .buttonStyle(.plain)
-            .help(state == .all ? "Deselect" : "Select")
-            .accessibilityLabel("\(state == .all ? "Deselect" : "Select") \(item.name)")
-
-            if row.hasChildren {
-                Button {
-                    if expandedFolders.contains(node.id) {
-                        expandedFolders.remove(node.id)
-                    } else {
-                        expandedFolders.insert(node.id)
-                    }
-                } label: {
-                    Image(systemName: row.isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 12)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("\(row.isExpanded ? "Collapse" : "Expand") \(item.name)")
-            } else {
-                Color.clear.frame(width: 12, height: 1)
-            }
-
-            DriveIcon(item: item, size: 18)
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(item.name)
-                    .font(.body)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                if !item.isFolder && item.versions.count > 1 {
-                    Text("\(item.versions.count) versions")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .monospacedDigit()
-                }
-            }
-
-            Spacer(minLength: 8)
-
-            collisionIndicator(for: node)
-
-            if !item.isFolder {
-                Text(item.displaySize)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                    .frame(minWidth: 64, alignment: .trailing)
-
-                Button {
-                    focusedItemID = node.id
-                    previewFile(item)
-                } label: {
-                    if loadingPreviewID == node.id {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Image(systemName: "eye")
-                            .font(.caption)
-                            .foregroundStyle(isFocused ? DriveTheme.systemAccent : Color.secondary)
-                    }
-                }
-                .buttonStyle(.borderless)
-                .disabled(item.current == nil || loadingPreviewID != nil)
-                .help("Quick Look preview (Space)")
-                .accessibilityLabel("Quick Look \(item.name)")
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .frame(minHeight: 34)
-        .background(isFocused ? DriveTheme.selectionFill : (isHovered ? DriveTheme.hoverFill : Color.clear))
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            if hovering {
-                hoveredRowID = node.id
-            } else if hoveredRowID == node.id {
-                hoveredRowID = nil
-            }
-        }
-        .onTapGesture(count: 2) {
-            focusedItemID = node.id
-            if row.hasChildren {
-                if expandedFolders.contains(node.id) {
-                    expandedFolders.remove(node.id)
-                } else {
-                    expandedFolders.insert(node.id)
-                }
-            } else if !item.isFolder && item.current != nil {
+        return DriveArchiveTreeRowView(
+            row: row,
+            selectionState: explorer.selectionState(for: node.id),
+            isFocused: explorer.focusedItemID == node.id,
+            isLoadingPreview: explorer.loadingPreviewID == node.id,
+            isAnyPreviewLoading: explorer.loadingPreviewID != nil,
+            onToggleSelection: {
+                explorer.toggleSelection(of: node.id)
+            },
+            onToggleExpanded: {
+                explorer.toggleExpanded(node.id)
+            },
+            onFocus: {
+                explorer.focusedItemID = node.id
+            },
+            onPreview: {
+                explorer.focusedItemID = node.id
                 previewFile(item)
             }
-        }
-        .onTapGesture {
-            focusedItemID = node.id
-        }
-    }
-
-    private func selectionSymbol(for state: DriveArchiveTree.SelectionState) -> String {
-        switch state {
-        case .none: "square"
-        case .partial: "minus.square.fill"
-        case .all: "checkmark.square.fill"
-        }
-    }
-
-    @ViewBuilder
-    private func collisionIndicator(for node: DriveArchiveTreeNode) -> some View {
-        switch node.collision {
-        case .newerOnMac(let date):
-            Label("Newer on Mac", systemImage: "exclamationmark.triangle.fill")
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(DriveTheme.conflictAmber)
-                .help("On My Mac copy modified \(date.formatted(date: .abbreviated, time: .shortened))")
-        case .olderOnMac(let date):
-            Label("Older on Mac", systemImage: "clock.arrow.circlepath")
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(DriveTheme.conflictAmber)
-                .help("On My Mac copy modified \(date.formatted(date: .abbreviated, time: .shortened))")
-        case .identical:
-            Label("Identical", systemImage: "checkmark.circle")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-        case .new where node.section == .files && !node.item.isFolder:
-            Text("New")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-        case .folderExists where node.hasDescendantConflict:
-            Label("Contains conflicts", systemImage: "exclamationmark.triangle.fill")
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(DriveTheme.conflictAmber)
-        default:
-            EmptyView()
-        }
+        )
     }
 
     // MARK: - Actions
 
     private func previewFile(_ item: DriveItem) {
-        guard !item.isFolder, item.current != nil, let input, let summary, loadingPreviewID == nil else { return }
+        guard !item.isFolder, item.current != nil, let input, let summary, explorer.loadingPreviewID == nil else { return }
         let secret = recoveryCode
         problem = nil
-        loadingPreviewID = item.id
+        explorer.loadingPreviewID = item.id
         previewTask?.cancel()
         previewTask = Task {
-            defer { loadingPreviewID = nil }
+            defer { explorer.loadingPreviewID = nil }
             do {
                 cleanUpPreview()
                 let prepared = try await DriveArchive.extractPreviewFile(
@@ -1758,12 +2035,7 @@ struct DriveArchiveSheet: View {
         previewTask?.cancel()
         cleanUpPreview()
         summary = nil
-        archiveTree = nil
-        expandedFolders = []
-        selection = []
-        conflictsOnly = false
-        focusedItemID = nil
-        search = ""
+        explorer.reset()
     }
 
     @discardableResult
@@ -1832,13 +2104,14 @@ struct DriveArchiveSheet: View {
                 accounts: accounts,
                 kind: .backupExport,
                 recordDestination: true,
-                onStart: { job = $0 }
-            ) { report in
-                let directory: URL
-                if let chosen { directory = chosen }
-                else { directory = try await shelf.directory() }
-                return try await DriveArchive.export(source, code: secret, to: directory, name: name, phase: step, progress: report)
-            }
+                onStart: { job = $0 },
+                perform: { report in
+                    let directory: URL
+                    if let chosen { directory = chosen }
+                    else { directory = try await shelf.directory() }
+                    return try await DriveArchive.export(source, code: secret, to: directory, name: name, phase: step, progress: report)
+                }
+            )
             code = ""
             output = url
             library.backupsChanged()
@@ -1856,11 +2129,12 @@ struct DriveArchiveSheet: View {
                 "Saving encrypted backup to My Drive",
                 accounts: [account.id],
                 kind: .backupExport,
-                onStart: { job = $0 }
-            ) { report in
-                let target = try await library.cloudDrive(for: account)
-                return try await DriveArchive.exportToDrive(source, code: secret, target: target, name: planned, phase: step, progress: report)
-            }
+                onStart: { job = $0 },
+                perform: { report in
+                    let target = try await library.cloudDrive(for: account)
+                    return try await DriveArchive.exportToDrive(source, code: secret, target: target, name: planned, phase: step, progress: report)
+                }
+            )
             code = ""
             library.changed(account.id)
             success = "Saved and verified \(name) in My Drive for \(account.handle). Open it with your recovery code to restore."
@@ -1879,28 +2153,31 @@ struct DriveArchiveSheet: View {
                 onStart: {
                     job = $0
                     queue.updatePhase(DriveArchive.Phase.verifying.rawValue, for: $0)
+                },
+                perform: { report in
+                    try await DriveArchive.inspect(input, code: secret, service: service, progress: report)
                 }
-            ) { report in
-                try await DriveArchive.inspect(input, code: secret, service: service, progress: report)
-            }
-            summary = verified
+            )
             try? await shelf.recordVerification(for: input, summary: verified)
             library.backupsChanged()
+            let tree: DriveArchiveTree?
             if let catalog = verified.catalog {
                 let localCatalog = try? await disk.load()
-                let tree = DriveArchiveTree.build(archive: catalog, local: localCatalog)
-                archiveTree = tree
-                expandedFolders = Set(tree.filesRoots.filter { !$0.children.isEmpty }.map(\.id))
+                tree = await Task.detached(priority: .userInitiated) {
+                    DriveArchiveTree.build(archive: catalog, local: localCatalog)
+                }.value
             } else {
-                archiveTree = nil
-                expandedFolders = []
+                tree = nil
             }
+            try Task.checkCancellation()
+            summary = verified
+            explorer.load(tree: tree)
         }
     }
 
     private func canExtract(_ catalog: DriveCatalog) -> Bool {
         if !isSelective { return catalog.items.values.contains { $0.parent == nil && $0.trashedAt == nil } }
-        return !selection.isEmpty && selection.allSatisfy {
+        return !explorer.selection.isEmpty && explorer.selection.allSatisfy {
             guard let item = catalog.items[$0] else { return false }
             return !catalog.isTrashed(item)
         }
@@ -1908,7 +2185,7 @@ struct DriveArchiveSheet: View {
 
     private func extract() {
         guard let input, let summary, let directory = DrivePanels.directory("Save Current Files") else { return }
-        let chosen = isSelective ? selection : nil
+        let chosen = isSelective ? explorer.selection : nil
         let secret = recoveryCode, step = reportPhase
         run(pipeline: .extract) {
             let url = try await queue.driveOperation(
@@ -1916,10 +2193,11 @@ struct DriveArchiveSheet: View {
                 accounts: accounts,
                 kind: .backupExport,
                 recordDestination: true,
-                onStart: { job = $0 }
-            ) { report in
-                try await DriveArchive.extract(input, code: secret, verified: summary, selection: chosen, to: directory, phase: step, progress: report)
-            }
+                onStart: { job = $0 },
+                perform: { report in
+                    try await DriveArchive.extract(input, code: secret, verified: summary, selection: chosen, to: directory, phase: step, progress: report)
+                }
+            )
             output = url
             success = "Saved current files to \(directory.lastPathComponent). Your library is unchanged."
             code = ""
@@ -1928,27 +2206,28 @@ struct DriveArchiveSheet: View {
 
     private func restore() {
         guard let input, let summary else { return }
-        let chosen = isSelective ? selection : nil
+        let chosen = isSelective ? explorer.selection : nil
         let secret = recoveryCode, disk = library.disk, root = store.rootDirectory, service = store.service, step = reportPhase
         run(pipeline: .restore) {
             let result = try await queue.driveOperation(
                 "Restoring backup",
                 accounts: accounts,
                 kind: .backupExport,
-                onStart: { job = $0 }
-            ) { report in
-                try await DriveArchive.restore(
-                    input,
-                    code: secret,
-                    to: disk,
-                    repositories: root,
-                    service: service,
-                    verified: summary,
-                    selection: chosen,
-                    phase: step,
-                    progress: report
-                )
-            }
+                onStart: { job = $0 },
+                perform: { report in
+                    try await DriveArchive.restore(
+                        input,
+                        code: secret,
+                        to: disk,
+                        repositories: root,
+                        service: service,
+                        verified: summary,
+                        selection: chosen,
+                        phase: step,
+                        progress: report
+                    )
+                }
+            )
             switch result {
             case .drive:
                 library.changed()
@@ -1960,6 +2239,152 @@ struct DriveArchiveSheet: View {
                 success = "The verified repository is available in Backups on this Mac."
             }
             code = ""
+        }
+    }
+}
+
+/// Isolated archive tree row that keeps hover state local so moving the pointer never
+/// re-evaluates `DriveArchiveSheet.body`.
+private struct DriveArchiveTreeRowView: View {
+    let row: DriveArchiveTreeRow
+    let selectionState: DriveArchiveTree.SelectionState
+    let isFocused: Bool
+    let isLoadingPreview: Bool
+    let isAnyPreviewLoading: Bool
+    let onToggleSelection: () -> Void
+    let onToggleExpanded: () -> Void
+    let onFocus: () -> Void
+    let onPreview: () -> Void
+
+    @State private var isHovered = false
+
+    private var node: DriveArchiveTreeNode { row.node }
+    private var item: DriveItem { row.node.item }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Color.clear
+                .frame(width: CGFloat(node.depth) * 16, height: 1)
+
+            Button(action: onToggleSelection) {
+                Image(systemName: selectionSymbol(for: selectionState))
+                    .foregroundStyle(selectionState == .none ? Color.secondary : DriveTheme.systemAccent)
+                    .font(.body)
+            }
+            .buttonStyle(.plain)
+            .help(selectionState == .all ? "Deselect" : "Select")
+            .accessibilityLabel("\(selectionState == .all ? "Deselect" : "Select") \(item.name)")
+            .accessibilityValue(selectionState == .all ? "Selected" : (selectionState == .partial ? "Partially selected" : "Not selected"))
+
+            if row.hasChildren {
+                Button(action: onToggleExpanded) {
+                    Image(systemName: row.isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 12)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(row.isExpanded ? "Collapse" : "Expand") \(item.name)")
+                .accessibilityValue(row.isExpanded ? "Expanded" : "Collapsed")
+            } else {
+                Color.clear.frame(width: 12, height: 1)
+            }
+
+            DriveIcon(item: item, size: 18)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(item.name)
+                    .font(.body)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if !item.isFolder && item.versions.count > 1 {
+                    Text("\(item.versions.count) versions")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .monospacedDigit()
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            collisionIndicator
+
+            if !item.isFolder {
+                Text(item.displaySize)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .frame(minWidth: 64, alignment: .trailing)
+
+                Button(action: onPreview) {
+                    if isLoadingPreview {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "eye")
+                            .font(.caption)
+                            .foregroundStyle(isFocused ? DriveTheme.systemAccent : Color.secondary)
+                    }
+                }
+                .buttonStyle(.borderless)
+                .disabled(item.current == nil || isAnyPreviewLoading)
+                .help("Quick Look preview (Space)")
+                .accessibilityLabel("Quick Look \(item.name)")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .frame(minHeight: 34)
+        .background(isFocused ? DriveTheme.selectionFill : (isHovered ? DriveTheme.hoverFill : Color.clear))
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .onTapGesture(count: 2) {
+            onFocus()
+            if row.hasChildren {
+                onToggleExpanded()
+            } else if !item.isFolder && item.current != nil {
+                onPreview()
+            }
+        }
+        .onTapGesture(perform: onFocus)
+    }
+
+    private func selectionSymbol(for state: DriveArchiveTree.SelectionState) -> String {
+        switch state {
+        case .none: "square"
+        case .partial: "minus.square.fill"
+        case .all: "checkmark.square.fill"
+        }
+    }
+
+    @ViewBuilder
+    private var collisionIndicator: some View {
+        switch node.collision {
+        case .newerOnMac(let date):
+            Label("Newer on Mac", systemImage: "exclamationmark.triangle.fill")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(DriveTheme.conflictAmber)
+                .help("On My Mac copy modified \(date.formatted(date: .abbreviated, time: .shortened))")
+        case .olderOnMac(let date):
+            Label("Older on Mac", systemImage: "clock.arrow.circlepath")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(DriveTheme.conflictAmber)
+                .help("On My Mac copy modified \(date.formatted(date: .abbreviated, time: .shortened))")
+        case .identical:
+            Label("Identical", systemImage: "checkmark.circle")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        case .new where node.section == .files && !node.item.isFolder:
+            Text("New")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        case .folderExists where node.hasDescendantConflict:
+            Label("Contains conflicts", systemImage: "exclamationmark.triangle.fill")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(DriveTheme.conflictAmber)
+        default:
+            EmptyView()
         }
     }
 }

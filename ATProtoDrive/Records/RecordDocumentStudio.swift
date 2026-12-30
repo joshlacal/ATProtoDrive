@@ -139,6 +139,9 @@ public struct RecordDocumentStudio: View {
                 session.requestClose(onClose: onClose)
             }
         }
+        .onDisappear {
+            session.cancelPendingDiff()
+        }
         .fileImporter(
             isPresented: $showingBlobImporter,
             allowedContentTypes: [.item],
@@ -255,6 +258,7 @@ public struct RecordDocumentStudio: View {
                         }
                         .buttonStyle(.plain)
                         .help(copiedTarget == "uri" ? "Copied AT URI" : "Copy AT URI")
+                        .accessibilityLabel(copiedTarget == "uri" ? "Copied AT URI" : "Copy AT URI")
                     }
                 } else if backend.isPublicRepository {
                     Text("Public Repository")
@@ -410,6 +414,8 @@ public struct RecordDocumentStudio: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .help("Dismiss Error")
+                .accessibilityLabel("Dismiss Error")
             }
         }
         .padding(.horizontal, 18)
@@ -648,6 +654,7 @@ public struct RecordDocumentStudio: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(session.isSubmitting)
+                            .accessibilityLabel("Remove \(tag)")
                         }
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
@@ -918,6 +925,7 @@ public struct RecordDocumentStudio: View {
         }
         .buttonStyle(.plain)
         .help("Remove \(fieldID)")
+        .accessibilityLabel("Remove \(fieldID)")
         .disabled(session.isSubmitting)
     }
 
@@ -978,7 +986,7 @@ public struct RecordDocumentStudio: View {
 
             GeometryReader { proxy in
                 ScrollView([.vertical, .horizontal]) {
-                    VStack(alignment: .leading, spacing: 0) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(diff.lines) { line in
                             diffLineRow(line, minWidth: proxy.size.width)
                         }
@@ -1193,6 +1201,7 @@ public struct RecordDocumentStudio: View {
         session.conflictMessage = nil
         session.apiError = nil
         session.revalidate()
+        await session.flushPendingDiff()
         guard session.canSave else { return }
 
         session.isSubmitting = true

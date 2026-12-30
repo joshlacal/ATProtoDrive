@@ -5,12 +5,57 @@ import SwiftUI
 
 /// Live PDS-only implementation backed by an authenticated `AccountStore.Account`.
 struct DriveSharedPetrelHost: DriveSharedSpaceHost {
+    struct Transport: Sendable {
+        var checkAccount: @Sendable () async throws -> Void
+        var resolvePDSURL: @Sendable (_ did: String) async throws -> URL
+        var getSharingKeyRecord: @Sendable (_ client: ATProtoClient, _ params: ComAtprotoRepoGetRecord.Parameters) async throws -> (Int, ComAtprotoRepoGetRecord.Output?)
+        var getForeignSpaceBytes: @Sendable (_ url: URL, _ space: SpaceRef, _ audience: String) async throws -> (Data, Int)
+
+        static func live(account: AccountStore.Account) -> Self {
+            Self(
+                checkAccount: {
+                    try Task.checkCancellation()
+                    let (did, _, _) = await account.client.getActiveAccountInfo()
+                    guard did == account.id else { throw DriveError.accountChanged }
+                },
+                resolvePDSURL: { did in
+                    try await account.client.resolveDIDToPDSURL(did: did)
+                },
+                getSharingKeyRecord: { client, params in
+                    try await client.com.atproto.repo.getRecord(input: params)
+                },
+                getForeignSpaceBytes: { url, space, audience in
+                    let (bytes, response) = try await account.credentials.get(
+                        url: url,
+                        space: space,
+                        audience: audience
+                    )
+                    return (bytes, response.statusCode)
+                }
+            )
+        }
+    }
+
     let account: AccountStore.Account
+    let publicClientPool: PublicATProtoClientPool
+    private let transport: Transport
+
+    init(
+        account: AccountStore.Account,
+        publicClientPool: PublicATProtoClientPool = .shared,
+        transport: Transport? = nil
+    ) {
+        self.account = account
+        self.publicClientPool = publicClientPool
+        if let transport {
+            self.transport = transport
+        } else {
+            self.transport = .live(account: account)
+        }
+    }
 
     private func checkAccount() async throws {
-        try Task.checkCancellation()
-        let (did, _, _) = await account.client.getActiveAccountInfo()
-        guard did == account.id else { throw DriveError.accountChanged }
+        try await transport.checkAccount()
     }
 
     func publishSharingKey(_ record: ATProtocolUnknown, for did: String) async throws {
@@ -31,15 +76,15 @@ struct DriveSharedPetrelHost: DriveSharedSpaceHost {
 
     func fetchSharingKey(for did: String) async throws -> ATProtocolUnknown? {
         try await checkAccount()
-        let pdsURL = try await account.client.resolveDIDToPDSURL(did: did)
-        let client = await ATProtoClient(baseURL: pdsURL)
+        let pdsURL = try await transport.resolvePDSURL(did)
+        let client = await publicClientPool.client(for: pdsURL)
         let params = ComAtprotoRepoGetRecord.Parameters(
             repo: .did(try DID(didString: did)),
             collection: try NSID(nsidString: DriveSharingPublicKey.collection),
             rkey: try RecordKey(keyString: DriveSharingPublicKey.recordKey)
         )
         do {
-            let (status, output) = try await client.com.atproto.repo.getRecord(input: params)
+            let (status, output) = try await transport.getSharingKeyRecord(client, params)
             guard (200...299).contains(status) else { return nil }
             return output?.value
         } catch let xrpc as ATProtoXRPCError where ["RecordNotFound", "RepoNotFound"].contains(xrpc.error) {
@@ -92,7 +137,7 @@ struct DriveSharedPetrelHost: DriveSharedSpaceHost {
 
     func listWriters(in space: SpaceRef) async throws -> [String: String] {
         try await checkAccount()
-        let host = try await account.client.resolveDIDToPDSURL(did: space.spaceDID)
+        let host = try await transport.resolvePDSURL(space.spaceDID)
         var result: [String: String] = [:]
         var cursor: String?
         var seenCursors: Set<String> = []
@@ -100,8 +145,8 @@ struct DriveSharedPetrelHost: DriveSharedSpaceHost {
             guard let url = SpaceDetailModel.makeListWritersURL(spaceHost: host, space: space, cursor: cursor) else {
                 throw DriveError.unsupportedServer
             }
-            let (bytes, response) = try await account.credentials.get(url: url, space: space, audience: space.spaceDID)
-            guard (200...299).contains(response.statusCode) else { throw DriveError.unsupportedServer }
+            let (bytes, statusCode) = try await transport.getForeignSpaceBytes(url, space, space.spaceDID)
+            guard (200...299).contains(statusCode) else { throw DriveError.unsupportedServer }
             let page = try JSONDecoder().decode(ListWritersResponse.self, from: bytes)
             for repo in page.repos {
                 result[repo.repo] = repo.repoRev
@@ -117,6 +162,12 @@ struct DriveSharedPetrelHost: DriveSharedSpaceHost {
         let collection = try NSID(nsidString: kind.collection)
         let repoDID = try DID(didString: repo)
         let owned = space.spaceDID == account.id
+        let foreignHost: URL?
+        if owned {
+            foreignHost = nil
+        } else {
+            foreignHost = try await transport.resolvePDSURL(space.spaceDID)
+        }
         var found: [DriveV3Listed] = []
         var cursor: String?
         var seenCursors: Set<String> = []
@@ -135,15 +186,15 @@ struct DriveSharedPetrelHost: DriveSharedSpaceHost {
                 guard (200...299).contains(status), let output else { throw DriveError.unsupportedServer }
                 page = output
             } else {
-                let host = try await account.client.resolveDIDToPDSURL(did: space.spaceDID)
+                guard let host = foreignHost else { throw DriveError.unsupportedServer }
                 let path = host.appendingPathComponent("xrpc/com.atproto.space.listRecords")
                 guard var comps = URLComponents(url: path, resolvingAgainstBaseURL: false) else {
                     throw DriveError.unsupportedServer
                 }
                 comps.queryItems = params.asQueryItems()
                 guard let url = comps.url else { throw DriveError.unsupportedServer }
-                let (bytes, response) = try await account.credentials.get(url: url, space: space, audience: space.spaceDID)
-                guard (200...299).contains(response.statusCode) else { throw DriveError.unsupportedServer }
+                let (bytes, statusCode) = try await transport.getForeignSpaceBytes(url, space, space.spaceDID)
+                guard (200...299).contains(statusCode) else { throw DriveError.unsupportedServer }
                 page = try JSONDecoder().decode(ComAtprotoSpaceListRecords.Output.self, from: bytes)
             }
             found += page.records.map { DriveV3Listed(key: $0.rkey.description, record: $0.value) }
@@ -295,6 +346,7 @@ struct DriveSharingIdentitySetupView: View {
                         }
                         .buttonStyle(.borderless)
                         .help(copiedFingerprint ? "Copied" : "Copy full key fingerprint")
+                        .accessibilityLabel(copiedFingerprint ? "Copied key fingerprint" : "Copy full key fingerprint")
                         .task(id: copyResetToken) {
                             guard copyResetToken > 0 else { return }
                             try? await Task.sleep(for: .seconds(1.8))
@@ -727,6 +779,7 @@ struct DriveShareFolderSheet: View {
                 }
                 .buttonStyle(.plain)
                 .help("Remove \(value.handle) from recipient list")
+                .accessibilityLabel("Remove \(value.handle)")
             }
 
             if value.keyChangedWarning {

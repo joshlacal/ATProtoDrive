@@ -129,6 +129,8 @@ struct LoggableErrorMetadata: Equatable, Sendable {
             return "OpenSpaceError"
         case is CreateSpaceError:
             return "CreateSpaceError"
+        case is SpaceDeletionError:
+            return "SpaceDeletionError"
         case is SpaceAdminError:
             return "SpaceAdminError"
         case is DriveSyncAuthError:
