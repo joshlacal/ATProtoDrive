@@ -22,7 +22,7 @@ struct DriveFinderUpdateTests {
         _ = try a.file("CAFE\u{301}/Details/Included.txt", bytes: Data("added".utf8))
         _ = try a.file("CAFE\u{301}/Details/Ignored.txt", bytes: Data("unchecked".utf8))
         _ = try a.file("CAFE\u{301}/Omitted/.hidden", bytes: Data("private".utf8))
-        try DiskDriveStorage.makePrivateDirectory(root.appendingPathComponent("Empty"))
+        try a.createInputDirectory(root.appendingPathComponent("Empty"))
 
         let plan = try await DriveFinderUpdate.compare([root], into: destination, catalog: third.catalog)
         #expect(plan.unchanged == 1)
