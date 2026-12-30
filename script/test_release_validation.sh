@@ -193,8 +193,37 @@ assert "sibling-pins.env" not in text, "release.yml must not reference legacy si
 assert not re.search(r"^\s*ref:\s*", text, re.MULTILINE), (
     "release.yml must not use inline checkout ref: overrides; use checkout-siblings.sh instead"
 )
+
+assert "release-macos" in jobs, "missing release-macos job in release.yml"
+macos_body = jobs["release-macos"]
+assert re.search(r"^    runs-on:\s*xcode-27\s*$", macos_body, re.MULTILINE), (
+    "release-macos job must run on xcode-27 (Swift 6.4-capable Xcode 27 runner)"
+)
+assert "macos-15" not in macos_body, (
+    "release-macos job must not use macos-15 (defaults to Xcode 16.4 / Swift 6.1)"
+)
+assert re.search(
+    r"^      DEVELOPER_DIR:\s*/Applications/Xcode_27\.2\.app/Contents/Developer\s*$",
+    macos_body,
+    re.MULTILINE,
+), "release-macos job must set DEVELOPER_DIR to /Applications/Xcode_27.2.app/Contents/Developer"
+
+checkout_idx = macos_body.find("./.github/scripts/checkout-siblings.sh --all")
+preflight_idx = macos_body.find("xcodebuild -resolvePackageDependencies")
+signing_idx = macos_body.find("security create-keychain")
+release_idx = macos_body.find("workspace/ATProtoDrive/script/release.sh")
+assert checkout_idx != -1, "release-macos must check out all siblings"
+assert preflight_idx != -1, "release-macos must preflight package resolution with xcodebuild -resolvePackageDependencies"
+assert signing_idx != -1, "release-macos must configure ephemeral signing keychain"
+assert release_idx != -1, "release-macos must invoke script/release.sh"
+assert checkout_idx < preflight_idx < signing_idx < release_idx, (
+    "release-macos must run toolchain & package-resolution preflight after sibling checkout and before signing"
+)
+assert "xcodebuild -version" in macos_body and "xcrun swift --version" in macos_body, (
+    "release-macos preflight must check xcodebuild -version and xcrun swift --version"
+)
 PY
-pass "release.yml gates all downstream jobs on prepare pin checks and uses checkout-siblings.sh"
+pass "release.yml gates all downstream jobs on prepare pin checks, uses checkout-siblings.sh, and preflights Xcode 27 / Swift 6.4 before signing"
 
 # 7. Local no-publish release.sh pre-flight check (no signing, no publishing, no tag creation)
 TAGS_BEFORE="$(git -C "$ROOT_DIR" tag --list)"

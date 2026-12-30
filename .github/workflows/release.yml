@@ -198,7 +198,10 @@ jobs:
     needs:
       - prepare
       - build-linux-recovery
-    runs-on: macos-15
+    # The pinned Petrel manifest requires Swift tools 6.4.
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     permissions:
       contents: write
     steps:
@@ -221,6 +224,51 @@ jobs:
             export GIT_CONFIG_VALUE_0="$AUTH_HEADER"
           fi
           ./.github/scripts/checkout-siblings.sh --all
+
+      - name: Preflight Xcode 27 / Swift 6.4 toolchain and package resolution
+        working-directory: workspace/ATProtoDrive
+        run: |
+          set -euo pipefail
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version
+          xcrun swift --version
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import subprocess
+
+          xcode_out = subprocess.check_output(["xcodebuild", "-version"], text=True)
+          xcode_match = re.search(r"Xcode\s+(\d+)\.(\d+)", xcode_out)
+          assert xcode_match, f"unexpected xcodebuild -version output: {xcode_out!r}"
+          xcode_ver = (int(xcode_match.group(1)), int(xcode_match.group(2)))
+          assert xcode_ver >= (27, 0), f"Xcode >= 27.0 required, got {xcode_ver[0]}.{xcode_ver[1]}"
+
+          swift_out = subprocess.check_output(["xcrun", "swift", "--version"], text=True)
+          swift_match = re.search(r"Swift version\s+(\d+)\.(\d+)", swift_out)
+          assert swift_match, f"unexpected swift --version output: {swift_out!r}"
+          swift_ver = (int(swift_match.group(1)), int(swift_match.group(2)))
+
+          required = [(6, 4, "minimum")]
+          for sibling in ("Petrel", "Swan"):
+              manifest = pathlib.Path("..") / sibling / "Package.swift"
+              assert manifest.is_file(), f"missing sibling manifest: {manifest}"
+              first_line = manifest.read_text(encoding="utf-8").splitlines()[0]
+              m = re.match(r"//\s*swift-tools-version:\s*(\d+)\.(\d+)", first_line)
+              assert m, f"missing swift-tools-version header in {manifest}: {first_line!r}"
+              required.append((int(m.group(1)), int(m.group(2)), sibling))
+
+          for req_major, req_minor, label in required:
+              assert swift_ver >= (req_major, req_minor), (
+                  f"Swift >= {req_major}.{req_minor} required ({label}), got {swift_ver[0]}.{swift_ver[1]}"
+              )
+          print(
+              f"OK: Xcode {xcode_ver[0]}.{xcode_ver[1]} / Swift {swift_ver[0]}.{swift_ver[1]} "
+              "satisfies sibling manifests"
+          )
+          PY
+          xcodebuild -resolvePackageDependencies \
+            -project ATProtoDrive.xcodeproj \
+            -scheme ATProtoDrive
 
       - name: Download prebuilt Linux recovery binaries
         uses: actions/download-artifact@v4
