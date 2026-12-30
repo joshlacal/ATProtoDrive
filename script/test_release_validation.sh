@@ -233,4 +233,37 @@ if [[ "$TAGS_BEFORE" != "$TAGS_AFTER" ]]; then
 fi
 pass "no git tags created during validation test"
 
+# 8. Xcode project.pbxproj integrity: no duplicate object UUIDs, no undefined UUID refs,
+#    and Version.xcconfig wired to both project-level Debug and Release configurations.
+python3 - "$ROOT_DIR/ATProtoDrive.xcodeproj/project.pbxproj" <<'PY'
+from collections import Counter
+from pathlib import Path
+import re
+import sys
+
+pbx = Path(sys.argv[1]).read_text(encoding="utf-8")
+defs = re.findall(r"^\t\t([0-9A-Fa-f]{24})\s*(?:/\*.*?\*/\s*)?=\s*\{", pbx, re.M)
+counts = Counter(defs)
+dups = {k: v for k, v in counts.items() if v > 1}
+assert not dups, f"duplicate object UUIDs in project.pbxproj: {dups}"
+
+refs = set(re.findall(r"\b([0-9A-F]{24})\b", pbx))
+missing = sorted(refs - set(defs))
+assert not missing, f"undefined object UUID references in project.pbxproj: {missing}"
+
+ver_matches = re.findall(
+    r"^\t\t([0-9A-Fa-f]{24})\s*/\*\s*Version\.xcconfig\s*\*/\s*=\s*\{isa = PBXFileReference;",
+    pbx,
+    re.M,
+)
+assert len(ver_matches) == 1, f"expected 1 Version.xcconfig PBXFileReference, found {ver_matches}"
+ver_id = ver_matches[0]
+base_refs = re.findall(
+    rf"baseConfigurationReference = {ver_id} /\* Version\.xcconfig \*/;",
+    pbx,
+)
+assert len(base_refs) == 2, f"expected 2 baseConfigurationReference entries for Version.xcconfig, found {len(base_refs)}"
+PY
+pass "project.pbxproj has unique object UUIDs and valid Version.xcconfig wiring"
+
 echo "PASS: All ${TESTS_RUN} local no-publish release validation checks passed."

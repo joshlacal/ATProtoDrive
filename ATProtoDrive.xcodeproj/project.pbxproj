@@ -665,7 +665,7 @@
 		A77000000000000000000003 /* TeamDrivesModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeamDrivesModel.swift; sourceTree = "<group>"; };
 		A77000000000000000000004 /* TeamDrivesAccountView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeamDrivesAccountView.swift; sourceTree = "<group>"; };
 		A77000000000000000000005 /* TeamDriveTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeamDriveTests.swift; sourceTree = "<group>"; };
-		A78000000000000000000001 /* Version.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Version.xcconfig; sourceTree = "<group>"; };
+		F4C1E8A29B7D4063A51E2C90 /* Version.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Version.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -710,7 +710,7 @@
 		A10000000000000000000002 = {
 			isa = PBXGroup;
 			children = (
-				A78000000000000000000001 /* Version.xcconfig */,
+				F4C1E8A29B7D4063A51E2C90 /* Version.xcconfig */,
 				A10000000000000000000003 /* ATProtoDrive */,
 				E70000000000000000000602 /* ATProtoDriveFileProvider */,
 				E70000000000000000000604 /* ATProtoDriveSyncAgent */,
@@ -1749,7 +1749,7 @@
 /* Begin XCBuildConfiguration section */
 		A10000000000000000000081 /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = A78000000000000000000001 /* Version.xcconfig */;
+			baseConfigurationReference = F4C1E8A29B7D4063A51E2C90 /* Version.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
@@ -1809,7 +1809,7 @@
 		};
 		A10000000000000000000082 /* Release */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = A78000000000000000000001 /* Version.xcconfig */;
+			baseConfigurationReference = F4C1E8A29B7D4063A51E2C90 /* Version.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
