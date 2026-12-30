@@ -37,15 +37,20 @@ public struct BackupsView: View {
         let compareMode: Bool?
     }
 
-    public let accountDID: String
+    public let accountDID: String?
     public let backupStore: BackupStore
     public let onRegisterTransfer: RegisterTransferHandler?
     public let refreshToken: Int
+    public let embedsInHub: Bool
+    public let onSelectAccountDID: (@MainActor (String?) -> Void)?
 
     @Environment(AccountStore.self) private var accountStore: AccountStore?
-    @Environment(DriveLibrary.self) private var driveLibrary
-    @Environment(TransferQueue.self) private var driveQueue
+    @Environment(DriveLibrary.self) private var environmentDriveLibrary: DriveLibrary?
+    @Environment(TransferQueue.self) private var environmentTransferQueue: TransferQueue?
+    private let explicitDriveLibrary: DriveLibrary?
+    private let explicitTransferQueue: TransferQueue?
 
+    @State private var selectedAccountDID: String?
     @State private var encryptedExport: BackupPackageSummary?
     @State private var scopeFilter: ScopeFilter = .allLocal
     @State private var searchQuery: String = ""
@@ -61,27 +66,70 @@ public struct BackupsView: View {
     @State private var transientStatusTask: Task<Void, Never>?
 
     public init(
-        accountDID: String,
+        accountDID: String? = nil,
         backupStore: BackupStore,
         onRegisterTransfer: RegisterTransferHandler? = nil,
-        refreshToken: Int = 0
+        refreshToken: Int = 0,
+        embedsInHub: Bool = false,
+        transferQueue: TransferQueue? = nil,
+        onSelectAccountDID: (@MainActor (String?) -> Void)? = nil
+    ) {
+        self.init(
+            accountDID: accountDID,
+            backupStore: backupStore,
+            onRegisterTransfer: onRegisterTransfer,
+            refreshToken: refreshToken,
+            embedsInHub: embedsInHub,
+            driveLibrary: nil,
+            transferQueue: transferQueue,
+            onSelectAccountDID: onSelectAccountDID
+        )
+    }
+
+    init(
+        accountDID: String? = nil,
+        backupStore: BackupStore,
+        onRegisterTransfer: RegisterTransferHandler? = nil,
+        refreshToken: Int = 0,
+        embedsInHub: Bool = false,
+        driveLibrary: DriveLibrary?,
+        transferQueue: TransferQueue? = nil,
+        onSelectAccountDID: (@MainActor (String?) -> Void)? = nil
     ) {
         self.accountDID = accountDID
         self.backupStore = backupStore
         self.onRegisterTransfer = onRegisterTransfer
         self.refreshToken = refreshToken
+        self.embedsInHub = embedsInHub
+        self.explicitDriveLibrary = driveLibrary
+        self.explicitTransferQueue = transferQueue
+        self.onSelectAccountDID = onSelectAccountDID
+        self._selectedAccountDID = State(initialValue: accountDID)
+    }
+
+    private var connectedAccounts: [AccountStore.Account] {
+        accountStore?.accounts ?? []
+    }
+
+    private var effectiveAccountDID: String? {
+        if let selectedAccountDID, !selectedAccountDID.isEmpty {
+            return selectedAccountDID
+        }
+        return connectedAccounts.first?.id
     }
 
     private var account: AccountStore.Account? {
-        accountStore?.account(for: accountDID)
+        effectiveAccountDID.flatMap { accountStore?.account(for: $0) }
     }
 
     private var allAccountPackages: [BackupPackageSummary] {
-        backupStore.packages(forAccountDID: accountDID)
+        guard let did = effectiveAccountDID else { return [] }
+        return backupStore.packages(forAccountDID: did)
     }
 
     private var allOtherLocalPackages: [BackupPackageSummary] {
-        backupStore.otherPackages(excludingAccountDID: accountDID)
+        guard let did = effectiveAccountDID else { return backupStore.packages }
+        return backupStore.otherPackages(excludingAccountDID: did)
     }
 
     private var accountPackages: [BackupPackageSummary] {
@@ -90,6 +138,24 @@ public struct BackupsView: View {
 
     private var otherLocalPackages: [BackupPackageSummary] {
         filterPackages(allOtherLocalPackages)
+    }
+
+    private var accountSelectionBinding: Binding<String> {
+        Binding(
+            get: { effectiveAccountDID ?? "" },
+            set: { newValue in
+                let normalized = newValue.isEmpty ? nil : newValue
+                selectedAccountDID = normalized
+            }
+        )
+    }
+
+    private var canFocusSearch: Bool {
+        browsing == nil
+            && !showingSpaceBackupSheet
+            && packageToTrash == nil
+            && actionError == nil
+            && encryptedExport == nil
     }
 
     private func filterPackages(_ source: [BackupPackageSummary]) -> [BackupPackageSummary] {
@@ -124,30 +190,38 @@ public struct BackupsView: View {
             }
         }
         .background(DriveTheme.workspaceCanvas)
-        .navigationTitle("Backups")
-        .task(id: "\(accountDID)-\(refreshToken)") {
+        .navigationTitle("Backups & Recovery")
+        .task(id: "\(effectiveAccountDID ?? "none")-\(refreshToken)") {
             await backupStore.reload()
         }
-        .onChange(of: accountDID) { _, _ in
+        .onChange(of: accountDID) { _, newValue in
+            selectedAccountDID = newValue
             browsing = nil
+        }
+        .onChange(of: selectedAccountDID) { _, newValue in
+            browsing = nil
+            onSelectAccountDID?(newValue)
         }
         .onDisappear {
             transientStatusTask?.cancel()
             transientStatusTask = nil
         }
         .sheet(item: $encryptedExport) { package in
-            DriveArchiveSheet(
-                source: .repository(package, backupStore.service),
-                library: driveLibrary,
-                store: backupStore,
-                queue: driveQueue
-            )
+            if let activeLibrary = explicitDriveLibrary ?? environmentDriveLibrary,
+               let activeQueue = explicitTransferQueue ?? environmentTransferQueue {
+                DriveArchiveSheet(
+                    source: .repository(package, backupStore.service),
+                    library: activeLibrary,
+                    store: backupStore,
+                    queue: activeQueue
+                )
+            }
         }
         .sheet(isPresented: $showingSpaceBackupSheet) {
             if let account, let accountStore {
                 SpaceBackupPickerSheet(
                     account: account,
-                    spaceModel: accountStore.spaceModel(for: accountDID)
+                    spaceModel: accountStore.spaceModel(for: account.id)
                 ) { space, repo in
                     startSpaceBackup(space: space, repo: repo, account: account)
                 }
@@ -199,6 +273,8 @@ public struct BackupsView: View {
     private var backupsListContent: some View {
         VStack(spacing: 0) {
             workspaceHeader
+            Divider()
+            unencryptedNoticeBanner
             Divider()
 
             if backupStore.isCreatingBackup || localBusyMessage != nil {
@@ -252,14 +328,14 @@ public struct BackupsView: View {
                     LazyVStack(alignment: .leading, spacing: 16) {
                         if !accountPackages.isEmpty {
                             backupSection(
-                                title: "Account Backups",
+                                title: "Account Snapshots",
                                 packages: accountPackages
                             )
                         }
 
-                        if scopeFilter == .allLocal && !otherLocalPackages.isEmpty {
+                        if (effectiveAccountDID == nil || scopeFilter == .allLocal) && !otherLocalPackages.isEmpty {
                             backupSection(
-                                title: "Other Local Backups",
+                                title: effectiveAccountDID == nil ? "Local Repository Snapshots" : "Other Local Snapshots",
                                 packages: otherLocalPackages
                             )
                         }
@@ -304,6 +380,9 @@ public struct BackupsView: View {
     }
 
     private var visiblePackagesIsEmpty: Bool {
+        if effectiveAccountDID == nil {
+            return otherLocalPackages.isEmpty
+        }
         switch scopeFilter {
         case .thisAccount:
             return accountPackages.isEmpty
@@ -312,13 +391,34 @@ public struct BackupsView: View {
         }
     }
 
+    private var unencryptedNoticeBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "lock.open.trianglebadge.exclamationmark")
+                .foregroundStyle(DriveTheme.conflictAmber)
+            Text("Unencrypted format (.atprotodrivebackup): Repository and Space snapshots are stored unencrypted on this Mac. Use Encrypt Copy… to create an encrypted .atdlock archive before moving a copy off this Mac.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
+        .padding(.vertical, 8)
+        .background(DriveTheme.conflictAmber.opacity(0.08))
+    }
+
     private var workspaceHeader: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let missingSelectedDID: String? = {
+            guard let did = effectiveAccountDID,
+                  !connectedAccounts.contains(where: { $0.id == did }) else { return nil }
+            return did
+        }()
+
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Repository Backups")
+                    Text("Repository Snapshots")
                         .font(.title2.bold())
-                    Text("Verified CAR & STAR snapshots on this Mac. Local packages are unencrypted — use Encrypt Copy… before moving off this Mac.")
+                    Text("Create and inspect verified CAR & STAR .atprotodrivebackup packages for any connected account.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -327,6 +427,23 @@ public struct BackupsView: View {
 
                 Spacer(minLength: 8)
 
+                if !connectedAccounts.isEmpty || missingSelectedDID != nil {
+                    Picker("Account", selection: accountSelectionBinding) {
+                        ForEach(connectedAccounts, id: \.id) { connected in
+                            Text(connected.handle.isEmpty ? connected.id : "@\(connected.handle)")
+                                .tag(connected.id)
+                        }
+                        if let missingSelectedDID {
+                            Text(missingSelectedDID).tag(missingSelectedDID)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .frame(maxWidth: 180)
+                    .help("Choose target account for repository and Space snapshots")
+                    .accessibilityIdentifier("backups.accountSelector")
+                }
+
                 Button {
                     startPublicBackup()
                 } label: {
@@ -334,8 +451,8 @@ public struct BackupsView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(backupStore.isCreatingBackup)
-                .help("Back Up Public Repository")
+                .disabled(backupStore.isCreatingBackup || effectiveAccountDID == nil)
+                .help("Create an unencrypted .atprotodrivebackup snapshot of the selected account's public repository")
 
                 Button {
                     showingSpaceBackupSheet = true
@@ -345,6 +462,7 @@ public struct BackupsView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(backupStore.isCreatingBackup || account == nil)
+                .help("Create an unencrypted .atprotodrivebackup snapshot of a permissioned Space")
 
                 Button {
                     Task { await backupStore.reload() }
@@ -354,17 +472,20 @@ public struct BackupsView: View {
                 .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
                 .disabled(backupStore.isLoading)
-                .help("Refresh Backups")
+                .help("Refresh Repository Snapshots")
+                .accessibilityLabel("Refresh Repository Snapshots")
             }
 
             HStack(spacing: 10) {
-                Picker("Filter", selection: $scopeFilter) {
-                    Text("This Account (\(allAccountPackages.count))").tag(ScopeFilter.thisAccount)
-                    Text("All Local (\(backupStore.packages.count))").tag(ScopeFilter.allLocal)
+                if effectiveAccountDID != nil {
+                    Picker("Filter", selection: $scopeFilter) {
+                        Text("This Account (\(allAccountPackages.count))").tag(ScopeFilter.thisAccount)
+                        Text("All Local (\(backupStore.packages.count))").tag(ScopeFilter.allLocal)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 244)
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 244)
 
                 if let transientStatus {
                     HStack(spacing: 5) {
@@ -399,6 +520,7 @@ public struct BackupsView: View {
                         .labelStyle(.iconOnly)
                         .buttonStyle(.plain)
                         .foregroundStyle(.secondary)
+                        .accessibilityLabel("Clear search")
                     }
                 }
                 .padding(.vertical, 5)
@@ -411,17 +533,20 @@ public struct BackupsView: View {
         .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
         .padding(.vertical, 12)
         .background(.bar)
-        .focusedSceneValue(\.browserFocusSearchAction, find.action)
-        .onChange(of: find.request) { isSearchFocused = true }
+        .focusedSceneValue(\.browserFocusSearchAction, canFocusSearch ? find.action : nil)
+        .onChange(of: find.request) { _, _ in
+            guard canFocusSearch else { return }
+            isSearchFocused = true
+        }
     }
 
     @ViewBuilder
     private var emptyStateView: some View {
         if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             ContentUnavailableView {
-                Label("No Matching Backups", systemImage: "magnifyingglass")
+                Label("No Matching Snapshots", systemImage: "magnifyingglass")
             } description: {
-                Text("No local repository backups matched “\(searchQuery)”.")
+                Text("No local repository snapshots matched “\(searchQuery)”.")
             } actions: {
                 Button("Clear Filter") {
                     searchQuery = ""
@@ -431,10 +556,12 @@ public struct BackupsView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ContentUnavailableView {
-                Label("No Local Backups Yet", systemImage: "archivebox")
+                Label("No Repository Snapshots Yet", systemImage: "archivebox")
             } description: {
                 Text(
-                    "Create a verified offline backup of your public repository or any permissioned Space. Each .atprotodrivebackup package includes the raw CAR or STAR archive, SHA-256 manifest, and an offline searchable record index."
+                    effectiveAccountDID == nil
+                        ? "Connect an ATProto account to create verified offline .atprotodrivebackup snapshots of public repositories or permissioned Spaces."
+                        : "Create a verified offline .atprotodrivebackup snapshot of your public repository or any permissioned Space. Snapshots are unencrypted and can be promoted to encrypted .atdlock archives with Encrypt Copy…."
                 )
             } actions: {
                 HStack(spacing: 10) {
@@ -442,7 +569,7 @@ public struct BackupsView: View {
                         startPublicBackup()
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(backupStore.isCreatingBackup)
+                    .disabled(backupStore.isCreatingBackup || effectiveAccountDID == nil)
 
                     Button("Back Up Space…") {
                         showingSpaceBackupSheet = true
@@ -648,6 +775,7 @@ public struct BackupsView: View {
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .help("Backup actions")
+                    .accessibilityLabel("Backup actions")
                 }
             }
 
@@ -826,7 +954,7 @@ public struct BackupsView: View {
     }
 
     private func startPublicBackup() {
-        let targetDID = accountDID
+        guard let targetDID = effectiveAccountDID else { return }
         let knownHandle = account?.handle
         let store = backupStore
         let title = "Public Repo Backup"

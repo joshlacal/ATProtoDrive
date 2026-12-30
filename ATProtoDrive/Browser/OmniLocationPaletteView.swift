@@ -6,6 +6,7 @@ struct OmniLocationPaletteOverlay: View {
     let publicRepositoryStore: PublicRepositoryStore
     let recentRepositoryStore: RecentRepositoryStore
     @Environment(AccountStore.self) private var accountStore
+    @AppStorage(BrowserPreferences.showDeveloperToolsKey) private var showDeveloperTools = false
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -14,15 +15,22 @@ struct OmniLocationPaletteOverlay: View {
             SidebarAccountSummary(did: $0.id, handle: $0.handle)
         }
         let connectedIDs = Set(connected.map(\.did))
-        let reconnectRequired = accountStore.reconnectRequiredAccounts
+        let disconnected = accountStore.disconnectedAccounts
             .filter { !connectedIDs.contains($0.id) }
             .map {
-                SidebarAccountSummary(did: $0.id, handle: $0.handle, needsReconnect: true)
+                SidebarAccountSummary(
+                    did: $0.id,
+                    handle: $0.handle,
+                    isDisconnected: true,
+                    disconnectSummary: $0.reason.summaryTitle,
+                    needsReconnect: true
+                )
             }
-        let accounts = connected + reconnectRequired
+        let accounts = connected + disconnected
         let locations = DriveSidebarProjection.rows(
             accounts: accounts,
-            openedRepositories: session.openedPublicRepositories + recentRepositoryStore.entries
+            openedRepositories: session.openedPublicRepositories + recentRepositoryStore.entries,
+            showDeveloperTools: showDeveloperTools || session.forceDeveloperTools
         )
 
         ZStack(alignment: .top) {
