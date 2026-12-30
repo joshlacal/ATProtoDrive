@@ -12,6 +12,9 @@ struct DriveVersionComparison: View {
     @State private var selected: DriveVersion?
     @State private var retry = 0
 
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
     private var earlier: DriveVersion { selected ?? previous }
     private var choices: [DriveVersion] {
         DriveTextPreview.comparisonHistory(for: item)
@@ -26,47 +29,78 @@ struct DriveVersionComparison: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Image(systemName: "doc.text").font(.title2).foregroundStyle(.secondary)
-                    Text(item.name).font(.title2.weight(.semibold)).lineLimit(1).truncationMode(.middle)
+                HStack(spacing: 10) {
+                    DriveIcon(item: item, size: 22)
+                    Text(item.name)
+                        .font(.title2.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                     Spacer()
-                    Text("Read only").font(.callout).foregroundStyle(.secondary)
+                    DriveStatusPill("Read only", systemImage: "lock", tint: .secondary)
                 }
-                HStack(spacing: 12) {
+                HStack(spacing: 10) {
                     if choices.count > 1 {
                         Picker("Earlier version", selection: Binding(get: { earlier }, set: { selected = $0 })) {
                             ForEach(choices) { version in
-                                Text(label(version)).tag(version)
+                                Text(label(version))
+                                    .monospacedDigit()
+                                    .tag(version)
                             }
                         }
                         .labelsHidden()
                         .fixedSize()
                     } else {
                         Text(label(earlier))
+                            .monospacedDigit()
                     }
-                    Image(systemName: "arrow.right").accessibilityLabel("compared with")
+                    Image(systemName: "arrow.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityLabel("compared with")
                     Text("Current · \(current.date.formatted(date: .abbreviated, time: .shortened))")
+                        .monospacedDigit()
+                    Spacer(minLength: 0)
+                    let delta = current.size - earlier.size
+                    DriveStatusPill(
+                        DriveByteDelta.format(delta),
+                        tint: delta > 0
+                            ? DriveTheme.Diff.addedInk(colorScheme: colorScheme)
+                            : (delta < 0 ? DriveTheme.Diff.removedInk(colorScheme: colorScheme) : .secondary)
+                    )
                 }
+                .font(.callout)
                 .foregroundStyle(.secondary)
             }
             .padding(18)
-            Divider()
+            .background(DriveTheme.chromeFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency))
+
+            DriveHairline(.horizontal)
+
             ComparisonBody(disk: disk, previous: earlier, current: current, retry: { retry += 1 })
                 .id(earlier)
                 .id(current)
                 .id(retry)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            Divider()
-            HStack {
+
+            DriveHairline(.horizontal)
+
+            HStack(spacing: 12) {
                 Label("On My Mac", systemImage: "desktopcomputer")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
                 Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+                DriveKeycapHint("⌥⌘↑↓", label: "Jump changes")
+                DriveKeycapHint("Esc", label: "Close")
+                Button("Done") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
             }
             .padding(.horizontal, 18)
-            .padding(.vertical, 14)
+            .padding(.vertical, 12)
+            .background(DriveTheme.footerFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency))
         }
-        .frame(width: 680, height: 480)
+        .background(DriveTheme.workspaceCanvas)
+        .frame(width: 720, height: 500)
         .onExitCommand { dismiss() }
         .focusedSceneValue(\.driveComparisonPresented, true)
     }
@@ -127,48 +161,80 @@ private struct ComparisonRows: View {
     @State private var changesOnly = false
     @State private var active: Int?
 
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
     init(changes: DriveTextChanges) {
         self.changes = changes
         _showWhitespace = State(initialValue: changes.whitespaceOnly || changes.hasSpacingEdits)
     }
 
+    private func activeHunkRowIDs() -> Set<Int> {
+        guard let active, active < changes.changedBlocks.count else { return [] }
+        let startID = changes.changedBlocks[active]
+        var ids = Set<Int>()
+        for row in changes.rows where row.id >= startID {
+            guard row.changed else { break }
+            ids.insert(row.id)
+        }
+        return ids
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
+            let highlightedIDs = activeHunkRowIDs()
             VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 12) {
-                    Label("\(changes.insertions) added", systemImage: "plus.circle.fill")
-                        .foregroundStyle(.green)
-                    Label("\(changes.removals) removed", systemImage: "minus.circle.fill")
-                        .foregroundStyle(.red)
+                HStack(spacing: 10) {
+                    DriveStatusPill(
+                        "+\(changes.insertions.formatted()) added",
+                        tint: DriveTheme.Diff.addedInk(colorScheme: colorScheme)
+                    )
+                    DriveStatusPill(
+                        "−\(changes.removals.formatted()) removed",
+                        tint: DriveTheme.Diff.removedInk(colorScheme: colorScheme)
+                    )
                     Spacer()
                     Toggle("Changes only", isOn: $changesOnly)
+                        .toggleStyle(.checkbox)
+                        .controlSize(.small)
+                        .font(.caption)
                     Toggle("Show spaces", isOn: $showWhitespace)
+                        .toggleStyle(.checkbox)
+                        .controlSize(.small)
+                        .font(.caption)
                         .help("Show spaces (·), tabs (→), nonbreaking spaces (⍽) and line endings")
                     if !changes.changedBlocks.isEmpty {
                         if let active {
                             Text("\(active + 1) of \(changes.changedBlocks.count)")
-                                .monospacedDigit().foregroundStyle(.secondary)
+                                .font(.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
                                 .accessibilityLabel("Change \(active + 1) of \(changes.changedBlocks.count)")
                         }
                         navigation(proxy)
                     }
                 }
                 .padding(.horizontal, 18)
-                .padding(.vertical, 12)
-                Divider()
+                .padding(.vertical, 10)
+                .background(DriveTheme.footerFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency))
+
+                DriveHairline(.horizontal)
+
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(changesOnly ? changes.rows.filter(\.changed) : changes.rows) { row in
-                            ComparisonLine(row: row, showWhitespace: showWhitespace)
-                                .overlay(alignment: .leading) {
-                                    if let active, changes.changedBlocks[active] == row.id {
-                                        Rectangle().fill(Color.accentColor).frame(width: 3)
-                                    }
-                                }
+                            ComparisonLine(
+                                row: row,
+                                showWhitespace: showWhitespace,
+                                isActiveHunk: highlightedIDs.contains(row.id)
+                            )
+                            .id(row.id)
                         }
                     }
                     .padding(.vertical, 8)
                 }
+                .background(DriveTheme.inputSurface)
                 .onChange(of: changesOnly) { active = nil }
             }
         }
@@ -177,7 +243,9 @@ private struct ComparisonRows: View {
     private func jump(to index: Int, with proxy: ScrollViewProxy) {
         active = index
         // A second jump to a single change must still work after scrolling away.
-        proxy.scrollTo(changes.changedBlocks[index], anchor: .top)
+        withAnimation(DriveTheme.Motion.quick(reduceMotion: reduceMotion)) {
+            proxy.scrollTo(changes.changedBlocks[index], anchor: .top)
+        }
     }
 
     private func navigation(_ proxy: ScrollViewProxy) -> some View {
@@ -187,14 +255,15 @@ private struct ComparisonRows: View {
                 jump(to: ((active ?? 0) + count - 1) % count, with: proxy)
             }
             .keyboardShortcut(.upArrow, modifiers: [.option, .command])
-            .help("Previous change")
+            .help("Previous change (⌥⌘↑)")
             Button("Next change", systemImage: "chevron.down") {
                 jump(to: ((active ?? -1) + 1) % count, with: proxy)
             }
             .keyboardShortcut(.downArrow, modifiers: [.option, .command])
-            .help("Next change")
+            .help("Next change (⌥⌘↓)")
         }
         .labelStyle(.iconOnly)
+        .controlSize(.small)
         .fixedSize()
     }
 }
@@ -202,34 +271,86 @@ private struct ComparisonRows: View {
 private struct ComparisonLine: View {
     let row: DriveTextChanges.Row
     let showWhitespace: Bool
+    let isActiveHunk: Bool
 
-    private var tint: Color { row.added ? .green : (row.removed ? .red : .secondary) }
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private var accentInk: Color {
+        row.added
+            ? DriveTheme.Diff.addedInk(colorScheme: colorScheme)
+            : (row.removed ? DriveTheme.Diff.removedInk(colorScheme: colorScheme) : .secondary)
+    }
+
+    private var rowFill: Color {
+        row.added
+            ? DriveTheme.Diff.addedFill(colorScheme: colorScheme, contrast: contrast)
+            : (row.removed ? DriveTheme.Diff.removedFill(colorScheme: colorScheme, contrast: contrast) : .clear)
+    }
+
+    private var gutterFill: Color {
+        row.added
+            ? DriveTheme.Diff.addedGutterFill(colorScheme: colorScheme, contrast: contrast)
+            : (row.removed
+                ? DriveTheme.Diff.removedGutterFill(colorScheme: colorScheme, contrast: contrast)
+                : DriveTheme.Diff.gutterSurface(colorScheme: colorScheme, reduceTransparency: reduceTransparency))
+    }
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(row.previousLine.map(String.init) ?? "").frame(width: 34, alignment: .trailing)
-            Text(row.currentLine.map(String.init) ?? "").frame(width: 34, alignment: .trailing)
-            Text(row.added ? "+" : row.removed ? "−" : " ").foregroundStyle(tint).bold()
-            Text(verbatim: row.display(showWhitespace: showWhitespace))
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            if let annotation = row.annotation {
-                Text(verbatim: annotation)
-                    .font(.caption.weight(.medium))
+        HStack(alignment: .top, spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(row.previousLine.map(String.init) ?? "")
+                    .frame(width: 34, alignment: .trailing)
+                    .monospacedDigit()
+                Text(row.currentLine.map(String.init) ?? "")
+                    .frame(width: 34, alignment: .trailing)
+                    .monospacedDigit()
+            }
+            .font(DriveTheme.Typography.monoCaption)
+            .foregroundStyle(row.changed ? accentInk : .secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .frame(maxHeight: .infinity, alignment: .topTrailing)
+            .background(gutterFill)
+
+            DriveHairline(.vertical)
+
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(row.added ? "+" : row.removed ? "−" : " ")
+                    .font(DriveTheme.Typography.monoBody.weight(.semibold))
+                    .foregroundStyle(accentInk)
+                    .frame(width: 12)
+                Text(verbatim: row.display(showWhitespace: showWhitespace))
+                    .font(DriveTheme.Typography.monoBody)
+                    .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
-                    .help("This line looks the same, but its stored characters changed.")
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let annotation = row.annotation {
+                    Text(verbatim: annotation)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            DriveTheme.recessedFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency),
+                            in: RoundedRectangle(cornerRadius: 5)
+                        )
+                        .help("This line looks the same, but its stored characters changed.")
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .background(rowFill)
+        .overlay(alignment: .leading) {
+            if isActiveHunk {
+                Rectangle().fill(DriveTheme.systemAccent).frame(width: 3)
             }
         }
-        .font(.system(.body, design: .monospaced))
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 5)
-        .background(tint.opacity(row.changed ? 0.10 : 0))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibleText)
     }

@@ -124,7 +124,10 @@ public enum DriveSharedContainer {
             let fd = open(lockURL.path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
             guard fd >= 0 else { return }
             defer { close(fd) }
-            guard flock(fd, LOCK_EX) == 0 else { return }
+            while flock(fd, LOCK_EX) != 0 {
+                if errno == EINTR { continue }
+                return
+            }
             defer { flock(fd, LOCK_UN) }
 
             let stillEmpty = !markers.contains { fm.fileExists(atPath: shared.appendingPathComponent($0).path) }

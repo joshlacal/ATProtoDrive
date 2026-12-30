@@ -173,4 +173,53 @@ struct DriveTextChangesTests {
         #expect(DriveByteDelta.format(1_400).hasPrefix("+"))
         #expect(DriveByteDelta.format(-2_500).hasPrefix("−"))
     }
+
+    @Test func sideBySideDiffPrecomputesChangedRowsEquivalentToFilter() throws {
+        let pairs: [(String, String)] = [
+            ("", ""),
+            ("Same\nLines\n", "Same\nLines\n"),
+            ("Only left\nSecond\n", ""),
+            ("", "Only right\nSecond\n"),
+            ("Alpha\nOld line\nGamma\nDelta\n", "Alpha\nNew line\nExtra\nGamma\nDelta\n"),
+            ("A\nB\nC\nD\n", "A\nX\nC\nY\nZ\n")
+        ]
+        for (left, right) in pairs {
+            let diff = try DriveSideBySideDiff(left: left, right: right)
+            #expect(diff.changedRows == diff.rows.filter(\.changed))
+            #expect(diff.changedRows.allSatisfy { $0.changed })
+        }
+
+        let identical = try DriveSideBySideDiff(left: "Hello\nWorld\n", right: "Hello\nWorld\n")
+        #expect(identical.changedRows.isEmpty)
+        #expect(identical.rows.count == 2)
+    }
+
+    @Test func scrubberLabelThinningAlwaysIncludesSelectedAndPreventsOverlap() {
+        #expect(DriveComparisonHelpers.visibleScrubberLabelIndices(count: 0, selectedIndex: 0, usableWidth: 500, minimumSpacing: 100).isEmpty)
+        #expect(DriveComparisonHelpers.visibleScrubberLabelIndices(count: 1, selectedIndex: 0, usableWidth: 500, minimumSpacing: 100) == [0])
+        #expect(DriveComparisonHelpers.visibleScrubberLabelIndices(count: 4, selectedIndex: 2, usableWidth: 600, minimumSpacing: 100) == [0, 1, 2, 3])
+
+        let dense = DriveComparisonHelpers.visibleScrubberLabelIndices(
+            count: 20,
+            selectedIndex: 7,
+            usableWidth: 600,
+            minimumSpacing: 120
+        )
+        #expect(dense.contains(7))
+        let sorted = dense.sorted()
+        let step = 600.0 / 19.0
+        for pair in zip(sorted, sorted.dropFirst()) {
+            #expect(Double(pair.1 - pair.0) * step >= 119.9)
+        }
+    }
+
+    @Test func hunkSteppingWrapsCleanlyInBothDirections() {
+        #expect(DriveComparisonHelpers.stepHunk(from: nil, count: 0, backwards: false) == nil)
+        #expect(DriveComparisonHelpers.stepHunk(from: nil, count: 3, backwards: false) == 0)
+        #expect(DriveComparisonHelpers.stepHunk(from: 0, count: 3, backwards: false) == 1)
+        #expect(DriveComparisonHelpers.stepHunk(from: 2, count: 3, backwards: false) == 0)
+        #expect(DriveComparisonHelpers.stepHunk(from: nil, count: 3, backwards: true) == 2)
+        #expect(DriveComparisonHelpers.stepHunk(from: 0, count: 3, backwards: true) == 2)
+        #expect(DriveComparisonHelpers.stepHunk(from: 2, count: 3, backwards: true) == 1)
+    }
 }

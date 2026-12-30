@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 
 public enum DriveError: LocalizedError, Equatable {
     case invalidName, duplicateName, missing, invalidLocation, invalidData, invalidBlock
-    case conflict, readOnly, notConfigured, wrongPolicy, offline, accountChanged
+    case conflict, readOnly, notConfigured, wrongPolicy, offline, accountChanged, groupAuthorityRequired
     case tooLarge, unsupportedFile, fileChanged, cannotWrite, invalidArchive, invalidCode
     case unsupportedArchive, noSelection, unsupportedServer, disconnected
     case offlineConflict, syncInProgress, pendingChanges, invalidReaders, unconfirmedShare
@@ -36,6 +36,7 @@ public enum DriveError: LocalizedError, Equatable {
         case .wrongPolicy: "The Space no longer has the required privacy settings. Drive stopped the operation."
         case .offline: "This item isn't available offline. Reconnect to download its contents."
         case .accountChanged: "The connected account changed. Reopen the drive to continue."
+        case .groupAuthorityRequired: "Creating a Team Shared Drive for this group requires signing into the group authority account in ATProtoDrive."
         case .tooLarge: "This operation exceeds Drive’s file, folder depth or index limits."
         case .unsupportedFile: "Select ordinary files or folders. Remove links, aliases, packages and special files before importing."
         case .fileChanged: "A file changed while it was being read. Try importing it again."
