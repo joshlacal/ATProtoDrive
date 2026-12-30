@@ -3,32 +3,49 @@ import ServiceManagement
 import SwiftUI
 
 struct DriveMenuBarView: View {
+    var onOpenDeepLink: (@MainActor (URL) -> Bool)?
     @Environment(DriveFinderController.self) private var finderController
     @Environment(AccountStore.self) private var accountStore
+    @Environment(DriveAppCoordinator.self) private var appCoordinator: DriveAppCoordinator?
+    @Environment(\.openSettings) private var openSettings
     @Environment(\.openWindow) private var openWindow
 
     @State private var recoveryCodes: [String: String] = [:]
     @State private var unlockingDIDs: Set<String> = []
     @State private var unlockErrors: [String: String] = [:]
+    @State private var retryingRestoreDIDs: Set<String> = []
 
     private var enabledDIDs: [String] {
         finderController.config.enabledAccountDIDs.sorted()
     }
 
     private var enabledTeams: [DrivePersistedTeamDriveRecord] {
-        finderController.config.enabledTeamDrives.sorted { $0.displayName < $1.displayName }
+        finderController.config.enabledTeamDrives.sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
+    }
+
+    private var hasCloudDrives: Bool {
+        !enabledDIDs.isEmpty || !enabledTeams.isEmpty
     }
 
     private var allPaused: Bool {
-        finderController.config.syncPaused ||
-            (!enabledDIDs.isEmpty && enabledDIDs.allSatisfy { finderController.config.pausedAccountDIDs.contains($0) })
+        if finderController.config.syncPaused { return true }
+        guard hasCloudDrives else { return false }
+        let allAccountsPaused = enabledDIDs.allSatisfy { finderController.config.pausedAccountDIDs.contains($0) }
+        let allTeamsPaused = enabledTeams.allSatisfy { finderController.config.pausedAccountDIDs.contains($0.accountDID) }
+        return allAccountsPaused && allTeamsPaused
+    }
+
+    private var isAnyCloudDomainBusy: Bool {
+        finderController.busyDomainIDs.contains { $0 != DriveDomainDescriptor.localDomainRawID }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             headerSection
 
-            if finderController.hasDisabledMountedDomains || finderController.agentStatus == .requiresApproval {
+            if finderController.hasDisabledMountedDomains
+                || finderController.needsLoginItemsApproval
+                || finderController.needsHelperRegistration {
                 Divider()
                 systemAttentionSection
             }
@@ -43,20 +60,30 @@ struct DriveMenuBarView: View {
 
             if let error = finderController.lastError, !error.isEmpty {
                 Divider()
-                Text(error)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
             }
 
             Divider()
             footerSection
         }
-        .frame(width: 340)
+        .frame(width: 356)
         .task {
             await finderController.refresh()
+        }
+        .task(id: finderController.needsApprovalAttention) {
+            guard finderController.needsApprovalAttention else { return }
+            await finderController.pollForApprovalWhilePending()
         }
         .onDisappear {
             recoveryCodes.removeAll()
@@ -65,43 +92,70 @@ struct DriveMenuBarView: View {
     }
 
     private var headerSection: some View {
-        let health = finderController.aggregateHealthState
+        let badge = finderController.menuBarBadgeState
         let transferItems = finderController.aggregateTransferItems
         let pendingItems = transferItems.filter { $0.item.state != .synced }
         let syncedItems = transferItems.filter { $0.item.state == .synced }
         let totalFiles = pendingItems.count + syncedItems.count
-        let showProgress = health == .syncing || !pendingItems.isEmpty || finderController.totalPendingCount > 0
+        let isActivelySyncing = badge == .syncing || isAnyCloudDomainBusy
+        let hasPending = !pendingItems.isEmpty || finderController.totalPendingCount > 0
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Text("ATProtoDrive · \(health.displayLabel)")
-                    .font(.headline)
-                    .lineLimit(1)
-                Spacer()
-                Image(systemName: health.systemImage)
-                    .font(.callout)
-                    .foregroundStyle(statusColor(for: health))
+                Image(systemName: badge.systemImage)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(badgeColor(for: badge))
+                    .frame(width: 18)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("ATProtoDrive · \(badge.displayLabel)")
+                        .font(.headline)
+                        .lineLimit(1)
+                    headerStatusMetadata
+                }
+
+                Spacer(minLength: 4)
+
+                if isActivelySyncing {
+                    ProgressView()
+                        .controlSize(.small)
+                }
             }
 
-            if showProgress {
-                let completed = Double(syncedItems.count)
-                let total = Double(max(totalFiles, max(finderController.totalPendingCount, 1)))
-                ProgressView(value: min(completed, total), total: total)
-                    .progressViewStyle(.linear)
-                    .tint(.accentColor)
-                    .controlSize(.small)
+            if isActivelySyncing || hasPending {
+                VStack(alignment: .leading, spacing: 4) {
+                    if totalFiles > 0 && !syncedItems.isEmpty {
+                        let completed = Double(syncedItems.count)
+                        let total = Double(max(totalFiles, max(finderController.totalPendingCount, 1)))
+                        ProgressView(value: min(completed, total), total: total)
+                            .progressViewStyle(.linear)
+                            .tint(.accentColor)
+                            .controlSize(.small)
+                    } else if isActivelySyncing {
+                        ProgressView()
+                            .progressViewStyle(.linear)
+                            .tint(.accentColor)
+                            .controlSize(.small)
+                    }
+
+                    Text(progressSubtitle(
+                        pendingCount: max(pendingItems.count, finderController.totalPendingCount),
+                        syncedCount: syncedItems.count,
+                        remainingBytes: finderController.totalRemainingBytes
+                    ))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                }
             }
 
             HStack(alignment: .center, spacing: 8) {
-                Text(progressSubtitle(
-                    pendingCount: max(pendingItems.count, finderController.totalPendingCount),
-                    syncedCount: syncedItems.count,
-                    remainingBytes: finderController.totalRemainingBytes
-                ))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
-                .lineLimit(1)
+                Text(mountedCountSubtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .lineLimit(1)
 
                 Spacer(minLength: 4)
 
@@ -111,19 +165,38 @@ struct DriveMenuBarView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(enabledDIDs.isEmpty && enabledTeams.isEmpty)
+                    .disabled(!hasCloudDrives)
 
-                    Button("Sync Now") {
+                    Button("Sync All Now") {
                         Task { await finderController.syncAllNow(accounts: accountStore.accounts) }
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .disabled(enabledDIDs.isEmpty && enabledTeams.isEmpty)
+                    .disabled(!hasCloudDrives || isAnyCloudDomainBusy)
                 }
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
+    }
+
+    @ViewBuilder
+    private var headerStatusMetadata: some View {
+        HStack(spacing: 4) {
+            Text(agentSubtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            if let synced = finderController.mostRecentSyncDate, !allPaused {
+                Text("·")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                Text(synced, format: .relative(presentation: .named))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
     }
 
     private var systemAttentionSection: some View {
@@ -133,32 +206,41 @@ struct DriveMenuBarView: View {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                         .font(.caption)
-                    Text("Enable ATProtoDrive in Extensions Settings")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Enable ATProtoDrive in File Providers")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(finderController.isPollingForApproval ? "Checking System Settings automatically…" : "Turn on under Login Items & Extensions")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                     Spacer(minLength: 4)
                     Button("Settings…") {
                         finderController.openExtensionsSettings()
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.borderedProminent)
                     .controlSize(.mini)
                     Button {
                         Task { await finderController.refresh() }
                     } label: {
                         Image(systemName: "arrow.clockwise")
+                            .font(.caption)
                     }
                     .buttonStyle(.borderless)
-                    .help("Refresh Status")
+                    .foregroundStyle(.secondary)
+                    .help("Refresh Finder extension status")
+                    .accessibilityLabel("Refresh Finder extension status")
                 }
             }
 
-            if finderController.agentStatus == .requiresApproval {
+            if finderController.needsLoginItemsApproval {
                 HStack(spacing: 8) {
                     Image(systemName: "person.badge.clock")
                         .foregroundStyle(.orange)
                         .font(.caption)
-                    Text("Background helper needs Login Items approval")
+                    Text("Allow background sync helper in Login Items")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -169,10 +251,31 @@ struct DriveMenuBarView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                 }
+            } else if finderController.needsHelperRegistration {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.caption)
+                    Text(
+                        finderController.agentStatus == .notFound
+                            ? "Background sync helper is unavailable"
+                            : "Background sync helper is not registered"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button("Register Helper") {
+                        Task { await finderController.retryRegisterBackgroundAgent() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.vertical, 9)
+        .background(Color.orange.opacity(0.06))
     }
 
     private var domainsSection: some View {
@@ -190,11 +293,22 @@ struct DriveMenuBarView: View {
             }
 
             if !finderController.config.localDriveEnabled && enabledDIDs.isEmpty && enabledTeams.isEmpty {
-                Text("No drives mounted in Finder")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 6)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("No drives mounted in Finder")
+                        .font(.callout.weight(.medium))
+                    Text("Mount On My Mac or a My Drive account to browse encrypted files directly in Finder.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Finder Sync Settings…") {
+                        openFinderSettings()
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                    .padding(.top, 2)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 8)
             }
         }
         .padding(.horizontal, 8)
@@ -202,25 +316,63 @@ struct DriveMenuBarView: View {
     }
 
     private var localDomainRow: some View {
-        HStack(spacing: 8) {
+        let domainID = DriveDomainDescriptor.localDomainRawID
+        let needsApproval = finderController.registeredDomainIDs.contains(domainID)
+            && !finderController.isUserEnabled(for: nil)
+
+        return HStack(spacing: 8) {
+            Image(systemName: "folder.fill")
+                .font(.callout)
+                .foregroundStyle(.cyan.gradient)
+                .frame(width: 18)
+
             VStack(alignment: .leading, spacing: 1) {
                 Text(DriveDomainDescriptor.localDisplayName)
                     .font(.callout.weight(.medium))
                     .lineLimit(1)
-                Text("Mounted")
+                Text(needsApproval ? "Waiting for File Provider approval" : "Mounted in Finder")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(needsApproval ? .orange : .secondary)
+                    .lineLimit(1)
             }
-            Spacer()
-            Button {
-                Task { await finderController.openInFinder(domainID: DriveDomainDescriptor.localDomainRawID) }
-            } label: {
-                Image(systemName: "arrow.up.forward.square")
-                    .font(.callout)
+
+            Spacer(minLength: 4)
+
+            if needsApproval {
+                Button("Enable…") {
+                    finderController.openExtensionsSettings()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            } else {
+                Button {
+                    if let url = DriveFinderController.deepLinkURL(action: "reveal", domainID: domainID) {
+                        openAppRoute(url)
+                    } else {
+                        activateMainWindow()
+                    }
+                } label: {
+                    Image(systemName: "macwindow")
+                        .font(.caption)
+                        .frame(width: 18, height: 18)
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .help("Open On My Mac in ATProtoDrive")
+                .accessibilityLabel("Open On My Mac in ATProtoDrive")
+
+                Button {
+                    Task { await finderController.openInFinder(domainID: domainID) }
+                } label: {
+                    Image(systemName: "arrow.up.forward.square")
+                        .font(.caption)
+                        .frame(width: 18, height: 18)
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .help("Open On My Mac in Finder")
+                .accessibilityLabel("Open On My Mac in Finder")
             }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
-            .help("Open On My Mac in Finder")
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 5)
@@ -228,31 +380,161 @@ struct DriveMenuBarView: View {
 
     private func teamDomainRow(for team: DrivePersistedTeamDriveRecord) -> some View {
         let domainID = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: team.spaceURI)
+        let account = accountStore.account(for: team.accountDID)
+        let disconnected = account == nil ? accountStore.disconnectedAccount(for: team.accountDID) : nil
         let isPaused = finderController.isPaused(accountDID: team.accountDID)
         let status = finderController.statuses[domainID]
-        let effectiveState: DriveSyncHealthState = isPaused ? .paused : (status?.state ?? .upToDate)
+        let effectiveState: DriveSyncHealthState
+        if isPaused {
+            effectiveState = .paused
+        } else if disconnected != nil && status?.state != .vaultLocked && status?.state != .conflict {
+            effectiveState = .authRequired
+        } else {
+            effectiveState = status?.state ?? .upToDate
+        }
+        let pendingCount = status?.pendingChangesCount ?? 0
+        let isBusy = finderController.busyDomainIDs.contains(domainID) || retryingRestoreDIDs.contains(team.accountDID)
+        let needsApproval = finderController.registeredDomainIDs.contains(domainID)
+            && !finderController.isUserEnabled(forTeamSpaceURI: team.spaceURI)
 
-        return HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(team.displayName)
-                    .font(.callout.weight(.medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Text(domainSubtitle(state: effectiveState, pendingCount: status?.pendingChangesCount ?? 0))
-                    .font(.caption)
-                    .foregroundStyle(statusColor(for: effectiveState))
-                    .monospacedDigit()
-            }
-            Spacer(minLength: 4)
-            Button {
-                Task { await finderController.openInFinder(domainID: domainID) }
-            } label: {
-                Image(systemName: "arrow.up.forward.square")
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: effectiveState == .vaultLocked ? "lock.shield.fill" : "person.2.fill")
                     .font(.callout)
+                    .foregroundStyle(effectiveState == .vaultLocked ? Color.indigo : statusColor(for: effectiveState))
+                    .frame(width: 18)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 6) {
+                        Text(team.displayName)
+                            .font(.callout.weight(.medium))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if pendingCount > 0 {
+                            pendingBadge(count: pendingCount)
+                        }
+                    }
+                    domainSubtitleView(
+                        state: effectiveState,
+                        status: status,
+                        needsApproval: needsApproval
+                    )
+                }
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 4) {
+                    Button {
+                        Task { await finderController.setAccountSyncPaused(!isPaused, did: team.accountDID) }
+                    } label: {
+                        Image(systemName: isPaused ? "play.fill" : "pause")
+                            .font(.caption)
+                            .frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .help(isPaused ? "Resume \(team.displayName)" : "Pause \(team.displayName)")
+                    .accessibilityLabel(isPaused ? "Resume \(team.displayName)" : "Pause \(team.displayName)")
+                    .accessibilityValue(isPaused ? "Paused" : "Active")
+
+                    Button {
+                        guard let account else { return }
+                        Task { await finderController.syncNow(teamRecord: team, account: account) }
+                    } label: {
+                        if isBusy {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .frame(width: 18, height: 18)
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.caption)
+                                .frame(width: 18, height: 18)
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .disabled(account == nil || isBusy)
+                    .help("Sync \(team.displayName) Now")
+                    .accessibilityLabel(isBusy ? "Syncing \(team.displayName)" : "Sync \(team.displayName) Now")
+
+                    Button {
+                        Task { await finderController.openInFinder(domainID: domainID) }
+                    } label: {
+                        Image(systemName: "arrow.up.forward.square")
+                            .font(.caption)
+                            .frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .help("Open \(team.displayName) in Finder")
+                    .accessibilityLabel("Open \(team.displayName) in Finder")
+                }
             }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
-            .help("Open \(team.displayName) in Finder")
+
+            if effectiveState == .conflict {
+                inlineAttentionCTA(
+                    message: "Conflicting changes need review in ATProtoDrive.",
+                    buttonTitle: "Resolve…",
+                    tint: .orange
+                ) {
+                    if let url = DriveFinderController.deepLinkURL(
+                        action: "conflicts",
+                        domainID: domainID,
+                        accountDID: team.accountDID,
+                        teamSpaceURI: team.spaceURI
+                    ) {
+                        openAppRoute(url)
+                    } else {
+                        activateMainWindow()
+                    }
+                }
+            } else if effectiveState == .authRequired {
+                disconnectedOrAuthAttentionCTA(
+                    accountDID: team.accountDID,
+                    disconnected: disconnected,
+                    defaultMessage: "Reconnect account to resume Team Drive sync.",
+                    defaultButtonTitle: "Sign In…"
+                )
+            } else if effectiveState == .vaultLocked {
+                inlineAttentionCTA(
+                    message: "Unlock this Team Drive in ATProtoDrive to resume sync.",
+                    buttonTitle: "Unlock…",
+                    tint: .orange
+                ) {
+                    if let url = DriveFinderController.deepLinkURL(
+                        action: "unlock",
+                        domainID: domainID,
+                        accountDID: team.accountDID,
+                        teamSpaceURI: team.spaceURI
+                    ) {
+                        openAppRoute(url)
+                    } else {
+                        activateMainWindow()
+                    }
+                }
+            } else if effectiveState == .error, let error = status?.lastError, !error.isEmpty {
+                if let account {
+                    inlineAttentionCTA(
+                        message: error,
+                        buttonTitle: "Retry",
+                        tint: .red
+                    ) {
+                        Task { await finderController.syncNow(teamRecord: team, account: account) }
+                    }
+                } else {
+                    inlineAttentionCTA(
+                        message: error,
+                        buttonTitle: "Sign In…",
+                        tint: .red
+                    ) {
+                        if let url = DriveFinderController.deepLinkURL(action: "reconnect", accountDID: team.accountDID) {
+                            openAppRoute(url)
+                        } else {
+                            activateMainWindow()
+                        }
+                    }
+                }
+            }
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 5)
@@ -261,35 +543,61 @@ struct DriveMenuBarView: View {
     private func accountDomainRow(for did: String) -> some View {
         let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: did)
         let account = accountStore.account(for: did)
+        let disconnected = account == nil ? accountStore.disconnectedAccount(for: did) : nil
         let handle = account?.handle
+            ?? disconnected?.handle
             ?? finderController.config.accountHandles[did]
             ?? String(did.suffix(8))
         let isPaused = finderController.isPaused(accountDID: did)
         let status = finderController.statuses[domainID]
-        let effectiveState: DriveSyncHealthState = isPaused ? .paused : (status?.state ?? .upToDate)
-        let isBusy = finderController.busyDomainIDs.contains(domainID) || unlockingDIDs.contains(did)
+        let effectiveState: DriveSyncHealthState
+        if isPaused {
+            effectiveState = .paused
+        } else if disconnected != nil && status?.state != .vaultLocked && status?.state != .conflict {
+            effectiveState = .authRequired
+        } else {
+            effectiveState = status?.state ?? .upToDate
+        }
+        let pendingCount = status?.pendingChangesCount ?? 0
+        let isBusy = finderController.busyDomainIDs.contains(domainID)
+            || unlockingDIDs.contains(did)
+            || retryingRestoreDIDs.contains(did)
+        let needsApproval = finderController.registeredDomainIDs.contains(domainID)
+            && !finderController.isUserEnabled(for: did)
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
+                Image(systemName: effectiveState == .vaultLocked ? "lock.shield.fill" : effectiveState.systemImage)
+                    .font(.callout)
+                    .foregroundStyle(effectiveState == .vaultLocked ? Color.indigo : statusColor(for: effectiveState))
+                    .frame(width: 18)
+
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(handle)
-                        .font(.callout.weight(.medium))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Text(domainSubtitle(state: effectiveState, pendingCount: status?.pendingChangesCount ?? 0))
-                        .font(.caption)
-                        .foregroundStyle(statusColor(for: effectiveState))
-                        .monospacedDigit()
+                    HStack(spacing: 6) {
+                        Text(handle)
+                            .font(.callout.weight(.medium))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if pendingCount > 0 {
+                            pendingBadge(count: pendingCount)
+                        }
+                    }
+                    domainSubtitleView(
+                        state: effectiveState,
+                        status: status,
+                        needsApproval: needsApproval
+                    )
                 }
+
                 Spacer(minLength: 4)
 
                 if effectiveState == .vaultLocked {
                     Image(systemName: "lock.shield.fill")
                         .font(.callout)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(.indigo.gradient)
                         .accessibilityLabel("Vault locked")
                 } else {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 4) {
                         Button {
                             Task { await finderController.setAccountSyncPaused(!isPaused, did: did) }
                         } label: {
@@ -300,6 +608,8 @@ struct DriveMenuBarView: View {
                         .buttonStyle(.borderless)
                         .foregroundStyle(.secondary)
                         .help(isPaused ? "Resume \(handle)" : "Pause \(handle)")
+                        .accessibilityLabel(isPaused ? "Resume \(handle)" : "Pause \(handle)")
+                        .accessibilityValue(isPaused ? "Paused" : "Active")
 
                         Button {
                             guard let account else { return }
@@ -319,6 +629,7 @@ struct DriveMenuBarView: View {
                         .foregroundStyle(.secondary)
                         .disabled(account == nil || isBusy)
                         .help("Sync \(handle) Now")
+                        .accessibilityLabel(isBusy ? "Syncing \(handle)" : "Sync \(handle) Now")
 
                         Button {
                             Task { await finderController.openInFinder(domainID: domainID) }
@@ -330,6 +641,7 @@ struct DriveMenuBarView: View {
                         .buttonStyle(.borderless)
                         .foregroundStyle(.secondary)
                         .help("Open \(handle) in Finder")
+                        .accessibilityLabel("Open \(handle) in Finder")
                     }
                 }
             }
@@ -337,16 +649,57 @@ struct DriveMenuBarView: View {
             if effectiveState == .vaultLocked {
                 vaultUnlockInlineView(did: did, account: account, isBusy: isBusy)
             } else if effectiveState == .conflict {
-                HStack {
-                    Text("Conflicting changes need review in ATProtoDrive.")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                    Spacer()
-                    Button("Resolve…") {
+                inlineAttentionCTA(
+                    message: "Conflicting changes need review in ATProtoDrive.",
+                    buttonTitle: "Resolve…",
+                    tint: .orange
+                ) {
+                    if let url = DriveFinderController.deepLinkURL(
+                        action: "conflicts",
+                        domainID: domainID,
+                        accountDID: did
+                    ) {
+                        openAppRoute(url)
+                    } else {
                         activateMainWindow()
                     }
-                    .buttonStyle(.link)
-                    .font(.caption)
+                }
+            } else if effectiveState == .authRequired {
+                disconnectedOrAuthAttentionCTA(
+                    accountDID: did,
+                    disconnected: disconnected,
+                    defaultMessage: "Session expired or upload permissions needed.",
+                    defaultButtonTitle: "Sign In…"
+                )
+            } else if needsApproval {
+                inlineAttentionCTA(
+                    message: "Waiting for File Provider approval in System Settings.",
+                    buttonTitle: "Enable…",
+                    tint: .orange
+                ) {
+                    finderController.openExtensionsSettings()
+                }
+            } else if effectiveState == .error, let error = status?.lastError, !error.isEmpty {
+                if let account {
+                    inlineAttentionCTA(
+                        message: error,
+                        buttonTitle: "Retry",
+                        tint: .red
+                    ) {
+                        Task { await finderController.syncNow(account: account) }
+                    }
+                } else {
+                    inlineAttentionCTA(
+                        message: error,
+                        buttonTitle: "Sign In…",
+                        tint: .red
+                    ) {
+                        if let url = DriveFinderController.deepLinkURL(action: "reconnect", accountDID: did) {
+                            openAppRoute(url)
+                        } else {
+                            activateMainWindow()
+                        }
+                    }
                 }
             }
         }
@@ -356,6 +709,138 @@ struct DriveMenuBarView: View {
             effectiveState == .vaultLocked ? Color.secondary.opacity(0.08) : Color.clear,
             in: RoundedRectangle(cornerRadius: 8)
         )
+    }
+
+    private func pendingBadge(count: Int) -> some View {
+        Text("\(count)")
+            .font(.caption2.weight(.semibold))
+            .monospacedDigit()
+            .foregroundStyle(.white)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(Color.accentColor, in: Capsule())
+            .accessibilityLabel("\(count) pending changes")
+    }
+
+    @ViewBuilder
+    private func domainSubtitleView(
+        state: DriveSyncHealthState,
+        status: DriveDomainSyncStatus?,
+        needsApproval: Bool
+    ) -> some View {
+        if needsApproval {
+            Text("Needs approval in System Settings")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .lineLimit(1)
+        } else {
+            HStack(spacing: 4) {
+                Text(state.displayLabel)
+                    .font(.caption)
+                    .foregroundStyle(statusColor(for: state))
+                    .lineLimit(1)
+
+                if state == .limited, let resumes = status?.resumesAt, resumes > Date() {
+                    Text("·")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                    Text(resumes, format: .relative(presentation: .named))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                } else if let synced = status?.lastSyncedAt, state != .syncing {
+                    Text("·")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                    Text(synced, format: .relative(presentation: .named))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func disconnectedOrAuthAttentionCTA(
+        accountDID: String,
+        disconnected: AccountStore.DisconnectedAccount?,
+        defaultMessage: String,
+        defaultButtonTitle: String
+    ) -> some View {
+        if let disconnected {
+            let isRetrying = retryingRestoreDIDs.contains(accountDID)
+            HStack(spacing: 6) {
+                Text(
+                    disconnected.reason.isPotentiallyTransient
+                        ? "\(disconnected.reason.summaryTitle). Retry restore or reconnect."
+                        : "Reconnect this account in ATProtoDrive to resume syncing."
+                )
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .lineLimit(2)
+                Spacer(minLength: 4)
+                if disconnected.reason.isPotentiallyTransient {
+                    Button(isRetrying ? "Retrying…" : "Retry") {
+                        performRetryRestore(did: accountDID)
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption.weight(.medium))
+                    .disabled(isRetrying)
+                }
+                Button("Reconnect…") {
+                    if let url = DriveFinderController.deepLinkURL(action: "reconnect", accountDID: accountDID) {
+                        openAppRoute(url)
+                    } else {
+                        activateMainWindow()
+                    }
+                }
+                .buttonStyle(.link)
+                .font(.caption.weight(.medium))
+                .disabled(isRetrying)
+            }
+        } else {
+            inlineAttentionCTA(
+                message: defaultMessage,
+                buttonTitle: defaultButtonTitle,
+                tint: .orange
+            ) {
+                if let url = DriveFinderController.deepLinkURL(action: "reconnect", accountDID: accountDID) {
+                    openAppRoute(url)
+                } else {
+                    activateMainWindow()
+                }
+            }
+        }
+    }
+
+    private func performRetryRestore(did: String) {
+        guard !retryingRestoreDIDs.contains(did) else { return }
+        retryingRestoreDIDs.insert(did)
+        Task {
+            defer { retryingRestoreDIDs.remove(did) }
+            _ = await accountStore.retryRestore(did: did)
+        }
+    }
+
+    private func inlineAttentionCTA(
+        message: String,
+        buttonTitle: String,
+        tint: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 6) {
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(tint)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            Button(buttonTitle, action: action)
+                .buttonStyle(.link)
+                .font(.caption.weight(.medium))
+        }
     }
 
     private func vaultUnlockInlineView(did: String, account: AccountStore.Account?, isBusy: Bool) -> some View {
@@ -396,25 +881,49 @@ struct DriveMenuBarView: View {
 
     private var transferQueueSection: some View {
         let entries = finderController.aggregateTransferItems
-        return ScrollView {
-            LazyVStack(alignment: .leading, spacing: 2) {
-                ForEach(entries) { entry in
-                    transferRow(entry)
-                }
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Recent Activity")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(entries.count)")
+                    .font(.caption2)
+                    .monospacedDigit()
+                    .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 14)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(entries) { entry in
+                        transferRow(entry)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 6)
+            }
+            .frame(maxHeight: 168)
         }
-        .frame(maxHeight: 168)
     }
 
     private func transferRow(_ entry: DriveFinderController.AggregateTransferEntry) -> some View {
         let item = entry.item
         let account = entry.accountDID.flatMap { accountStore.account(for: $0) }
+        let matchingTeam = entry.teamSpaceURI.flatMap { uri in
+            finderController.config.enabledTeamDrives.first { $0.spaceURI == uri }
+        }
         let isSynced = item.state == .synced
         let summaryText = transferSummaryText(for: item)
 
         return HStack(spacing: 6) {
+            Image(systemName: transferIcon(for: item))
+                .font(.caption)
+                .foregroundStyle(transferColor(for: item))
+                .frame(width: 14)
+
             Text(summaryText)
                 .font(.caption)
                 .foregroundStyle(isSynced ? .secondary : .primary)
@@ -436,11 +945,18 @@ struct DriveMenuBarView: View {
                 .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
                 .help("Reveal in Finder")
+                .accessibilityLabel("Reveal \(item.filename) in Finder")
 
                 if !isSynced {
                     Button {
                         guard let account else { return }
-                        Task { await finderController.syncNow(account: account) }
+                        Task {
+                            if let matchingTeam {
+                                await finderController.syncNow(teamRecord: matchingTeam, account: account)
+                            } else {
+                                await finderController.syncNow(account: account)
+                            }
+                        }
                     } label: {
                         Image(systemName: "arrow.clockwise")
                             .font(.caption)
@@ -450,6 +966,7 @@ struct DriveMenuBarView: View {
                     .foregroundStyle(.secondary)
                     .disabled(account == nil || finderController.busyDomainIDs.contains(entry.domainID))
                     .help("Retry sync")
+                    .accessibilityLabel("Retry sync for \(item.filename)")
                 }
             }
         }
@@ -458,13 +975,26 @@ struct DriveMenuBarView: View {
     }
 
     private var footerSection: some View {
-        HStack {
+        HStack(spacing: 12) {
             Button("Open ATProtoDrive") {
-                activateMainWindow()
+                if let url = DriveFinderController.deepLinkURL(action: "open") {
+                    openAppRoute(url)
+                } else {
+                    activateMainWindow()
+                }
             }
             .buttonStyle(.plain)
             .font(.callout)
             .foregroundStyle(.secondary)
+            .lineLimit(1)
+
+            Button("Finder Sync Settings…") {
+                openFinderSettings()
+            }
+            .buttonStyle(.plain)
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
 
             Spacer()
 
@@ -474,6 +1004,7 @@ struct DriveMenuBarView: View {
             .buttonStyle(.plain)
             .font(.callout)
             .foregroundStyle(.secondary)
+            .lineLimit(1)
             .keyboardShortcut("q")
         }
         .padding(.horizontal, 14)
@@ -499,13 +1030,56 @@ struct DriveMenuBarView: View {
         }
     }
 
-    private func activateMainWindow() {
-        NSApp.activate(ignoringOtherApps: true)
-        if let window = NSApp.windows.first(where: { $0.canBecomeMain && $0.isVisible }) {
-            window.makeKeyAndOrderFront(nil)
+    private func openFinderSettings() {
+        if let url = DriveFinderController.deepLinkURL(action: "settings", path: "finder") {
+            openAppRoute(url, fallbackOpenSettings: true)
         } else {
-            openWindow(id: "main")
+            openSettingsFallback()
         }
+    }
+
+    private func openAppRoute(_ url: URL, fallbackOpenSettings: Bool = false) {
+        NSApp.activate(ignoringOtherApps: true)
+        if let onOpenDeepLink, onOpenDeepLink(url) {
+            return
+        }
+        if let appCoordinator,
+           appCoordinator.handleInProcessURL(url, openSettings: openSettings, openWindow: openWindow) {
+            return
+        }
+        if finderController.openAppDeepLink(url) {
+            return
+        }
+        if fallbackOpenSettings {
+            openSettingsFallback()
+            return
+        }
+        activateMainWindow()
+    }
+
+    private func openSettingsFallback() {
+        NSApp.activate(ignoringOtherApps: true)
+        if let appCoordinator {
+            appCoordinator.prepareSettings(tab: .finder)
+            openSettings()
+            return
+        }
+        if NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil) {
+            return
+        }
+        activateMainWindow()
+    }
+
+    private func activateMainWindow() {
+        DriveAppCoordinator.activateMainWindow(openWindow: openWindow)
+    }
+
+    private var mountedCountSubtitle: String {
+        if !finderController.hasAnyMountedDrive {
+            return "Ready to mount in Finder"
+        }
+        let mountedCount = (finderController.config.localDriveEnabled ? 1 : 0) + enabledDIDs.count + enabledTeams.count
+        return "\(mountedCount) \(mountedCount == 1 ? "drive" : "drives") mounted"
     }
 
     private func progressSubtitle(pendingCount: Int, syncedCount: Int, remainingBytes: Int64) -> String {
@@ -520,14 +1094,7 @@ struct DriveMenuBarView: View {
             }
             return "\(pendingCount) pending \(pendingCount == 1 ? "file" : "files")\(sizeText)"
         }
-        return agentSubtitle
-    }
-
-    private func domainSubtitle(state: DriveSyncHealthState, pendingCount: Int) -> String {
-        if (state == .syncing || state == .pendingUpload) && pendingCount > 0 {
-            return "\(state.displayLabel) · \(pendingCount) pending"
-        }
-        return state.displayLabel
+        return "Checking for remote changes…"
     }
 
     private func transferSummaryText(for item: DriveDomainTransferItem) -> String {
@@ -544,6 +1111,35 @@ struct DriveMenuBarView: View {
         }
     }
 
+    private func transferIcon(for item: DriveDomainTransferItem) -> String {
+        switch item.state {
+        case .synced: "checkmark.circle.fill"
+        case .conflict: "exclamationmark.triangle.fill"
+        case .failed: "xmark.circle.fill"
+        case .pending, .transferring:
+            item.direction == .download ? "arrow.down.circle" : "arrow.up.circle"
+        }
+    }
+
+    private func transferColor(for item: DriveDomainTransferItem) -> Color {
+        switch item.state {
+        case .synced: .green
+        case .conflict: .orange
+        case .failed: .red
+        case .pending, .transferring: .accentColor
+        }
+    }
+
+    private func badgeColor(for badge: DriveMenuBarBadgeState) -> Color {
+        switch badge {
+        case .upToDate: .green
+        case .syncing, .pendingUpload: .accentColor
+        case .unmounted, .offline, .limited, .paused: .secondary
+        case .needsApproval, .conflict, .vaultLocked, .authRequired: .orange
+        case .error: .red
+        }
+    }
+
     private func statusColor(for state: DriveSyncHealthState) -> Color {
         switch state {
         case .upToDate: .green
@@ -555,10 +1151,9 @@ struct DriveMenuBarView: View {
     }
 
     private var agentSubtitle: String {
-        switch finderController.agentStatus {
-        case .enabled: "Background sync active"
-        case .requiresApproval: "Background helper needs approval"
-        default: finderController.config.backgroundSyncEnabled ? "Background sync ready" : "Background sync off"
-        }
+        DriveFinderController.agentStatusSubtitle(
+            for: finderController.agentStatus,
+            backgroundSyncEnabled: finderController.config.backgroundSyncEnabled
+        )
     }
 }

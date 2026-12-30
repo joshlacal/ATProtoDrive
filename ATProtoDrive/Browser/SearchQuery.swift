@@ -54,6 +54,14 @@ public struct SearchQuery: Hashable, Sendable {
         self.tokens = tokens
     }
 
+    public var trimmedText: String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public var isEmpty: Bool {
+        trimmedText.isEmpty && tokens.isEmpty
+    }
+
     public func unsupportedTokens(for surface: SearchSurface) -> [SearchToken] {
         switch surface {
         case .publicRecord:
@@ -92,17 +100,16 @@ public struct SearchQuery: Hashable, Sendable {
 
 public extension SearchQuery {
     func matches(record: RecordRow, repository: ResolvedRepository? = nil) -> Bool {
-        let needle = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let needle = trimmedText
         let textMatches = needle.isEmpty || [
             record.collection, record.rkey, record.uri, record.cid, record.json
-        ].contains { $0.lowercased().contains(needle) }
+        ].contains { $0.localizedStandardContains(needle) }
         guard textMatches else { return false }
         return matchesTokens(record: record, repository: repository)
     }
 
     func matches(item: PublicRecordItem, repository: ResolvedRepository? = nil) -> Bool {
-        let needle = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return matches(item: item, repository: repository, normalizedNeedle: needle)
+        matches(item: item, repository: repository, normalizedNeedle: trimmedText)
     }
 
     internal func matches(
@@ -110,7 +117,7 @@ public extension SearchQuery {
         repository: ResolvedRepository? = nil,
         normalizedNeedle: String
     ) -> Bool {
-        guard normalizedNeedle.isEmpty || item.searchableText.contains(normalizedNeedle) else {
+        guard normalizedNeedle.isEmpty || item.searchableText.localizedStandardContains(normalizedNeedle) else {
             return false
         }
         return matchesTokens(record: item.record, repository: repository)
@@ -143,10 +150,10 @@ public extension SearchQuery {
 
     func matches(blob: BlobDescriptor) -> Bool {
         guard unsupportedTokens(for: .publicBlob).isEmpty else { return false }
-        let needle = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let needle = trimmedText
         let textMatches = needle.isEmpty || [
             blob.locator.cid, blob.suggestedFilename, blob.displayMIMEType, blob.ownerDID
-        ].contains { $0.lowercased().contains(needle) }
+        ].contains { $0.localizedStandardContains(needle) }
         guard textMatches else { return false }
         return tokens.allSatisfy { token in
             switch token {
@@ -155,7 +162,7 @@ public extension SearchQuery {
             case .owner(let value):
                 return blob.ownerDID.caseInsensitiveCompare(value) == .orderedSame
             case .mimeType(let value):
-                return blob.mimeType?.caseInsensitiveCompare(value) == .orderedSame
+                return Self.matchesMIMEType(blob.mimeType, filter: value)
             case .kind(let value):
                 return value.caseInsensitiveCompare("file") == .orderedSame
             case .verification(let value):
@@ -164,6 +171,30 @@ public extension SearchQuery {
                 return false
             }
         }
+    }
+
+    private static func matchesMIMEType(_ candidate: String?, filter rawFilter: String) -> Bool {
+        let filter = rawFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !filter.isEmpty,
+              let rawMIME = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawMIME.isEmpty else {
+            return false
+        }
+        if filter == "*" || filter == "*/*" {
+            return true
+        }
+        if filter.hasSuffix("/*") {
+            let prefix = String(filter.dropLast())
+            guard prefix.count > 1 else { return false }
+            return rawMIME.lowercased().hasPrefix(prefix.lowercased())
+        }
+        if !filter.contains(";") {
+            let baseMIME = rawMIME.split(separator: ";", maxSplits: 1)
+                .first
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? rawMIME
+            return baseMIME.caseInsensitiveCompare(filter) == .orderedSame
+        }
+        return rawMIME.caseInsensitiveCompare(filter) == .orderedSame
     }
 }
 
