@@ -168,6 +168,34 @@ extension TransferQueue {
 /// `TransferRetryDescriptor` values after app relaunch.
 @MainActor
 enum DriveTransferReplayer {
+    nonisolated static func exportCatalog(
+        from catalog: DriveCatalog,
+        itemIDs: [UUID],
+        versionID: UUID?
+    ) throws -> DriveCatalog {
+        if let versionID {
+            guard itemIDs.count == 1,
+                  let itemID = itemIDs.first,
+                  let item = catalog.items[itemID],
+                  !item.isFolder,
+                  let version = item.versions.first(where: { $0.id == versionID }) else {
+                throw DriveError.missing
+            }
+            var single = DriveCatalog()
+            try single.insert(
+                DriveItem(
+                    parent: nil,
+                    name: item.name,
+                    kind: .file,
+                    date: version.date,
+                    versions: [version]
+                )
+            )
+            return single
+        }
+        return catalog.projection(of: Set(itemIDs))
+    }
+
     static func operation(
         for descriptor: TransferRetryDescriptor,
         library: DriveLibrary,
@@ -233,22 +261,9 @@ enum DriveTransferReplayer {
                     source = disk
                 }
                 let catalog = try await source.load()
-                if let versionID, let itemID = itemIDs.first,
-                   let item = catalog.items[itemID],
-                   let version = item.versions.first(where: { $0.id == versionID }) {
-                    var single = DriveCatalog()
-                    try single.insert(DriveItem(parent: nil, name: item.name, kind: .file, date: version.date, versions: [version]))
-                    return try await DriveFiles.export(
-                        single,
-                        from: source,
-                        to: destination,
-                        progress: { done, total in
-                            report(.running, done, total)
-                        }
-                    )
-                }
+                let subset = try exportCatalog(from: catalog, itemIDs: itemIDs, versionID: versionID)
                 return try await DriveFiles.export(
-                    catalog.projection(of: Set(itemIDs)),
+                    subset,
                     from: source,
                     to: destination,
                     progress: { done, total in
@@ -296,31 +311,10 @@ enum DriveTransferReplayer {
                 return nil
             }
 
-        case .driveFinderCompare(let accountDID, let teamSpaceURI, let sourcePaths, let folderID):
-            guard teamSpaceURI == nil, !sourcePaths.isEmpty else { return nil }
-            let account: AccountStore.Account?
-            if let accountDID {
-                guard let resolved = accountStore.account(for: accountDID) else { return nil }
-                account = resolved
-            } else {
-                account = nil
-            }
-            let urls = sourcePaths.map { URL(fileURLWithPath: $0) }
-            let disk = library.disk
-            return { report in
-                report(.running, 0, nil)
-                let source: any DriveStorage
-                if let account {
-                    source = try await library.cloudDrive(for: account)
-                } else {
-                    source = disk
-                }
-                let latest = try await source.load()
-                _ = try await DriveFinderUpdate.compare(urls, into: folderID, catalog: latest, storage: source) { done, total in
-                    report(.running, done, total)
-                }
-                return nil
-            }
+        case .driveFinderCompare:
+            // Finder comparisons produce an interactive review plan that requires an active
+            // browser review surface; do not silently discard the plan on background replay.
+            return nil
 
         case .driveCopy(let sourceAccountDID, let sourceTeamSpaceURI, let destinationAccountDID, let itemIDs):
             guard sourceTeamSpaceURI == nil, !itemIDs.isEmpty else { return nil }

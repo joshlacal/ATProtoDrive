@@ -552,14 +552,21 @@ public final class TransferQueue {
         schedulePersistence(immediate: true)
     }
 
-    /// Whether the given job can be retried using an in-memory retry closure or a persisted descriptor.
+    private func resolvedRetryOperation(for record: TransferJobRecord) -> TransferOperation? {
+        if let existing = retryOperations[record.id] {
+            return existing
+        }
+        guard record.retryDescriptor != nil, let replayer = descriptorReplayer else {
+            return nil
+        }
+        return replayer(record)
+    }
+
+    /// Whether the given job can be retried using an in-memory retry closure or a supported persisted descriptor.
     public func canRetry(jobID: UUID) -> Bool {
         guard let record = jobs.first(where: { $0.id == jobID }) else { return false }
         guard record.state.isRetryable else { return false }
-        if retryOperations[jobID] != nil {
-            return true
-        }
-        return record.retryDescriptor != nil && descriptorReplayer != nil
+        return resolvedRetryOperation(for: record) != nil
     }
 
     /// Re-runs a failed, interrupted, or cancelled job if its in-memory operation closure
@@ -568,16 +575,11 @@ public final class TransferQueue {
         guard let index = jobs.firstIndex(where: { $0.id == jobID }) else { return }
         guard jobs[index].state.isRetryable else { return }
         let record = jobs[index]
-        let operation: TransferOperation
-        if let existing = retryOperations[jobID] {
-            operation = existing
-        } else if record.retryDescriptor != nil,
-                  let replayer = descriptorReplayer,
-                  let reconstructed = replayer(record) {
-            operation = reconstructed
-            retryOperations[jobID] = reconstructed
-        } else {
+        guard let operation = resolvedRetryOperation(for: record) else {
             return
+        }
+        if retryOperations[jobID] == nil {
+            retryOperations[jobID] = operation
         }
 
         activeTasks[jobID]?.task.cancel()
@@ -699,47 +701,65 @@ public final class TransferQueue {
         }
 
         let timestamp = now()
-        var parkedIDs: [UUID] = []
+        var parkedIDs: Set<UUID> = []
         var mutated = false
-
-        for index in jobs.indices {
-            guard !jobs[index].requiredAccountDIDs.isDisjoint(with: accountDIDs) else {
-                continue
-            }
-            let jobID = jobs[index].id
-            retryOperations.removeValue(forKey: jobID)
-            resumableOperations.removeValue(forKey: jobID)
-            retryPolicies.removeValue(forKey: jobID)
-            clearTelemetry(for: jobID)
-            if jobs[index].retryDescriptor != nil {
-                jobs[index].retryDescriptor = nil
-                jobs[index].updatedAt = timestamp
-                mutated = true
-            }
-
-            if jobs[index].state.isActive {
-                executionGenerations[jobID] = (executionGenerations[jobID] ?? 0) &+ 1
-                jobs[index].state = .interrupted
-                jobs[index].phaseDescription = nil
-                jobs[index].errorMessage = Self.accountRemovalInterruptionMessage
-                jobs[index].updatedAt = timestamp
-                parkedIDs.append(jobID)
-                mutated = true
-            }
-        }
-
         var handlesToAwait: [ActiveTaskHandle] = []
-        for (jobID, handle) in activeTasks {
-            guard !handle.requiredAccountDIDs.isDisjoint(with: accountDIDs) else {
-                continue
+        var seenHandleKeys: Set<String> = []
+
+        func parkMatchingJobsAndCancelTasks() {
+            for index in jobs.indices {
+                guard !jobs[index].requiredAccountDIDs.isDisjoint(with: accountDIDs) else {
+                    continue
+                }
+                let jobID = jobs[index].id
+                retryOperations.removeValue(forKey: jobID)
+                resumableOperations.removeValue(forKey: jobID)
+                retryPolicies.removeValue(forKey: jobID)
+                clearTelemetry(for: jobID)
+                if jobs[index].retryDescriptor != nil {
+                    jobs[index].retryDescriptor = nil
+                    jobs[index].updatedAt = timestamp
+                    mutated = true
+                }
+
+                if jobs[index].state.isActive {
+                    executionGenerations[jobID] = (executionGenerations[jobID] ?? 0) &+ 1
+                    jobs[index].state = .interrupted
+                    jobs[index].phaseDescription = nil
+                    jobs[index].errorMessage = Self.accountRemovalInterruptionMessage
+                    jobs[index].updatedAt = timestamp
+                    parkedIDs.insert(jobID)
+                    mutated = true
+                }
             }
-            executionGenerations[jobID] = max(executionGenerations[jobID] ?? 0, handle.generation) &+ 1
-            handle.task.cancel()
-            handlesToAwait.append(handle)
+
+            for (jobID, handle) in activeTasks {
+                guard !handle.requiredAccountDIDs.isDisjoint(with: accountDIDs) else {
+                    continue
+                }
+                executionGenerations[jobID] = max(executionGenerations[jobID] ?? 0, handle.generation) &+ 1
+                handle.task.cancel()
+                let key = "\(jobID.uuidString)-\(handle.generation)"
+                if seenHandleKeys.insert(key).inserted {
+                    handlesToAwait.append(handle)
+                }
+            }
         }
+
+        // Synchronously fence and cancel any already-active matching jobs before awaiting restore.
+        parkMatchingJobsAndCancelTasks()
 
         if mutated {
             schedulePersistence(immediate: true)
+        }
+
+        // Reconcile persisted jobs before completing account removal if initial restore has not run yet.
+        if !hasCompletedInitialRestore {
+            await restore()
+            parkMatchingJobsAndCancelTasks()
+            if mutated {
+                schedulePersistence(immediate: true)
+            }
         }
 
         for handle in handlesToAwait {

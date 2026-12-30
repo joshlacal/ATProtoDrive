@@ -2688,18 +2688,11 @@ final class DriveBrowser {
     func compareFinderFiles(_ urls: [URL]) {
         guard canAdd, dialog == nil else { return }
         let folder = query.folder, snapshot = catalog, source = storage
-        let retryDescriptor: TransferRetryDescriptor = .driveFinderCompare(
-            accountDID: account?.id,
-            teamSpaceURI: teamDrive?.spaceURI,
-            sourcePaths: urls.map(\.path),
-            folderID: folder
-        )
         runTransfer("Comparing Finder files") { trackJob in
             let plan = try await self.queue.driveOperation(
                 "Comparing Finder files",
                 accounts: self.accounts,
-                allowRetry: true,
-                retryDescriptor: retryDescriptor,
+                allowRetry: false,
                 onStart: trackJob
             ) { report in
                 try await DriveFinderUpdate.compare(urls, into: folder, catalog: snapshot, storage: source, progress: report)
