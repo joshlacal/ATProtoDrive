@@ -3,7 +3,7 @@ import Foundation
 import HTTPTypes
 import PetrelCrypto
 import SwanCore
-import SwanOAuth
+@testable import SwanOAuth
 import SwanSQLite
 import SwanSpaces
 import SwanStorage
