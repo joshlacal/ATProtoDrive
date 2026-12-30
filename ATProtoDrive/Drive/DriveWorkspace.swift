@@ -286,7 +286,6 @@ struct DriveWorkspace: View {
                 if loaded {
                     clearTransientVaultBuffers()
                     applyRequestedDriveLens()
-                    applyPendingDriveRecovery()
                     applyPendingDriveAction()
                 }
                 syncSidebarDropTarget()
@@ -296,9 +295,6 @@ struct DriveWorkspace: View {
             }
             .onChange(of: session.requestedDriveLensToken) {
                 applyRequestedDriveLens()
-            }
-            .onChange(of: session.pendingDriveRecoveryToken) {
-                applyPendingDriveRecovery()
             }
             .onChange(of: session.pendingDriveActionToken) {
                 applyPendingDriveAction()
@@ -323,7 +319,6 @@ struct DriveWorkspace: View {
                 syncSidebarDropTarget()
                 registerStageHooks()
                 applyRequestedDriveLens()
-                applyPendingDriveRecovery()
                 applyPendingDriveAction()
             }
             .onChange(of: undoManager) { _, manager in
@@ -645,17 +640,6 @@ struct DriveWorkspace: View {
             || (lens == .offlineSync && model.supportsSyncAndVaultLenses)
             || (lens == .vault && model.supportsVaultLens) {
             model.openLens(lens)
-        }
-    }
-
-    private func applyPendingDriveRecovery() {
-        guard model.loaded, let pending = session.pendingDriveRecovery else { return }
-        guard model.account?.id == pending.accountDID,
-              model.teamDrive?.spaceURI == pending.teamSpaceURI
-        else { return }
-        session.pendingDriveRecovery = nil
-        if pending.action == .resolveConflict {
-            model.openOfflineConflictSheet()
         }
     }
 

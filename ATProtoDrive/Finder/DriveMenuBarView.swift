@@ -11,7 +11,7 @@ struct DriveMenuBarView: View {
     @Environment(\.openWindow) private var openWindow
 
     @State private var recoveryCodes: [String: String] = [:]
-    @State private var unlockingDomainIDs: Set<String> = []
+    @State private var unlockingDIDs: Set<String> = []
     @State private var unlockErrors: [String: String] = [:]
     @State private var retryingRestoreDIDs: Set<String> = []
 
@@ -393,12 +393,9 @@ struct DriveMenuBarView: View {
             effectiveState = status?.state ?? .upToDate
         }
         let pendingCount = status?.pendingChangesCount ?? 0
-        let isBusy = finderController.busyDomainIDs.contains(domainID)
-            || unlockingDomainIDs.contains(domainID)
-            || retryingRestoreDIDs.contains(team.accountDID)
+        let isBusy = finderController.busyDomainIDs.contains(domainID) || retryingRestoreDIDs.contains(team.accountDID)
         let needsApproval = finderController.registeredDomainIDs.contains(domainID)
             && !finderController.isUserEnabled(forTeamSpaceURI: team.spaceURI)
-        let target = DriveRecoveryRequest.Target.teamDrive(accountDID: team.accountDID, spaceURI: team.spaceURI)
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
@@ -474,34 +471,73 @@ struct DriveMenuBarView: View {
                 }
             }
 
-            if effectiveState == .vaultLocked {
-                vaultUnlockInlineView(domainID: domainID, account: account, isBusy: isBusy) {
-                    performTeamInlineUnlock(domainID: domainID, team: team, account: account)
-                }
-            } else if needsApproval {
+            if effectiveState == .conflict {
                 inlineAttentionCTA(
-                    message: "Waiting for File Provider approval in System Settings.",
-                    buttonTitle: "Enable…",
+                    message: "Conflicting changes need review in ATProtoDrive.",
+                    buttonTitle: "Resolve…",
                     tint: .orange
                 ) {
-                    finderController.openExtensionsSettings()
+                    if let url = DriveFinderController.deepLinkURL(
+                        action: "conflicts",
+                        domainID: domainID,
+                        accountDID: team.accountDID,
+                        teamSpaceURI: team.spaceURI
+                    ) {
+                        openAppRoute(url)
+                    } else {
+                        activateMainWindow()
+                    }
                 }
-            } else {
-                domainRecoveryBanner(
-                    state: effectiveState,
-                    status: status,
-                    target: target,
+            } else if effectiveState == .authRequired {
+                disconnectedOrAuthAttentionCTA(
                     accountDID: team.accountDID,
-                    disconnected: disconnected
+                    disconnected: disconnected,
+                    defaultMessage: "Reconnect account to resume Team Drive sync.",
+                    defaultButtonTitle: "Sign In…"
                 )
+            } else if effectiveState == .vaultLocked {
+                inlineAttentionCTA(
+                    message: "Unlock this Team Drive in ATProtoDrive to resume sync.",
+                    buttonTitle: "Unlock…",
+                    tint: .orange
+                ) {
+                    if let url = DriveFinderController.deepLinkURL(
+                        action: "unlock",
+                        domainID: domainID,
+                        accountDID: team.accountDID,
+                        teamSpaceURI: team.spaceURI
+                    ) {
+                        openAppRoute(url)
+                    } else {
+                        activateMainWindow()
+                    }
+                }
+            } else if effectiveState == .error, let error = status?.lastError, !error.isEmpty {
+                if let account {
+                    inlineAttentionCTA(
+                        message: error,
+                        buttonTitle: "Retry",
+                        tint: .red
+                    ) {
+                        Task { await finderController.syncNow(teamRecord: team, account: account) }
+                    }
+                } else {
+                    inlineAttentionCTA(
+                        message: error,
+                        buttonTitle: "Sign In…",
+                        tint: .red
+                    ) {
+                        if let url = DriveFinderController.deepLinkURL(action: "reconnect", accountDID: team.accountDID) {
+                            openAppRoute(url)
+                        } else {
+                            activateMainWindow()
+                        }
+                    }
+                }
             }
         }
         .padding(.horizontal, 6)
-        .padding(.vertical, effectiveState == .vaultLocked ? 8 : 5)
-        .background(
-            effectiveState == .vaultLocked ? Color.secondary.opacity(0.08) : Color.clear,
-            in: RoundedRectangle(cornerRadius: 8)
-        )
+        .padding(.vertical, 5)
     }
 
     private func accountDomainRow(for did: String) -> some View {
@@ -524,11 +560,10 @@ struct DriveMenuBarView: View {
         }
         let pendingCount = status?.pendingChangesCount ?? 0
         let isBusy = finderController.busyDomainIDs.contains(domainID)
-            || unlockingDomainIDs.contains(domainID)
+            || unlockingDIDs.contains(did)
             || retryingRestoreDIDs.contains(did)
         let needsApproval = finderController.registeredDomainIDs.contains(domainID)
             && !finderController.isUserEnabled(for: did)
-        let target = DriveRecoveryRequest.Target.personalDrive(accountDID: did)
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
@@ -612,9 +647,30 @@ struct DriveMenuBarView: View {
             }
 
             if effectiveState == .vaultLocked {
-                vaultUnlockInlineView(domainID: domainID, account: account, isBusy: isBusy) {
-                    performInlineUnlock(domainID: domainID, account: account)
+                vaultUnlockInlineView(did: did, account: account, isBusy: isBusy)
+            } else if effectiveState == .conflict {
+                inlineAttentionCTA(
+                    message: "Conflicting changes need review in ATProtoDrive.",
+                    buttonTitle: "Resolve…",
+                    tint: .orange
+                ) {
+                    if let url = DriveFinderController.deepLinkURL(
+                        action: "conflicts",
+                        domainID: domainID,
+                        accountDID: did
+                    ) {
+                        openAppRoute(url)
+                    } else {
+                        activateMainWindow()
+                    }
                 }
+            } else if effectiveState == .authRequired {
+                disconnectedOrAuthAttentionCTA(
+                    accountDID: did,
+                    disconnected: disconnected,
+                    defaultMessage: "Session expired or upload permissions needed.",
+                    defaultButtonTitle: "Sign In…"
+                )
             } else if needsApproval {
                 inlineAttentionCTA(
                     message: "Waiting for File Provider approval in System Settings.",
@@ -623,14 +679,28 @@ struct DriveMenuBarView: View {
                 ) {
                     finderController.openExtensionsSettings()
                 }
-            } else {
-                domainRecoveryBanner(
-                    state: effectiveState,
-                    status: status,
-                    target: target,
-                    accountDID: did,
-                    disconnected: disconnected
-                )
+            } else if effectiveState == .error, let error = status?.lastError, !error.isEmpty {
+                if let account {
+                    inlineAttentionCTA(
+                        message: error,
+                        buttonTitle: "Retry",
+                        tint: .red
+                    ) {
+                        Task { await finderController.syncNow(account: account) }
+                    }
+                } else {
+                    inlineAttentionCTA(
+                        message: error,
+                        buttonTitle: "Sign In…",
+                        tint: .red
+                    ) {
+                        if let url = DriveFinderController.deepLinkURL(action: "reconnect", accountDID: did) {
+                            openAppRoute(url)
+                        } else {
+                            activateMainWindow()
+                        }
+                    }
+                }
             }
         }
         .padding(.horizontal, 6)
@@ -639,53 +709,6 @@ struct DriveMenuBarView: View {
             effectiveState == .vaultLocked ? Color.secondary.opacity(0.08) : Color.clear,
             in: RoundedRectangle(cornerRadius: 8)
         )
-    }
-
-    @ViewBuilder
-    private func domainRecoveryBanner(
-        state: DriveSyncHealthState,
-        status: DriveDomainSyncStatus?,
-        target: DriveRecoveryRequest.Target,
-        accountDID: String,
-        disconnected: AccountStore.DisconnectedAccount?
-    ) -> some View {
-        switch state {
-        case .conflict:
-            inlineAttentionCTA(
-                message: "Conflicting changes need review in ATProtoDrive.",
-                buttonTitle: "Resolve…",
-                tint: .orange
-            ) {
-                routeRecovery(target: target, action: .resolveConflict)
-            }
-        case .authRequired:
-            if let disconnected {
-                disconnectedOrAuthAttentionCTA(
-                    accountDID: accountDID,
-                    disconnected: disconnected,
-                    defaultMessage: "Sign in again to resume Finder sync.",
-                    defaultButtonTitle: "Sign In…"
-                )
-            } else {
-                inlineAttentionCTA(
-                    message: "Sign in again to resume Finder sync.",
-                    buttonTitle: "Sign In…",
-                    tint: .orange
-                ) {
-                    routeRecovery(target: target, action: .authenticate)
-                }
-            }
-        case .error:
-            inlineAttentionCTA(
-                message: status?.lastError ?? "Sync encountered an error.",
-                buttonTitle: "Open in App…",
-                tint: .red
-            ) {
-                routeRecovery(target: target, action: .openDrive)
-            }
-        default:
-            EmptyView()
-        }
     }
 
     private func pendingBadge(count: Int) -> some View {
@@ -820,15 +843,10 @@ struct DriveMenuBarView: View {
         }
     }
 
-    private func vaultUnlockInlineView(
-        domainID: String,
-        account: AccountStore.Account?,
-        isBusy: Bool,
-        onUnlock: @escaping @MainActor () -> Void
-    ) -> some View {
+    private func vaultUnlockInlineView(did: String, account: AccountStore.Account?, isBusy: Bool) -> some View {
         let codeBinding = Binding<String>(
-            get: { recoveryCodes[domainID] ?? "" },
-            set: { recoveryCodes[domainID] = $0 }
+            get: { recoveryCodes[did] ?? "" },
+            set: { recoveryCodes[did] = $0 }
         )
         let trimmed = codeBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -841,18 +859,18 @@ struct DriveMenuBarView: View {
                     .privacySensitive()
                     .disabled(isBusy || account == nil)
                     .onSubmit {
-                        onUnlock()
+                        performInlineUnlock(did: did, account: account)
                     }
 
                 Button("Unlock") {
-                    onUnlock()
+                    performInlineUnlock(did: did, account: account)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .disabled(trimmed.isEmpty || isBusy || account == nil)
             }
 
-            if let error = unlockErrors[domainID], !error.isEmpty {
+            if let error = unlockErrors[did], !error.isEmpty {
                 Text(error)
                     .font(.caption2)
                     .foregroundStyle(.red)
@@ -993,51 +1011,23 @@ struct DriveMenuBarView: View {
         .padding(.vertical, 10)
     }
 
-    private func performInlineUnlock(domainID: String, account: AccountStore.Account?) {
+    private func performInlineUnlock(did: String, account: AccountStore.Account?) {
         guard let account else { return }
-        let code = (recoveryCodes[domainID] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let code = (recoveryCodes[did] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !code.isEmpty else { return }
 
-        unlockingDomainIDs.insert(domainID)
-        unlockErrors.removeValue(forKey: domainID)
+        unlockingDIDs.insert(did)
+        unlockErrors.removeValue(forKey: did)
 
         Task {
-            defer { unlockingDomainIDs.remove(domainID) }
+            defer { unlockingDIDs.remove(did) }
             do {
                 try await finderController.unlockVault(for: account, recoveryCode: code)
-                recoveryCodes.removeValue(forKey: domainID)
+                recoveryCodes.removeValue(forKey: did)
             } catch {
-                unlockErrors[domainID] = DriveBrowser.describe(error)
+                unlockErrors[did] = DriveBrowser.describe(error)
             }
         }
-    }
-
-    private func performTeamInlineUnlock(
-        domainID: String,
-        team: DrivePersistedTeamDriveRecord,
-        account: AccountStore.Account?
-    ) {
-        guard let account else { return }
-        let code = (recoveryCodes[domainID] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !code.isEmpty else { return }
-
-        unlockingDomainIDs.insert(domainID)
-        unlockErrors.removeValue(forKey: domainID)
-
-        Task {
-            defer { unlockingDomainIDs.remove(domainID) }
-            do {
-                try await finderController.unlockVault(forTeamDrive: team, account: account, recoveryCode: code)
-                recoveryCodes.removeValue(forKey: domainID)
-            } catch {
-                unlockErrors[domainID] = DriveBrowser.describe(error)
-            }
-        }
-    }
-
-    private func routeRecovery(target: DriveRecoveryRequest.Target, action: DriveRecoveryRequest.Action) {
-        finderController.requestRecovery(target: target, action: action)
-        activateMainWindow()
     }
 
     private func openFinderSettings() {

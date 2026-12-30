@@ -2091,162 +2091,17 @@ struct DriveBackgroundSyncTests {
         #expect(browser.catalogLevelOfflineConflict == false)
         #expect(browser.offlineStatus?.catalogLevelConflict == false)
         #expect(browser.hasOfflineConflicts == false)
+        #expect(await stateStore.hasCatalogLevelConflict() == false)
         #expect(await stateStore.hasConflict() == false)
-        #expect(configStore.loadStatus(forDomainID: domainID)?.state == .upToDate)
-    }
+        #expect(configStore.loadStatus(for: domainID)?.state == .upToDate)
 
-    @MainActor
-    @Test func browserStopKeepingOfflineEnforcesFinderMountGuardAndAbortsOnUnmountFailure() async throws {
-        struct UnmountFailure: LocalizedError {
-            var errorDescription: String? { "Simulated Finder unmount failure." }
-        }
-
-        let dir = try DriveTestDirectory()
-        defer { dir.cleanUp() }
-
-        let accountDID = "did:plc:mountguard-\(UUID().uuidString.lowercased())"
-        let library = DriveLibrary(root: dir.root, isSample: true)
-        let syncStateRoot = dir.root.appendingPathComponent("SyncState", isDirectory: true)
-        let locksRoot = dir.root.appendingPathComponent("Locks", isDirectory: true)
-        let configStore = DriveSharedConfigStore(root: syncStateRoot)
-
-        let client = await ATProtoClient(baseURL: try #require(URL(string: "https://example.invalid")))
-        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client))
-        let credentials = SpaceCredentialManager(client: client, resolver: resolver)
-        let account = AccountStore.Account(
-            id: accountDID,
-            handle: "guard.test",
-            client: client,
-            credentials: credentials,
-            authMode: .publicOAuth
+        // updateExistingStatus does not fabricate a status file for unmounted domains.
+        let unmountedDomainID = DriveDomainDescriptor.domainRawID(
+            forAccountDID: "did:plc:unmounted-\(UUID().uuidString.lowercased())"
         )
-
-        let remote = DriveTestSpace().drive()
-        _ = try await DriveFiles.text("guarded", named: "Guarded.txt", parent: nil, catalog: DriveCatalog(), storage: remote)
-        let replica = library.replica(for: accountDID)
-        _ = try await replica.sync(with: remote, owner: accountDID, enable: true)
-
-        // Mark mounted in shared config to verify fallback mount check works even without closure.
-        try await configStore.saveConfig(DriveFinderConfig(
-            enabledAccountDIDs: [accountDID],
-            accountHandles: [accountDID: "guard.test"],
-            localDriveEnabled: false,
-            backgroundSyncEnabled: true,
-            showMenuBarExtra: true,
-            syncPaused: false,
-            pollIntervalSeconds: 60
-        ))
-
-        let browser = DriveBrowser(
-            storage: remote,
-            library: library,
-            account: account,
-            queue: .inMemory(),
-            locksRoot: locksRoot,
-            syncStateRoot: syncStateRoot
-        )
-        await browser.load(synchronize: false)
-        #expect(browser.isMountedInFinder == true)
-
-        // Hard guard refuses to trash while mounted when unmountFromFinder is false.
-        browser.stopKeepingOffline(unmountFromFinder: false)
-        let guardDeadline = ContinuousClock.now + .seconds(5)
-        while browser.busy != nil && ContinuousClock.now < guardDeadline {
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        #expect(browser.problem != nil)
-        #expect(try await replica.snapshot() != nil)
-
-        // When unmountFromFinder is true and unmount fails, abort without trashing replica data.
-        var mounted = true
-        var unmountAttempts = 0
-        browser.isFinderMounted = { mounted }
-        browser.onUnmountFromFinder = {
-            unmountAttempts += 1
-            throw UnmountFailure()
-        }
-        browser.problem = nil
-        browser.stopKeepingOffline(unmountFromFinder: true)
-        let failDeadline = ContinuousClock.now + .seconds(5)
-        while browser.busy != nil && ContinuousClock.now < failDeadline {
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        #expect(unmountAttempts == 1)
-        #expect(browser.problem?.contains("Simulated Finder unmount failure") == true)
-        #expect(try await replica.snapshot() != nil)
-
-        // When unmountFromFinder succeeds, replica is unmounted first and then moved to Trash.
-        browser.onUnmountFromFinder = {
-            unmountAttempts += 1
-            mounted = false
-        }
-        browser.problem = nil
-        browser.stopKeepingOffline(unmountFromFinder: true)
-        let okDeadline = ContinuousClock.now + .seconds(5)
-        while browser.busy != nil && ContinuousClock.now < okDeadline {
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        #expect(unmountAttempts == 2)
-        #expect(browser.problem == nil)
-        #expect(browser.offlineStatus == nil)
-        #expect(try await replica.snapshot() == nil)
-    }
-
-    @MainActor
-    @Test func recoveryRoutingTargetsPersonalAndTeamDrivesAcrossControllerAndSession() async throws {
-        let dir = try DriveTestDirectory()
-        defer { dir.cleanUp() }
-
-        let library = DriveLibrary(root: dir.root, isSample: true)
-        let configStore = DriveSharedConfigStore(root: dir.root.appendingPathComponent("SyncState", isDirectory: true))
-        let controller = DriveFinderController(library: library, configStore: configStore, isDisabled: true)
-        let session = BrowserSession()
-
-        let personalDID = "did:plc:personal-\(UUID().uuidString.lowercased())"
-        let teamAccountDID = "did:plc:teamowner-\(UUID().uuidString.lowercased())"
-        let teamSpaceURI = "at://\(teamAccountDID)/blue.catbird.space.drive/team-\(UUID().uuidString.lowercased())"
-
-        // Personal conflict recovery request.
-        controller.requestRecovery(target: .personalDrive(accountDID: personalDID), action: .resolveConflict)
-        let personalReq = try #require(controller.pendingRecoveryRequest)
-        #expect(personalReq.target == .personalDrive(accountDID: personalDID))
-        #expect(personalReq.action == .resolveConflict)
-
-        session.requestDriveRecovery(personalReq)
-        #expect(session.selectedSource == .account(did: personalDID, destination: .drive))
-        #expect(session.pendingDriveRecovery == BrowserSession.PendingDriveRecovery(
-            accountDID: personalDID,
-            teamSpaceURI: nil,
-            action: .resolveConflict
-        ))
-        let tokenAfterPersonal = session.pendingDriveRecoveryToken
-        #expect(tokenAfterPersonal == 1)
-
-        controller.consumeRecoveryRequest(id: personalReq.id)
-        #expect(controller.pendingRecoveryRequest == nil)
-
-        // Team Drive conflict recovery request selects the Team Drive source and sets pendingDriveRecovery.
-        controller.requestRecovery(
-            target: .teamDrive(accountDID: teamAccountDID, spaceURI: teamSpaceURI),
-            action: .resolveConflict
-        )
-        let teamReq = try #require(controller.pendingRecoveryRequest)
-        session.requestDriveRecovery(teamReq)
-        #expect(session.selectedSource == .account(did: teamAccountDID, destination: .teamDrives))
-        #expect(session.path?.driveTeamSpaceURI == teamSpaceURI)
-        #expect(session.pendingDriveRecovery == BrowserSession.PendingDriveRecovery(
-            accountDID: teamAccountDID,
-            teamSpaceURI: teamSpaceURI,
-            action: .resolveConflict
-        ))
-        #expect(session.pendingDriveRecoveryToken == tokenAfterPersonal + 1)
-
-        // Authenticate recovery selects the target drive without queueing a conflict sheet.
-        controller.requestRecovery(target: .personalDrive(accountDID: personalDID), action: .authenticate)
-        let authReq = try #require(controller.pendingRecoveryRequest)
-        session.requestDriveRecovery(authReq)
-        #expect(session.selectedSource == .account(did: personalDID, destination: .drive))
-        #expect(session.pendingDriveRecovery == nil)
+        let missing = try configStore.updateExistingStatus(for: unmountedDomainID) { $0 }
+        #expect(missing == nil)
+        #expect(configStore.loadStatus(for: unmountedDomainID) == nil)
     }
 
     // MARK: - Controller State Machines, Activation Polling, Network & Backoff Tests

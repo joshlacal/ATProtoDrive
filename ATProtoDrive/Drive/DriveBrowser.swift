@@ -2033,7 +2033,7 @@ final class DriveBrowser {
             catalogLevel: snapshot.status.catalogLevelConflict
         )
         let configStore = DriveSharedConfigStore(root: syncStateRoot)
-        if let existing = configStore.loadStatus(for: domainID) {
+        _ = try? configStore.updateExistingStatus(for: domainID) { existing in
             let pendingCount: Int
             if snapshot.status.hasConflicts {
                 pendingCount = snapshot.status.conflicts.isEmpty
@@ -2042,7 +2042,10 @@ final class DriveBrowser {
             } else {
                 pendingCount = 0
             }
-            let updated = DriveDomainSyncStatus(
+            let transferItems = snapshot.status.hasConflicts
+                ? existing.transferItems
+                : existing.transferItems.filter { $0.state == .synced }
+            return DriveDomainSyncStatus(
                 domainID: existing.domainID,
                 accountDID: existing.accountDID,
                 displayName: existing.displayName,
@@ -2053,9 +2056,10 @@ final class DriveBrowser {
                 remoteRevision: existing.remoteRevision,
                 localGeneration: snapshot.catalog.revision,
                 lastError: snapshot.status.hasConflicts ? DriveError.offlineConflict.localizedDescription : nil,
-                updatedAt: Date()
+                resumesAt: existing.resumesAt,
+                updatedAt: Date(),
+                transferItems: transferItems
             )
-            try? configStore.saveStatus(updated)
         }
     }
 
@@ -2199,14 +2203,6 @@ final class DriveBrowser {
             comparison = .offlineConflicts([])
         } else {
             openLens(.offlineSync)
-        }
-    }
-
-    func openOfflineConflictSheet() {
-        closeLens()
-        Task {
-            await showOfflineCopy()
-            dialog = .offline
         }
     }
 

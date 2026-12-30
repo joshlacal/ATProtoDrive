@@ -202,15 +202,6 @@ public final class BrowserSession {
     var pendingDriveAction: DrivePendingAction?
     private(set) var pendingDriveActionToken = 0
 
-    struct PendingDriveRecovery: Equatable, Sendable {
-        let accountDID: String
-        let teamSpaceURI: String?
-        let action: DriveRecoveryRequest.Action
-    }
-
-    var pendingDriveRecovery: PendingDriveRecovery?
-    private(set) var pendingDriveRecoveryToken = 0
-
     func requestDriveLens(_ lens: DriveWorkspaceLens, for accountDID: String) {
         if selectedSource?.accountDriveDID != accountDID {
             goToLocation(.account(did: accountDID, destination: .drive))
@@ -218,33 +209,6 @@ public final class BrowserSession {
         guard selectedSource?.accountDriveDID == accountDID else { return }
         requestedDriveLens = lens
         requestedDriveLensToken &+= 1
-    }
-
-    func requestDriveRecovery(_ request: DriveRecoveryRequest) {
-        switch request.target {
-        case .personalDrive(let did):
-            let driveSource = BrowserSource.account(did: did, destination: .drive)
-            if selectedSource != driveSource {
-                goToLocation(driveSource)
-            }
-            guard selectedSource == driveSource else { return }
-        case .teamDrive(let did, let spaceURI):
-            let teamSource = BrowserSource.account(did: did, destination: .teamDrives)
-            var targetPath = BrowserPath(source: teamSource)
-            targetPath.driveTeamSpaceURI = spaceURI
-            if selectedSource != teamSource || path?.driveTeamSpaceURI != spaceURI {
-                navigate(to: targetPath)
-            }
-            guard selectedSource == teamSource, path?.driveTeamSpaceURI == spaceURI else { return }
-        }
-        if request.action == .resolveConflict {
-            pendingDriveRecovery = PendingDriveRecovery(
-                accountDID: request.accountDID,
-                teamSpaceURI: request.teamSpaceURI,
-                action: .resolveConflict
-            )
-            pendingDriveRecoveryToken &+= 1
-        }
     }
 
     func requestDriveAction(_ action: DrivePendingAction) {

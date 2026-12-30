@@ -870,7 +870,7 @@ struct DriveFileProviderEngineTests {
 
         try await engine.ensureInitialized()
         #expect(await stateStore.hasConflict() == false)
-        #expect(configStore.loadStatus(forDomainID: domainID)?.state == .upToDate)
+        #expect(configStore.loadStatus(for: domainID)?.state == .upToDate)
 
         // Point remote to a diverged drive (revision 0 < base revision 1) to trigger DriveError.offlineConflict.
         await remoteBox.set(divergedServerB)
@@ -886,7 +886,7 @@ struct DriveFileProviderEngineTests {
         #expect(await stateStore.hasCatalogLevelConflict() == true)
         #expect(await stateStore.hasConflict() == true)
         #expect(await stateStore.currentAnchor(generation: conflictedSnapshot.catalog.revision).conflictFlag == true)
-        #expect(configStore.loadStatus(forDomainID: domainID)?.state == .conflict)
+        #expect(configStore.loadStatus(for: domainID)?.state == .conflict)
         #expect(recorder.count > notificationsBefore)
 
         // Resolving via preserveAndRefresh + sync clears all three stores back to upToDate.
@@ -898,7 +898,7 @@ struct DriveFileProviderEngineTests {
         #expect(await stateStore.hasCatalogLevelConflict() == false)
         #expect(await stateStore.hasConflict() == false)
         #expect(await stateStore.currentAnchor(generation: resolvedSnapshot.catalog.revision).conflictFlag == false)
-        #expect(configStore.loadStatus(forDomainID: domainID)?.state == .upToDate)
+        #expect(configStore.loadStatus(for: domainID)?.state == .upToDate)
     }
 
     private func makeTestPDFData() throws -> Data {

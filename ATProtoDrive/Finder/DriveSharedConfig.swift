@@ -605,6 +605,28 @@ struct DriveSharedConfigStore: Sendable {
         }
     }
 
+    /// Atomically reads, mutates, and persists the sync status for `domainID` under a
+    /// per-domain advisory `flock(2)` when a status file already exists.
+    @discardableResult
+    func updateExistingStatus(
+        for domainID: String,
+        _ mutate: (DriveDomainSyncStatus) -> DriveDomainSyncStatus
+    ) throws -> DriveDomainSyncStatus? {
+        let url = statusURL(for: domainID)
+        let lock = statusLockURL(for: domainID)
+        return try DriveCrossProcessLock.withSyncLock(at: lock) {
+            guard let existing = loadStatus(for: domainID) else { return nil }
+            var next = mutate(existing)
+            next.boundTransferItems()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            let data = try encoder.encode(next)
+            guard data.count <= Self.maxFileBytes else { throw DriveError.tooLarge }
+            try PrivateFileStorage.writePrivateFile(data, to: url)
+            return next
+        }
+    }
+
     func removeStatus(for domainID: String) {
         let url = statusURL(for: domainID)
         let lock = statusLockURL(for: domainID)

@@ -237,13 +237,15 @@ actor DriveDomainStateStore {
 
     @discardableResult
     func setConflicts(itemIDs ids: Set<UUID>, catalogLevel: Bool) throws -> Bool {
-        var state = reloadFromDisk()
-        guard state.conflictItemIDs != ids || state.catalogLevelConflict != catalogLevel else { return false }
-        state.conflictItemIDs = ids
-        state.catalogLevelConflict = catalogLevel
-        state.stateVersion += 1
-        try saveState(state)
-        return true
+        try mutateState { state in
+            guard state.conflictItemIDs != ids || state.catalogLevelConflict != catalogLevel else {
+                return (false, false)
+            }
+            state.conflictItemIDs = ids
+            state.catalogLevelConflict = catalogLevel
+            state.stateVersion += 1
+            return (true, true)
+        }
     }
 
     func recordSnapshot(generation: Int, stateVersion: Int? = nil, items: [UUID: DriveItemStamp]) throws {
