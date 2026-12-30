@@ -259,6 +259,9 @@ struct LabyrinthVaultCeremonyTests {
             storage: v3Storage,
             library: cloudLibrary,
             queue: .inMemory(),
+            locksRoot: folder.root.appendingPathComponent("Locks"),
+            syncStateRoot: folder.root.appendingPathComponent("SyncState"),
+            vaultKeyStore: InMemoryDriveVaultKeyStore(),
             ownerAuthenticator: StubDeviceOwnerAuthenticator(result: .cancelled)
         )
 
