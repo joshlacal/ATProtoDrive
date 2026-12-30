@@ -21,6 +21,36 @@ private struct WindowReader: UIViewRepresentable {
     func updateUIView(_ view: Reader, context: Context) {}
 }
 
+/// Files can have edits that have not reached our replica. Keep the domain
+/// registered even after successful logout so a racing save is never discarded.
+@MainActor
+enum MobileDisconnect {
+    static func run(
+        registered: Bool,
+        enabled: Bool,
+        deliver: () async throws -> Void,
+        pending: () async throws -> Bool?,
+        lock: () async throws -> Void,
+        signOut: () async throws -> Void
+    ) async throws {
+        try Task.checkCancellation()
+        guard registered == enabled else { throw DriveError.notConfigured }
+        if registered { try await deliver() }
+        try Task.checkCancellation()
+        let before = try await pending()
+        guard !registered || before != nil else { throw DriveError.notConfigured }
+        guard before != true else { throw DriveError.pendingChanges }
+        try Task.checkCancellation()
+        try await lock()
+        // An in-flight writer could have committed while we were locking.
+        let after = try await pending()
+        guard !registered || after != nil else { throw DriveError.notConfigured }
+        guard after != true else { throw DriveError.pendingChanges }
+        try Task.checkCancellation()
+        try await signOut()
+    }
+}
+
 @MainActor @Observable
 private final class MobileDrive {
     let accounts = AccountStore()
@@ -80,7 +110,10 @@ private final class MobileDrive {
         for account in accounts.accounts {
             let did = account.id
             let id = DriveDomainDescriptor.domainRawID(forAccountDID: did)
-            if domains?.contains(where: { $0.identifier.rawValue == id }) == true { mounted.insert(did) }
+            if domains?.contains(where: { $0.identifier.rawValue == id }) == true,
+               store.personalAccount(for: id) == did {
+                mounted.insert(did)
+            }
             guard (try? DriveDomainDescriptor.unlockedSpace(for: did, vault: KeychainDriveVaultKeyStore())) != nil else { continue }
             unlocked.insert(did)
             statuses[did] = store.loadStatus(for: id)
@@ -99,6 +132,8 @@ private final class MobileDrive {
         _ = try DriveDomainDescriptor.unlockedSpace(for: account.id, vault: KeychainDriveVaultKeyStore())
         if mounted.contains(account.id) {
             let id = DriveDomainDescriptor.domainRawID(forAccountDID: account.id)
+            let domain = DriveDomainDescriptor.makeAccountDomain(did: account.id, handle: account.handle)
+            try await NSFileProviderManager(for: domain)?.signalErrorResolved(NSFileProviderError(.notAuthenticated))
             DriveSignalLedger(root: store.root).record(.authResolved, scope: .domain(id))
             try await sync(account)
         }
@@ -114,7 +149,12 @@ private final class MobileDrive {
         _ = try await store.updateConfig { $0.enabledAccountDIDs.insert(did) }
         do {
             guard store.personalAccount(for: id) == did else { throw DriveSyncAuthError.accountNotFound }
-            if !existing { try await NSFileProviderManager.add(domain) }
+            if !existing {
+                try await NSFileProviderManager.add(domain)
+            } else {
+                guard let manager = NSFileProviderManager(for: domain) else { throw DriveError.notConfigured }
+                try await manager.signalErrorResolved(NSFileProviderError(.notAuthenticated))
+            }
         } catch {
             if !existing { _ = try await store.updateConfig { $0.enabledAccountDIDs.remove(did) } }
             throw error
@@ -152,15 +192,28 @@ private final class MobileDrive {
 
     func disconnect(_ did: String) async throws {
         let id = DriveDomainDescriptor.domainRawID(forAccountDID: did)
-        if try await replica(did).snapshot()?.status.pending == true {
-            message = "Sync pending changes before disconnecting."
-            return
+        do {
+            let domain = try await NSFileProviderManager.domains().first { $0.identifier.rawValue == id }
+            try await MobileDisconnect.run(
+                registered: domain != nil,
+                enabled: store.loadConfig().enabledAccountDIDs.contains(did),
+                deliver: {
+                    guard let domain, let manager = NSFileProviderManager(for: domain),
+                          store.personalAccount(for: id) == did else { throw DriveError.notConfigured }
+                    try await manager.waitForChanges(below: .rootContainer)
+                },
+                pending: { try await replica(did).snapshot()?.status.pending },
+                lock: { try await lock(did) },
+                signOut: {
+                    _ = try await store.updateConfig { $0.enabledAccountDIDs.remove(did) }
+                    await accounts.remove(did)
+                }
+            )
+        } catch DriveError.pendingChanges {
+            message = "Still connected. Unlock and sync pending changes before disconnecting."
+        } catch {
+            message = "Still connected. Close open documents, unlock the drive and sync in Files, then try again."
         }
-        let domain = try await NSFileProviderManager.domains().first { $0.identifier.rawValue == id }
-        _ = try await store.updateConfig { $0.enabledAccountDIDs.remove(did) }
-        try await lock(did)
-        if let domain { try await NSFileProviderManager.remove(domain) }
-        await accounts.remove(did)
     }
 }
 
@@ -245,11 +298,11 @@ private struct DriveHome: View {
             .alert("ATProtoDrive", isPresented: Binding(get: { drive.message != nil }, set: { if !$0 { drive.message = nil } })) {
                 Button("OK") { drive.message = nil }
             } message: { Text(drive.message ?? "") }
-            .confirmationDialog("Disconnect this account and remove its Files location?", isPresented: Binding(
+            .confirmationDialog("Disconnect this account?", isPresented: Binding(
                 get: { removal != nil }, set: { if !$0 { removal = nil } }), presenting: removal) { did in
                 Button("Disconnect", role: .destructive) { Task { await drive.perform { try await drive.disconnect(did) } } }
             } message: { _ in
-                Text("Finish edits in other apps first. Files will remove its local copies. The offline drive cache stays on this device. You’ll need your recovery code to reconnect.")
+                Text("Close open documents first. The Files location and local copies stay on this device. Sign in with the same account and recovery code to resume syncing.")
             }
         }
     }

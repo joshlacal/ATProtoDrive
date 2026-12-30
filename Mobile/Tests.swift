@@ -154,3 +154,84 @@ extension MobileFilesTests {
         await #expect(throws: NSFileProviderError.self) { _ = try await engine.currentSyncAnchor() }
     }
 }
+
+@MainActor
+@Suite("Disconnect preserves undelivered Files changes")
+struct MobileDisconnectTests {
+    @Test(arguments: [false, true])
+    func offlineSaveDeliveredDuringBarrierIsKept(create: Bool) async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let did = "did:plc:abcdefghijklmnopqrstuvwx"
+        let remote = dir.disk
+        let replica = DriveReplica(root: dir.root, account: did)
+        let file = UUID()
+        var catalog = DriveCatalog()
+        if !create {
+            try catalog.insert(DriveItem(id: file, parent: nil, name: "edit.txt", kind: .file,
+                versions: [DriveVersion(size: 0, blocks: [])]))
+            _ = try await remote.save(catalog)
+        }
+        let original = try await replica.sync(with: remote, owner: did, enable: true)
+        #expect(!original.status.pending)
+        var events = [String]()
+        do {
+            try await MobileDisconnect.run(registered: true, enabled: true, deliver: {
+                events.append("deliver")
+                var edit = original.catalog
+                let bytes = Data("Offline change".utf8)
+                let key = DriveFormat.digest(bytes)
+                try await replica.cacheBlock(bytes, key: key)
+                let version = DriveVersion(size: Int64(bytes.count), blocks: [key])
+                if create {
+                    try edit.insert(DriveItem(id: file, parent: nil, name: "new.txt", kind: .file, versions: [version]))
+                } else {
+                    try edit.addVersion(version, to: file)
+                }
+                _ = try await replica.save(edit)
+            }, pending: {
+                events.append("check")
+                return try await DriveReplica(root: dir.root, account: did).snapshot()?.status.pending
+            }, lock: { events.append("lock") }, signOut: { events.append("logout") })
+            Issue.record("Disconnect must refuse a pending edit")
+        } catch DriveError.pendingChanges {}
+        #expect(events == ["deliver", "check"])
+        let restarted = DriveReplica(root: dir.root, account: did)
+        let version = try #require(try await restarted.snapshot()?.catalog.items[file]?.current)
+        let block = try #require(try await restarted.parts(of: version).first)
+        #expect(try await restarted.get(block) == Data("Offline change".utf8))
+        _ = try await restarted.sync(with: remote, owner: did)
+        let revision = try await remote.load().revision
+        _ = try await restarted.sync(with: remote, owner: did)
+        #expect(try await remote.load().revision == revision)
+    }
+
+    @Test func failuresAndRacingEditDoNotSignOut() async throws {
+        for failure in ["unregistered", "disabled", "manager", "barrier", "replica", "lock", "race", "none"] {
+            var events = [String]()
+            do {
+                try await MobileDisconnect.run(registered: failure != "unregistered", enabled: failure != "disabled",
+                    deliver: {
+                        if failure == "manager" { throw DriveError.notConfigured }
+                        events.append("delivery")
+                        if failure == "barrier" { throw DriveError.offline }
+                    }, pending: {
+                        events.append("check")
+                        if failure == "replica" { return nil }
+                        return failure == "race" && events.contains("lock")
+                    }, lock: {
+                        events.append("lock")
+                        if failure == "lock" { throw DriveError.cannotWrite }
+                    }, signOut: { events.append("logout") })
+                #expect(failure == "none")
+            } catch {
+                #expect(failure != "none")
+            }
+            #expect(events.contains("logout") == (failure == "none"))
+            if failure == "none" { #expect(events == ["delivery", "check", "lock", "check", "logout"]) }
+            if ["manager", "barrier", "replica", "disabled", "unregistered"].contains(failure) {
+                #expect(!events.contains("lock"))
+            }
+        }
+    }
+}

@@ -225,3 +225,13 @@ Rejected: Copying sync logic, depending on Swan server products, trusting domain
 Reversible until: Registering production identifiers and distributing a signed build. The mobile project does not change the server protocol or migrate Mac data.
 
 Override by: Reviewing [mobile setup and acceptance](mobile-files.md) before changing domain scope, storage, or signing. Keep the existing Mac project and its entitlements independent.
+
+## 2026-12-30 · ATProtoDrive · Preserve the Files location on sign-out
+
+Chose: Wait for Files to acknowledge changes under the root, check the replica before and after locking, then disable access and sign out while retaining the registered location.
+
+Rejected: Removing the domain based on an empty replica pending set. Files may still hold undelivered writes. The iOS SDK lacks the macOS removal mode that preserves dirty data.
+
+Reversible until: A future explicit location removal feature is qualified with concurrent edits and recovery on a signed device.
+
+Override by: Independent storage review and the [offline disconnect acceptance cases](mobile-files.md).

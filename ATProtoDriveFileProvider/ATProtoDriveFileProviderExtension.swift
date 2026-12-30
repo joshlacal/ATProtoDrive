@@ -187,7 +187,26 @@ private final class DriveFileProviderEnumeratorAdapter: NSObject, NSFileProvider
 @objc(ATProtoDriveFileProviderExtension)
 final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicatedExtension, NSFileProviderThumbnailing, NSFileProviderCustomAction, @unchecked Sendable {
     let domain: NSFileProviderDomain
+    #if os(iOS)
+    // Files may instantiate the extension while the account is disconnected.
+    // Never permanently bind a retained domain to an empty or unrelated DID.
+    private let makePersonalEngine: @Sendable (String) -> DriveFileProviderEngine
+    private let bindingLock = NSLock()
+    private var boundEngine: DriveFileProviderEngine?
+    private var engine: DriveFileProviderEngine {
+        bindingLock.withLock {
+            if let boundEngine { return boundEngine }
+            guard let did = configStore.personalAccount(for: domain.identifier.rawValue) else {
+                return makePersonalEngine("")
+            }
+            let resolved = makePersonalEngine(did)
+            boundEngine = resolved
+            return resolved
+        }
+    }
+    #else
     private let engine: DriveFileProviderEngine
+    #endif
     private let manager: NSFileProviderManager?
     private let configStore: DriveSharedConfigStore
     private let signalLedger: DriveSignalLedger
@@ -242,11 +261,12 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
             #endif
         }
 
-        func personalEngine(_ resolvedDID: String) -> DriveFileProviderEngine {
+        let displayName = domain.displayName
+        @Sendable func personalEngine(_ resolvedDID: String) -> DriveFileProviderEngine {
             let replica = DriveReplica(root: DriveSharedContainer.offlineRootURL(), account: resolvedDID)
             return DriveFileProviderEngine(
                 domainID: domainID,
-                displayName: domain.displayName,
+                displayName: displayName,
                 backend: .cloud(
                     accountDID: resolvedDID,
                     replica: replica,
@@ -270,8 +290,7 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
         }
 
         #if os(iOS)
-        let resolvedDID = configStore.personalAccount(for: domainID) ?? ""
-        self.engine = personalEngine(resolvedDID)
+        self.makePersonalEngine = personalEngine
         #else
         if domainID == DriveDomainDescriptor.localDomainRawID {
             let disk = DiskDriveStorage(root: DriveSharedContainer.libraryRootURL())
