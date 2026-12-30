@@ -7,8 +7,6 @@ on:
       - 'ATProtoDrive/Drive/**'
       - 'ATProtoDrive/Spaces/**'
       - 'Integration/Swan/**'
-      - 'DriveLabyrinth/Cargo.toml'
-      - 'DriveLabyrinth/Cargo.lock'
       - 'script/test_swan.sh'
       - '.github/sibling-pins.json'
       - '.github/workflows/swan-integration.yml'
@@ -37,7 +35,12 @@ jobs:
       - name: Checkout ATProtoDrive
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: ATProtoDrive
           persist-credentials: false
+
+      - name: Checkout all pinned sibling repositories
+        working-directory: ATProtoDrive
+        run: ./.github/scripts/checkout-siblings.sh --all
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -47,8 +50,8 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: DriveLabyrinth
-          key: ${{ hashFiles('DriveLabyrinth/Cargo.lock') }}
+          workspaces: ATProtoDrive/DriveLabyrinth
+          key: ${{ hashFiles('ATProtoDrive/.github/sibling-pins.json', 'ATProtoDrive/DriveLabyrinth/Cargo.lock') }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cache Swan SwiftPM packages and build artifacts
@@ -56,12 +59,13 @@ jobs:
         with:
           path: |
             ~/Library/Caches/org.swift.swiftpm
-            .build/DriveClient/.build
-            .build/DriveSwan/.build
-          key: ${{ runner.os }}-swan-swiftpm-${{ hashFiles('Integration/Swan/Package.swift', 'Integration/Swan/Client/Package.swift', 'DriveLabyrinth/Cargo.lock') }}
+            ATProtoDrive/.build/DriveClient/.build
+            ATProtoDrive/.build/DriveSwan/.build
+          key: ${{ runner.os }}-swan-swiftpm-${{ hashFiles('ATProtoDrive/.github/sibling-pins.json', 'ATProtoDrive/Integration/Swan/Package.swift', 'ATProtoDrive/Integration/Swan/Client/Package.swift', 'ATProtoDrive/DriveLabyrinth/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-swan-swiftpm-${{ hashFiles('Integration/Swan/Package.swift', 'Integration/Swan/Client/Package.swift') }}-
+            ${{ runner.os }}-swan-swiftpm-${{ hashFiles('ATProtoDrive/.github/sibling-pins.json') }}-
             ${{ runner.os }}-swan-swiftpm-
 
       - name: Run local Swan round-trip integration test
+        working-directory: ATProtoDrive
         run: ./script/test_swan.sh

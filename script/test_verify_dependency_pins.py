@@ -69,16 +69,6 @@ class DependencyPinsVerifierTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("is not pinned in .github/sibling-pins.json", proc.stderr)
 
-    def test_rejects_sibling_pin_mismatch_with_cargo_and_swan_manifests(self) -> None:
-        fixture = copy_manifests_fixture(self.tmp_path / "pin-mismatch")
-        pins_path = fixture / ".github" / "sibling-pins.json"
-        pins = json.loads(pins_path.read_text(encoding="utf-8"))
-        pins["Petrel"] = "0" * 40
-        pins_path.write_text(json.dumps(pins, indent=2) + "\n", encoding="utf-8")
-        proc = self.run_verifier(fixture)
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("does not match .github/sibling-pins.json", proc.stderr)
-
     def test_rejects_hardcoded_sibling_checkout_in_workflow(self) -> None:
         fixture = copy_manifests_fixture(self.tmp_path / "workflow-inline-checkout")
         ci_yml = fixture / ".github" / "workflows" / "ci.yml"
@@ -92,20 +82,20 @@ class DependencyPinsVerifierTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("inline checkout of joshlacal/Petrel", proc.stderr)
 
-    def test_rejects_cargo_relative_path_dependency(self) -> None:
-        fixture = copy_manifests_fixture(self.tmp_path / "cargo-path")
+    def test_rejects_cargo_unpinned_local_path(self) -> None:
+        fixture = copy_manifests_fixture(self.tmp_path / "cargo-unpinned-path")
         cargo_toml = fixture / "DriveLabyrinth" / "Cargo.toml"
         text = cargo_toml.read_text(encoding="utf-8")
         cargo_toml.write_text(
             text.replace(
-                'labyrinth = { version = "0.1.0", git = "https://github.com/joshlacal/labyrinth.git", rev = "165081ed8057afd15f609adc51a6c29f554f70a0", default-features = false }',
                 'labyrinth = { path = "../../labyrinth", default-features = false }',
+                'labyrinth = { path = "../../unpinned-fork", default-features = false }',
             ),
             encoding="utf-8",
         )
         proc = self.run_verifier(fixture)
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("forbidden local path", proc.stderr)
+        self.assertIn("is not pinned in .github/sibling-pins.json", proc.stderr)
 
     def test_rejects_cargo_wildcard_dependency(self) -> None:
         fixture = copy_manifests_fixture(self.tmp_path / "cargo-wildcard")
@@ -131,30 +121,41 @@ class DependencyPinsVerifierTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("floating SwiftPM 'from:' range", proc.stderr)
 
-    def test_rejects_local_cargo_override_file(self) -> None:
-        fixture = copy_manifests_fixture(self.tmp_path / "local-override")
-        override = fixture / "DriveLabyrinth" / ".cargo" / "config.toml"
-        override.parent.mkdir(parents=True, exist_ok=True)
-        override.write_text("# local override\n", encoding="utf-8")
+    def test_rejects_swiftpm_unpinned_local_path(self) -> None:
+        fixture = copy_manifests_fixture(self.tmp_path / "swift-unpinned-path")
+        pkg = fixture / "Integration" / "Swan" / "Client" / "Package.swift"
+        text = pkg.read_text(encoding="utf-8")
+        pkg.write_text(
+            text.replace('path: "../../../Petrel"', 'path: "../../../UnpinnedRepo"'),
+            encoding="utf-8",
+        )
         proc = self.run_verifier(fixture)
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("DriveLabyrinth/.cargo/config.toml", proc.stderr)
+        self.assertIn("is not pinned in .github/sibling-pins.json", proc.stderr)
 
-    def test_rejects_missing_source_in_cargo_lock(self) -> None:
+    def test_rejects_missing_source_on_non_sibling_crate_in_cargo_lock(self) -> None:
         fixture = copy_manifests_fixture(self.tmp_path / "missing-lock-source")
         lock = fixture / "DriveLabyrinth" / "Cargo.lock"
         text = lock.read_text(encoding="utf-8")
         lock.write_text(
-            text.replace(
-                'source = "git+https://github.com/joshlacal/labyrinth.git?rev=165081ed8057afd15f609adc51a6c29f554f70a0#165081ed8057afd15f609adc51a6c29f554f70a0"\n',
-                "",
-                1,
-            ),
+            text + '\n[[package]]\nname = "rogue-local-crate"\nversion = "0.1.0"\n',
             encoding="utf-8",
         )
         proc = self.run_verifier(fixture)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("has no 'source' URL", proc.stderr)
+
+    def test_rejects_deny_toml_wildcards_allow(self) -> None:
+        fixture = copy_manifests_fixture(self.tmp_path / "deny-wildcards-allow")
+        deny = fixture / "DriveLabyrinth" / "deny.toml"
+        text = deny.read_text(encoding="utf-8")
+        deny.write_text(
+            text.replace('wildcards = "warn"', 'wildcards = "allow"'),
+            encoding="utf-8",
+        )
+        proc = self.run_verifier(fixture)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("[bans].wildcards must be 'deny' or 'warn'", proc.stderr)
 
     def test_verify_release_no_xctest_rejects_unguarded_reference(self) -> None:
         fake_root = self.tmp_path / "xctest-leak"

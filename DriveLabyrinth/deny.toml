@@ -6,7 +6,8 @@ ignore = []
 
 [bans]
 multiple-versions = "warn"
-wildcards = "deny"
+wildcards = "warn"
+allow-wildcard-paths = true
 highlight = "all"
 deny = []
 

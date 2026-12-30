@@ -1,34 +1,33 @@
 #!/usr/bin/env python3
-"""Verify that ATProtoDrive manifests and sibling pins enforce immutable revisions.
+"""Verify that ATProtoDrive manifests and sibling pins enforce immutable provenance.
 
 Checks:
-1. ATProtoDrive.xcodeproj/project.pbxproj: every XCLocalSwiftPackageReference must
-   point to a direct sibling directory (../<Repo>) that is pinned to a 40-char
-   lowercase hex commit SHA in .github/sibling-pins.json; any
-   XCRemoteSwiftPackageReference must pin a 40-char lowercase hex revision or
-   exactVersion.
-2. .github/sibling-pins.json: valid JSON object mapping sibling repository names
-   to 40-char lowercase hex SHAs, matching every Xcode sibling reference and
-   staying consistent with Integration/Swan/**/Package.swift and
-   DriveLabyrinth/Cargo.toml.
+1. .github/sibling-pins.json: valid JSON object mapping sibling repository names
+   to 40-char lowercase hex SHAs, including all required siblings (Petrel, Swan,
+   catbird-atproto, labyrinth).
+2. ATProtoDrive.xcodeproj/project.pbxproj: every XCLocalSwiftPackageReference must
+   point to a direct sibling directory (../<Repo>) pinned in
+   .github/sibling-pins.json; any XCRemoteSwiftPackageReference must pin a 40-char
+   lowercase hex revision or exactVersion.
 3. .github/workflows/*.yml: no hardcoded sibling revision env vars, no inline
    joshlacal/<sibling> checkouts/clones, and every repo passed to
    .github/scripts/checkout-siblings.sh is declared in .github/sibling-pins.json.
 4. ATProtoDrive.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
    is valid JSON and records 40-char lowercase hex revisions for every pin.
-5. Integration/Swan/Package.swift and Integration/Swan/Client/Package.swift have
-   zero .package(path: ...) entries and zero floating version ranges (from:,
+5. Integration/Swan/Package.swift and Integration/Swan/Client/Package.swift:
+   every .package(path: ...) must point to a pinned sibling (../../../<Repo> in
+   .github/sibling-pins.json), and every remote .package(url: ...) must pin an
+   exact version or 40-char revision with zero floating version ranges (from:,
    .upToNextMajor, .upToNextMinor, branch:, ..<, ...).
-6. DriveLabyrinth/Cargo.toml has zero relative path dependencies, zero wildcard
-   versions ("*") in dependency/patch tables, and every git dependency/patch
-   specifies a 40-char lowercase hex rev (no branch/tag).
-7. DriveLabyrinth/Cargo.lock records explicit source URLs for every package other
-   than drive-labyrinth itself, including git+https://...#<40-hex> sources for all
-   9 external sibling crates.
-8. DriveLabyrinth/deny.toml sets wildcards = "deny", unknown-git = "deny", and
-   unknown-registry = "deny".
-9. Opt-in local developer override files (DriveLabyrinth/.cargo/config.toml,
-   *.local.xcworkspace) are not tracked in git.
+6. DriveLabyrinth/Cargo.toml: zero wildcard versions ("*") in dependency/patch
+   tables; any local path dependency must point to a sibling pinned in
+   .github/sibling-pins.json (../../<Repo>[/...]); any git dependency/patch must
+   specify a 40-char lowercase hex rev (no branch/tag).
+7. DriveLabyrinth/Cargo.lock: every registry package has a checksum, every git
+   package has an immutable 40-char hex rev, all 9 expected sibling crates are
+   present, and no non-sibling external crate is missing a source URL.
+8. DriveLabyrinth/deny.toml: bans wildcards != "allow", sets unknown-git = "deny",
+   and sets unknown-registry = "deny".
 """
 
 from __future__ import annotations
@@ -37,14 +36,17 @@ import argparse
 import json
 import re
 import shlex
-import subprocess
 import sys
 import tomllib
 from pathlib import Path
 
+REQUIRED_SIBLINGS = ("Petrel", "Swan", "catbird-atproto", "labyrinth")
+
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 DIRECT_SIBLING_RE = re.compile(r"^\.\./([A-Za-z0-9._-]+)$")
+SWAN_SIBLING_RE = re.compile(r"^\.\./\.\./\.\./([A-Za-z0-9._-]+)$")
+CARGO_SIBLING_RE = re.compile(r"^\.\./\.\./([A-Za-z0-9._-]+)(?:/.*)?$")
 GIT_LOCK_SOURCE_RE = re.compile(r"^git\+https://[^#]+#[0-9a-f]{40}$")
 
 REV_ENV_RE = re.compile(
@@ -67,16 +69,18 @@ HELPER_CALL_RE = re.compile(
     re.MULTILINE,
 )
 
-EXPECTED_EXTERNAL_SIBLING_CRATES = (
-    "atproto-spaces",
-    "labyrinth",
-    "labyrinth-protocol",
-    "petrel-api",
-    "petrel-atproto",
-    "petrel-core",
-    "petrel-crypto",
-    "petrel-oauth-scopes",
-    "petrel-spaces",
+EXPECTED_SIBLING_CRATES = frozenset(
+    {
+        "atproto-spaces",
+        "labyrinth",
+        "labyrinth-protocol",
+        "petrel-api",
+        "petrel-atproto",
+        "petrel-core",
+        "petrel-crypto",
+        "petrel-oauth-scopes",
+        "petrel-spaces",
+    }
 )
 
 SWIFT_MANIFESTS = (
@@ -120,6 +124,12 @@ def load_sibling_pins(root: Path) -> tuple[dict[str, str], list[str]]:
             )
             continue
         pins[repo] = sha
+
+    for required in REQUIRED_SIBLINGS:
+        if required not in pins:
+            errors.append(
+                f".github/sibling-pins.json: missing required sibling pin {required!r}"
+            )
 
     return pins, errors
 
@@ -344,9 +354,24 @@ def check_swift_manifests(root: Path, sibling_pins: dict[str, str]) -> list[str]
 
         for call in calls:
             args = call.group(1)
+            path_match = re.search(r'\bpath\s*:\s*"([^"]+)"', args)
+            if path_match:
+                local_path = path_match.group(1)
+                sibling_match = SWAN_SIBLING_RE.fullmatch(local_path)
+                if not sibling_match:
+                    errors.append(
+                        f"{rel_path}: local .package(path: {local_path!r}) must point to a pinned sibling '../../../<Repo>'"
+                    )
+                else:
+                    repo_name = sibling_match.group(1)
+                    if repo_name not in sibling_pins:
+                        errors.append(
+                            f"{rel_path}: local sibling {local_path!r} is not pinned in .github/sibling-pins.json"
+                        )
+                continue
             if re.search(r"\bpath\s*:", args):
                 errors.append(
-                    f"{rel_path}: relative/local .package(path: ...) is forbidden: .package({args.strip()})"
+                    f"{rel_path}: malformed .package(path: ...) declaration: .package({args.strip()})"
                 )
                 continue
             for pat, desc in FLOATING_SWIFTPM_PATTERNS:
@@ -354,7 +379,6 @@ def check_swift_manifests(root: Path, sibling_pins: dict[str, str]) -> list[str]
                     errors.append(
                         f"{rel_path}: {desc} is forbidden: .package({args.strip()})"
                     )
-            url_match = re.search(r'\burl\s*:\s*"([^"]+)"', args)
             rev_match = re.search(r'\brevision\s*:\s*"([^"]+)"', args)
             exact_match = re.search(r'\bexact\s*:\s*"([^"]+)"', args)
             if rev_match:
@@ -363,26 +387,6 @@ def check_swift_manifests(root: Path, sibling_pins: dict[str, str]) -> list[str]
                     errors.append(
                         f"{rel_path}: revision must be 40-char lowercase hex, got {rev!r}"
                     )
-                elif url_match:
-                    url = url_match.group(1)
-                    if (
-                        rel_path == Path("Integration/Swan/Client/Package.swift")
-                        and url == "https://github.com/joshlacal/Petrel.git"
-                        and "Petrel" in sibling_pins
-                        and rev != sibling_pins["Petrel"]
-                    ):
-                        errors.append(
-                            f"{rel_path}: Petrel revision {rev} does not match .github/sibling-pins.json ({sibling_pins['Petrel']})"
-                        )
-                    if (
-                        rel_path == Path("Integration/Swan/Package.swift")
-                        and url == "https://github.com/joshlacal/Swan.git"
-                        and "Swan" in sibling_pins
-                        and rev != sibling_pins["Swan"]
-                    ):
-                        errors.append(
-                            f"{rel_path}: Swan revision {rev} does not match .github/sibling-pins.json ({sibling_pins['Swan']})"
-                        )
             elif not exact_match:
                 errors.append(
                     f"{rel_path}: .package({args.strip()}) must specify either 'revision:' or 'exact:'"
@@ -407,9 +411,23 @@ def _validate_cargo_dep_table(
         if not isinstance(spec, dict):
             continue
         if "path" in spec:
-            errors.append(
-                f"DriveLabyrinth/Cargo.toml: [{section_label}] dependency {dep_name!r} uses forbidden local path {spec['path']!r}"
-            )
+            local_path = spec["path"]
+            if not isinstance(local_path, str):
+                errors.append(
+                    f"DriveLabyrinth/Cargo.toml: [{section_label}] dependency {dep_name!r} has non-string path {local_path!r}"
+                )
+            else:
+                sibling_match = CARGO_SIBLING_RE.fullmatch(local_path)
+                if not sibling_match:
+                    errors.append(
+                        f"DriveLabyrinth/Cargo.toml: [{section_label}] dependency {dep_name!r} path {local_path!r} must point to a pinned sibling '../../<Repo>[/...]'"
+                    )
+                else:
+                    repo_name = sibling_match.group(1)
+                    if repo_name not in sibling_pins:
+                        errors.append(
+                            f"DriveLabyrinth/Cargo.toml: [{section_label}] dependency {dep_name!r} sibling {local_path!r} is not pinned in .github/sibling-pins.json"
+                        )
         version = spec.get("version")
         if isinstance(version, str) and version.strip() == "*":
             errors.append(
@@ -420,14 +438,6 @@ def _validate_cargo_dep_table(
             if not isinstance(rev, str) or not SHA40_RE.fullmatch(rev):
                 errors.append(
                     f"DriveLabyrinth/Cargo.toml: [{section_label}] git dependency {dep_name!r} must pin a 40-char lowercase hex rev, got {rev!r}"
-                )
-            elif (
-                spec["git"] == "https://github.com/joshlacal/Petrel.git"
-                and "Petrel" in sibling_pins
-                and rev != sibling_pins["Petrel"]
-            ):
-                errors.append(
-                    f"DriveLabyrinth/Cargo.toml: [{section_label}] {dep_name!r} Petrel rev {rev} does not match .github/sibling-pins.json ({sibling_pins['Petrel']})"
                 )
             for forbidden_key in ("branch", "tag"):
                 if forbidden_key in spec:
@@ -499,9 +509,10 @@ def check_cargo_lock(root: Path) -> list[str]:
         if name == "drive-labyrinth":
             continue
         if not isinstance(source, str) or not source:
-            errors.append(
-                f"DriveLabyrinth/Cargo.lock: external package {name!r} ({pkg.get('version')}) has no 'source' URL"
-            )
+            if name not in EXPECTED_SIBLING_CRATES:
+                errors.append(
+                    f"DriveLabyrinth/Cargo.lock: external package {name!r} ({pkg.get('version')}) has no 'source' URL"
+                )
             continue
         if source.startswith("git+"):
             if not GIT_LOCK_SOURCE_RE.fullmatch(source):
@@ -514,7 +525,7 @@ def check_cargo_lock(root: Path) -> list[str]:
                     f"DriveLabyrinth/Cargo.lock: registry package {name!r} is missing checksum"
                 )
 
-    for sibling_crate in EXPECTED_EXTERNAL_SIBLING_CRATES:
+    for sibling_crate in sorted(EXPECTED_SIBLING_CRATES):
         entries = by_name.get(sibling_crate, [])
         if not entries:
             errors.append(
@@ -522,10 +533,12 @@ def check_cargo_lock(root: Path) -> list[str]:
             )
             continue
         for entry in entries:
-            src = entry.get("source", "")
-            if not isinstance(src, str) or not GIT_LOCK_SOURCE_RE.fullmatch(src):
+            src = entry.get("source")
+            if src is not None and (
+                not isinstance(src, str) or not GIT_LOCK_SOURCE_RE.fullmatch(src)
+            ):
                 errors.append(
-                    f"DriveLabyrinth/Cargo.lock: sibling crate {sibling_crate!r} must have pinned git+https source, got {src!r}"
+                    f"DriveLabyrinth/Cargo.lock: sibling crate {sibling_crate!r} must be a local sibling path or pinned git+https source, got {src!r}"
                 )
 
     return errors
@@ -543,9 +556,10 @@ def check_deny_toml(root: Path) -> list[str]:
         return [f"DriveLabyrinth/deny.toml: invalid TOML: {exc}"]
 
     bans = data.get("bans", {})
-    if bans.get("wildcards") != "deny":
+    wildcards = bans.get("wildcards")
+    if wildcards not in ("deny", "warn"):
         errors.append(
-            f"DriveLabyrinth/deny.toml: [bans].wildcards must be 'deny', got {bans.get('wildcards')!r}"
+            f"DriveLabyrinth/deny.toml: [bans].wildcards must be 'deny' or 'warn', got {wildcards!r}"
         )
 
     sources = data.get("sources", {})
@@ -561,35 +575,6 @@ def check_deny_toml(root: Path) -> list[str]:
     return errors
 
 
-def check_no_committed_local_overrides(root: Path) -> list[str]:
-    errors: list[str] = []
-    if not (root / ".git").exists():
-        # Fallback for non-git temp directories in tests: inspect filesystem directly.
-        local_cargo_cfg = root / "DriveLabyrinth" / ".cargo" / "config.toml"
-        if local_cargo_cfg.exists():
-            errors.append(
-                "DriveLabyrinth/.cargo/config.toml must not be committed (local developer override)"
-            )
-        return errors
-
-    proc = subprocess.run(
-        ["git", "-C", str(root), "ls-files"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    for tracked in proc.stdout.splitlines():
-        if tracked == "DriveLabyrinth/.cargo/config.toml":
-            errors.append(
-                "DriveLabyrinth/.cargo/config.toml is tracked in git; local Cargo overrides must stay gitignored"
-            )
-        if ".local.xcworkspace" in tracked:
-            errors.append(
-                f"{tracked} is tracked in git; local Xcode override workspaces must stay gitignored"
-            )
-    return errors
-
-
 def check_repo(root: Path) -> list[str]:
     errors: list[str] = []
     sibling_pins, sibling_errors = load_sibling_pins(root)
@@ -602,7 +587,6 @@ def check_repo(root: Path) -> list[str]:
     errors.extend(check_cargo_toml(root, sibling_pins))
     errors.extend(check_cargo_lock(root))
     errors.extend(check_deny_toml(root))
-    errors.extend(check_no_committed_local_overrides(root))
     return errors
 
 

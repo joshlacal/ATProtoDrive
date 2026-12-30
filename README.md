@@ -30,14 +30,9 @@ See the [v1 plan index](docs/superpowers/plans/2026-08-23-atprotodrive-v1.md) an
 ## Prerequisites
 
 - **macOS 15.0+** (Sequoia)
-- Xcode with a Swift toolchain that supports the `swift-tools-version` of the sibling `Petrel` and `Swan` Swift packages.
-- Local Xcode builds use adjacent sibling checkouts (`../Petrel` and `../Swan`, pinned to exact 40-character commit SHAs in `.github/sibling-pins.json`; run `./.github/scripts/checkout-siblings.sh Petrel Swan` from a clean clone to check them out automatically). Cargo (`DriveLabyrinth/Cargo.toml`, `DriveLabyrinth/Cargo.lock`) and the standalone Swan integration harness (`Integration/Swan/**/Package.swift`) fetch commit-pinned remote GitHub revisions directly without requiring local `labyrinth` or `catbird-atproto` sibling directories.
-- Rust and Cargo supporting edition 2024 and Rust 1.89 or newer. Install the macOS targets needed by Xcode. For a universal build use `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. Xcode runs [the bridge build](script/build_labyrinth.sh) with `--locked` against the checked-in Cargo lockfile.
-
-### Local Multi-Repository Development Overrides
-
-- **Swift / Xcode (`../Petrel`, `../Swan`):** `ATProtoDrive.xcodeproj` keeps the tested local sibling layout (`../Petrel` and `../Swan`) while `.github/sibling-pins.json` pins their exact commit SHAs for CI and reproducible checkouts (`./.github/scripts/checkout-siblings.sh Petrel Swan`). When updating `Petrel` or `Swan`, update `.github/sibling-pins.json` (and `Integration/Swan/**/Package.swift` / `Package.resolved` as applicable) on the pull request.
-- **Rust / Cargo (`DriveLabyrinth`):** When iterating on uncommitted changes in local `../labyrinth`, `../catbird-atproto`, or `../Petrel` checkouts, copy `DriveLabyrinth/.cargo/config.toml.local.example` to `DriveLabyrinth/.cargo/config.toml` (gitignored) and uncomment the `[patch]` entries pointing to your local checkouts. Omit `--locked` while iterating locally. Before opening a pull request, remove `DriveLabyrinth/.cargo/config.toml`, push your upstream commits, update the 40-character `rev` SHAs in `DriveLabyrinth/Cargo.toml` and `.github/sibling-pins.json`, and regenerate `DriveLabyrinth/Cargo.lock`.
+- Xcode with a Swift toolchain that supports the `swift-tools-version` in each sibling’s `Package.swift`.
+- Put `Petrel`, `Swan`, `labyrinth` and `catbird-atproto` beside `ATProtoDrive`. Xcode resolves the first two Swift packages locally. The Rust bridge uses `../labyrinth` and its sibling path dependencies in `Petrel/rust` and `catbird-atproto/atproto-spaces`.
+- Rust and Cargo supporting edition 2024 and Rust 1.89 or newer. Install the macOS targets needed by Xcode. For a universal build use `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. Xcode runs [the bridge build](script/build_labyrinth.sh) with the checked-in Cargo lockfile.
 
 ---
 
@@ -119,15 +114,15 @@ codesign -dvv .build/export/ATProtoDrive.app/Contents/Helpers/ATProtoDriveSyncAg
 
 The live public enumeration smoke test is opt-in: prefix the test command with `TEST_RUNNER_ATPROTODRIVE_LIVE_PUBLIC_SMOKE=1`. It only resolves `bsky.app` and lists up to five public blob identifiers. The full test suite isolates persisted accounts in temporary defaults. The live sign-in test requires a signed test host and an explicit `TEST_RUNNER_ATPROTODRIVE_RUN_LIVE_OAUTH=1` opt-in.
 
-### Continuous Integration and Security Gates
+### Continuous Integration and Sibling Pins
 
-GitHub Actions enforces automated supply-chain, security, and regression gates on `ATProtoDrive`:
+GitHub Actions enforces tiered checks on pull requests targeting `main` without changing the local sibling-directory layout:
 
-- **`.github/workflows/ci.yml`** runs on every pull request targeting `main`, on every push to `main`, and daily on a schedule (for newly published RustSec advisories), alongside the pre-commit lint workflow (`.github/workflows/lint.yml`):
-  - **`Linux Rust & Script Checks` (`ubuntu-latest`)**: runs `.github/scripts/check-sibling-pins.py`, `script/verify_dependency_pins.py`, `script/test_verify_dependency_pins.py`, and `.github/scripts/test-sibling-helpers.py`, lints shell/Python scripts, runs `script/verify_release_no_xctest.sh`, enforces `cargo deny --manifest-path DriveLabyrinth/Cargo.toml check bans sources`, reports RustSec advisories (`cargo audit` / `cargo deny check advisories` without committed suppressions), runs `cargo fmt --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, `cargo test --locked --all-features`, and runs a Linux `atd-recover` smoke test against `Practice.atdlock`.
-  - **`macOS Build, Tests & Recovery` (`macos-15`)**: checks out the exact pinned Xcode siblings (`Petrel`, `Swan`) from `.github/sibling-pins.json` via `.github/scripts/checkout-siblings.sh Petrel Swan`, resolves the Xcode SwiftPM graph (`xcodebuild -resolvePackageDependencies`), runs the full `xcodebuild test` suite with `-skipMacroValidation` and `CODE_SIGNING_ALLOWED=NO`, builds a `Release` app bundle and verifies compiled binaries with `script/verify_release_no_xctest.sh --products-dir ...`, and verifies release `atd-recover` against exported recovery fixtures.
-- **`.github/workflows/swan-integration.yml`** (`macOS Swan Integration` on `macos-15`) runs `./script/test_swan.sh` on pull requests touching `ATProtoDrive/Drive/`, `ATProtoDrive/Spaces/`, `Integration/Swan/`, `DriveLabyrinth/Cargo.*`, `script/test_swan.sh`, or `.github/sibling-pins.json`, as well as on pushes to `main` and nightly schedules.
-- See [SECURITY.md](SECURITY.md) and [Continuous integration](docs/drive-and-recovery.md#continuous-integration) for dependency update, CI, and branch protection ruleset details.
+- **`.github/workflows/ci.yml`** runs on every pull request, push to `main`, and daily schedule (`0 6 * * *`, for RustSec advisory visibility) alongside the pre-commit lint workflow (`.github/workflows/lint.yml`):
+  - **`Linux Rust & Script Checks` (`ubuntu-latest`)**: validates `.github/sibling-pins.json`, runs `script/verify_dependency_pins.py` and `script/test_verify_dependency_pins.py`, tests and lints `.github/scripts/`, runs `./script/verify_release_no_xctest.sh`, checks out the pinned Rust siblings (`labyrinth`, `Petrel`, `catbird-atproto`), enforces `cargo deny --manifest-path DriveLabyrinth/Cargo.toml check bans sources`, reports RustSec advisories (`cargo audit` / `cargo deny check advisories`, without committed suppressions), and runs `cargo fmt --check`, `cargo clippy --locked --all-features --all-targets -- -D warnings`, `cargo test --locked --all-features`, and a Linux `atd-recover` smoke test against `Practice.atdlock` (`script/` `shellcheck`/`ruff` and `DriveLabyrinth/` `rustfmt` are also enforced by `.github/workflows/lint.yml`).
+  - **`macOS Build, Tests & Recovery` (`macos-15`)**: checks out all four pinned siblings (`Petrel`, `Swan`, `labyrinth`, `catbird-atproto`) adjacent to `ATProtoDrive`, resolves Xcode packages (`xcodebuild -resolvePackageDependencies`), runs `xcodebuild test` with `-skipMacroValidation` and `CODE_SIGNING_ALLOWED=NO`, builds a `Release` bundle and verifies compiled binaries with `./script/verify_release_no_xctest.sh --products-dir ...`, exports the standalone recovery fixtures via `xcrun xcresulttool`, and verifies them with `script/test_recovery.py`.
+- **`.github/workflows/swan-integration.yml`** (`macOS Swan Integration` on `macos-15`) runs `./script/test_swan.sh` on pull requests touching `ATProtoDrive/Drive/`, `ATProtoDrive/Spaces/`, `Integration/Swan/`, `script/test_swan.sh`, or `.github/sibling-pins.json`, as well as on pushes to `main` and nightly schedules.
+- **Updating sibling pins**: edit the 40-character commit SHA in `.github/sibling-pins.json` on a pull request (updating `DriveLabyrinth/Cargo.lock` or `Package.resolved` in the same PR if transitive dependencies change) and let CI validate the full Linux, macOS, and Swan suites before merging. See [Continuous integration](docs/drive-and-recovery.md#continuous-integration) for branch protection ruleset details.
 
 ### Linting, Formatting, and Pre-Commit Hooks
 

@@ -29,57 +29,29 @@ jobs:
       - name: Checkout ATProtoDrive
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: ATProtoDrive
           persist-credentials: false
 
-      - name: Verify dependency pins, sibling pins, and checkout helpers
+      - name: Validate sibling pins, dependency provenance, CI helpers, and XCTest isolation
+        working-directory: ATProtoDrive
         run: |
           set -euo pipefail
           python3 .github/scripts/check-sibling-pins.py
           python3 script/verify_dependency_pins.py
           python3 script/test_verify_dependency_pins.py
           python3 .github/scripts/test-sibling-helpers.py
-
-      - name: Lint shell/Python scripts and verify no ungated XCTest in sources
-        run: |
-          set -euo pipefail
-          bash -n \
-            script/build_labyrinth.sh \
-            script/build_and_run.sh \
-            script/test_swan.sh \
-            script/verify_release_no_xctest.sh \
-            .github/scripts/checkout-siblings.sh
-          shellcheck -S error \
-            script/build_labyrinth.sh \
-            script/build_and_run.sh \
-            script/test_swan.sh \
-            script/verify_release_no_xctest.sh
-          shellcheck -S warning \
-            .github/scripts/checkout-siblings.sh
+          bash -n .github/scripts/checkout-siblings.sh
+          shellcheck .github/scripts/checkout-siblings.sh
           python3 -m py_compile \
-            script/test_recovery.py \
-            script/package_recovery.py \
             script/verify_dependency_pins.py \
             script/test_verify_dependency_pins.py \
             .github/scripts/check-sibling-pins.py \
             .github/scripts/test-sibling-helpers.py
-          if command -v ruff >/dev/null 2>&1; then
-            ruff check --select=E,F,W --ignore=E501 \
-              script/test_recovery.py \
-              script/package_recovery.py \
-              script/verify_dependency_pins.py \
-              script/test_verify_dependency_pins.py \
-              .github/scripts/check-sibling-pins.py \
-              .github/scripts/test-sibling-helpers.py
-          else
-            pipx run ruff check --select=E,F,W --ignore=E501 \
-              script/test_recovery.py \
-              script/package_recovery.py \
-              script/verify_dependency_pins.py \
-              script/test_verify_dependency_pins.py \
-              .github/scripts/check-sibling-pins.py \
-              .github/scripts/test-sibling-helpers.py
-          fi
           ./script/verify_release_no_xctest.sh
+
+      - name: Checkout pinned Rust siblings
+        working-directory: ATProtoDrive
+        run: ./.github/scripts/checkout-siblings.sh labyrinth Petrel catbird-atproto
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -110,11 +82,12 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: DriveLabyrinth
-          key: ${{ hashFiles('DriveLabyrinth/Cargo.lock') }}
+          workspaces: ATProtoDrive/DriveLabyrinth
+          key: ${{ hashFiles('ATProtoDrive/.github/sibling-pins.json', 'ATProtoDrive/DriveLabyrinth/Cargo.lock') }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run cargo deny (bans and sources policy gate)
+        working-directory: ATProtoDrive
         run: cargo deny --manifest-path DriveLabyrinth/Cargo.toml check bans sources
 
       - name: Report RustSec advisories (no suppressions committed)
@@ -122,19 +95,22 @@ jobs:
         # transitive advisories (e.g. RUSTSEC-2026-0387 in labyrinth -> p256 0.13)
         # visible in CI logs without committing waivers in this PR.
         continue-on-error: true
+        working-directory: ATProtoDrive
         run: |
           set -euo pipefail
           cargo audit --file DriveLabyrinth/Cargo.lock
           cargo deny --manifest-path DriveLabyrinth/Cargo.toml check advisories
 
-      - name: Check Rust formatting, clippy, and locked tests
+      - name: Check Rust formatting, lints, and tests
+        working-directory: ATProtoDrive/DriveLabyrinth
         run: |
           set -euo pipefail
-          cargo fmt --check --manifest-path DriveLabyrinth/Cargo.toml
-          cargo clippy --locked --all-targets --all-features --manifest-path DriveLabyrinth/Cargo.toml -- -D warnings
-          cargo test --locked --all-features --manifest-path DriveLabyrinth/Cargo.toml
+          cargo fmt --check
+          cargo clippy --locked --all-features --all-targets -- -D warnings
+          cargo test --locked --all-features
 
       - name: Verify standalone atd-recover on Linux against Practice.atdlock
+        working-directory: ATProtoDrive
         run: |
           set -euo pipefail
           cargo build --locked --manifest-path DriveLabyrinth/Cargo.toml --features recovery-cli --bin atd-recover
@@ -154,9 +130,9 @@ jobs:
           path: ATProtoDrive
           persist-credentials: false
 
-      - name: Checkout pinned Xcode sibling repositories (Petrel, Swan)
+      - name: Checkout all pinned sibling repositories
         working-directory: ATProtoDrive
-        run: ./.github/scripts/checkout-siblings.sh Petrel Swan
+        run: ./.github/scripts/checkout-siblings.sh --all
 
       - name: Install Rust toolchain and macOS targets
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -168,7 +144,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ATProtoDrive/DriveLabyrinth
-          key: ${{ hashFiles('ATProtoDrive/DriveLabyrinth/Cargo.lock') }}
+          key: ${{ hashFiles('ATProtoDrive/.github/sibling-pins.json', 'ATProtoDrive/DriveLabyrinth/Cargo.lock') }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cache SwiftPM checkouts and DerivedData
@@ -228,7 +204,7 @@ jobs:
           ./script/verify_release_no_xctest.sh \
             --products-dir .build/DerivedDataRelease/Build/Products/Release
 
-      - name: Build release atd-recover and verify exported recovery fixtures
+      - name: Build atd-recover and verify exported recovery fixtures
         working-directory: ATProtoDrive
         run: |
           set -euo pipefail

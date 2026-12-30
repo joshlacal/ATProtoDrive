@@ -6,12 +6,13 @@ Canonical instructions for coding agents working in `ATProtoDrive` (`CLAUDE.md` 
 
 `ATProtoDrive` is a native macOS 15.0+ (SwiftUI/AppKit + Rust FFI) file manager and repository browser for local files (**On My Mac**), public AT Protocol repositories (**Public Records** & **Public Files**), and permissioned AT Protocol Spaces (**My Drive**), with transparent end-to-end encryption (`format: 2` DNDK-GCM), Finder File Provider integration + `SMAppService` background sync, portable `.atdlock` / `.atprotodrivebackup` verified backups, and the standalone `atd-recover` offline recovery CLI.
 
-## Dependencies & Local Overrides
+## Sibling Dependencies & Layout
 
-- **Xcode Swift packages (`../Petrel`, `../Swan`):** `ATProtoDrive.xcodeproj` uses adjacent sibling checkouts (`../Petrel` for Swift ATProto SDK + `PetrelGroups`, `../Swan` for `SwanSpaces`), pinned to exact 40-character commit SHAs in `.github/sibling-pins.json` (run `./.github/scripts/checkout-siblings.sh --all` from a clean clone).
-- **Rust bridge & Swan integration:** `DriveLabyrinth/Cargo.toml` (`labyrinth`, `catbird-atproto`, `Petrel` Rust crates, built via `script/build_labyrinth.sh` with `--locked`) and `Integration/Swan/**/Package.swift` pin exact 40-character Git commit revisions directly without requiring local Rust sibling directories.
-
-For simultaneous multi-repository Rust edits, copy `DriveLabyrinth/.cargo/config.toml.local.example` to `DriveLabyrinth/.cargo/config.toml` (gitignored) as documented in `README.md` and `SECURITY.md`.
+Expects four sibling repositories beside `ATProtoDrive/`:
+- `../Petrel` (Swift ATProto SDK + `rust/` crates used by the Rust bridge)
+- `../Swan` (Swift Spaces host/types)
+- `../labyrinth` (Rust Partridge/Labyrinth encryption engine, built via `script/build_labyrinth.sh` with `--locked`)
+- `../catbird-atproto` (`atproto-spaces`)
 
 ## Build, Verify & Test Commands
 
