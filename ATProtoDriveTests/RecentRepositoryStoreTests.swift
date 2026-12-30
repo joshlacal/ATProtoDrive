@@ -414,15 +414,15 @@ struct RecentRepositoryStoreTests {
 
         final class WriteCounter: @unchecked Sendable {
             private let lock = NSLock()
-            private var _count = 0
-            var count: Int {
+            private var _writeCount = 0
+            var writeCount: Int {
                 lock.lock()
                 defer { lock.unlock() }
-                return _count
+                return _writeCount
             }
             func increment() {
                 lock.lock()
-                _count += 1
+                _writeCount += 1
                 lock.unlock()
             }
         }
@@ -444,7 +444,7 @@ struct RecentRepositoryStoreTests {
         ) {
             try await probedPersistence.saveAtomically(oversizedPayload)
         }
-        #expect(counter.count == 0)
+        #expect(counter.writeCount == 0)
 
         await #expect(
             throws: PrivateFileStorage.ReadError.tooLarge(maximumBytes: FileRecentRepositoryPersistence.maximumFileBytes)
