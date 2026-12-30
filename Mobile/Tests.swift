@@ -34,6 +34,20 @@ extension DriveBlockStorage {
 struct MobileFilesTests {
     let did = "did:plc:abcdefghijklmnopqrstuvwx"
 
+    @MainActor
+    @Test func signInCanCompleteFromABackgroundQueue() async throws {
+        let callback = try #require(URL(string: "blue.catbird.atprotodrive:/callback?state=fixture"))
+        let result: URL = try await withCheckedThrowingContinuation { continuation in
+            let reply = ASWebAuthenticationSessionCoordinator.makeCompletion(resuming: continuation)
+            DispatchQueue.global().async {
+                dispatchPrecondition(condition: .notOnQueue(.main))
+                reply(callback, nil)
+            }
+        }
+        MainActor.assertIsolated()
+        #expect(result == callback)
+    }
+
     @Test func accessGroupsMustBeExplicit() {
         for bad in [nil, "", "$(DRIVE_GROUP)", "44U2ZPNQPK.blue.catbird"] {
             #expect(DriveSharedContainer.mobileGroups(app: bad, keychain: "TEAM123456.test") == nil)
