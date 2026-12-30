@@ -304,7 +304,7 @@ public final class TransferQueue {
             mergeRestoredRecords(result.records)
             let prunedAny = pruneFinishedHistoryIfNeeded()
             hasCompletedInitialRestore = true
-            lastPersistenceError = nil
+            updatePersistenceCapacityErrorIfNeeded()
             let hadEarlyChanges = hasUnpersistedChangesBeforeRestore
             hasUnpersistedChangesBeforeRestore = false
             if persistChanges && (result.normalizedInFlight || prunedAny || hadEarlyChanges) {
@@ -333,7 +333,7 @@ public final class TransferQueue {
             let prunedAny = pruneFinishedHistoryIfNeeded()
             hasCompletedInitialRestore = true
             hasUnpersistedChangesBeforeRestore = false
-            lastPersistenceError = nil
+            updatePersistenceCapacityErrorIfNeeded()
             if persistChanges && (result.normalizedInFlight || prunedAny) {
                 schedulePersistence(immediate: true)
             }
@@ -403,6 +403,7 @@ public final class TransferQueue {
             retryOperations[record.id] = operation
             resumableOperations[record.id] = operation
         }
+        _ = pruneFinishedHistoryIfNeeded()
         schedulePersistence(immediate: true)
         startTask(for: record.id, requiredAccountDIDs: requiredAccountDIDs, operation: operation)
         return record.id
@@ -971,7 +972,8 @@ public final class TransferQueue {
     private func pruneFinishedHistoryIfNeeded() -> Bool {
         let result = TransferStore.pruneFinishedHistory(
             jobs,
-            maxFinishedCount: maxFinishedHistoryCount
+            maxFinishedCount: maxFinishedHistoryCount,
+            maxPersistedRecordCount: persistChanges ? store.maxPersistedRecordCount : nil
         )
         guard !result.prunedIDs.isEmpty else {
             return false
@@ -986,6 +988,19 @@ public final class TransferQueue {
             }
         }
         return true
+    }
+
+    private func updatePersistenceCapacityErrorIfNeeded() {
+        if persistChanges && jobs.count > store.maxPersistedRecordCount {
+            lastPersistenceError = Self.redactedErrorMessage(
+                for: TransferStoreError.recordLimitExceeded(
+                    count: jobs.count,
+                    limit: store.maxPersistedRecordCount
+                )
+            )
+        } else {
+            lastPersistenceError = nil
+        }
     }
 
     private func schedulePersistence(immediate: Bool) {

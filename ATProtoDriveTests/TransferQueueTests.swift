@@ -1258,6 +1258,338 @@ struct TransferQueueTests {
         #expect(tracking.resolved(in: queue) == .cleared)
     }
 
+    @Test("200 and 201 pending jobs survive relaunch normalization and a second restore without pruning")
+    func pendingJobsSurviveRelaunchAndSecondRestoreAcrossHistoryCap() async throws {
+        for pendingCount in [200, 201] {
+            let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-pending-\(pendingCount)")
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+            let pendingRecords: [TransferJobRecord] = (0..<pendingCount).map { index in
+                TransferJobRecord(
+                    kind: .backupExport,
+                    title: "local-export-\(index).atdlock",
+                    state: index.isMultiple(of: 2) ? .running : .queued,
+                    destinationPath: "/tmp/local-export-\(index).atdlock",
+                    createdAt: baseDate.addingTimeInterval(TimeInterval(index)),
+                    updatedAt: baseDate.addingTimeInterval(TimeInterval(index))
+                )
+            }
+            let expectedIDs = Set(pendingRecords.map(\.id))
+
+            let store = TransferStore(fileURL: fileURL)
+            try store.save(pendingRecords)
+
+            // First relaunch restore: all pending jobs normalize to .interrupted and none are pruned.
+            let firstQueue = TransferQueue(store: store, restoreOnInit: false)
+            await firstQueue.restore()
+            await firstQueue.flushPersistence()
+
+            #expect(firstQueue.lastPersistenceError == nil)
+            #expect(firstQueue.jobs.count == pendingCount)
+            #expect(Set(firstQueue.jobs.map(\.id)) == expectedIDs)
+            #expect(firstQueue.jobs.allSatisfy { $0.state == .interrupted && $0.isRelaunchInterrupted })
+
+            let persistedAfterFirst = try store.load(normalizeInFlight: false)
+            #expect(persistedAfterFirst.count == pendingCount)
+            #expect(Set(persistedAfterFirst.map(\.id)) == expectedIDs)
+            #expect(persistedAfterFirst.allSatisfy { $0.state == .interrupted })
+
+            // Second relaunch restore: all interrupted jobs remain intact with no spurious rewrite.
+            let secondProbe = TransferStoreIOProbe()
+            let secondStore = TransferStore(
+                fileURL: fileURL,
+                readData: { url in
+                    secondProbe.recordRead(onMainThread: Thread.isMainThread)
+                    return try TransferStore.defaultReadData(from: url)
+                },
+                writeData: { data, url in
+                    secondProbe.recordWrite(onMainThread: Thread.isMainThread)
+                    try TransferStore.defaultWriteData(data, to: url)
+                }
+            )
+            let secondQueue = TransferQueue(store: secondStore, restoreOnInit: false)
+            await secondQueue.restore()
+            await secondQueue.flushPersistence()
+
+            let secondSnapshot = secondProbe.snapshot
+            #expect(secondSnapshot.readCount == 1)
+            #expect(secondSnapshot.writeCount == 0)
+            #expect(secondQueue.lastPersistenceError == nil)
+            #expect(secondQueue.jobs.count == pendingCount)
+            #expect(Set(secondQueue.jobs.map(\.id)) == expectedIDs)
+            #expect(secondQueue.jobs.allSatisfy { $0.state == .interrupted && $0.isRelaunchInterrupted })
+        }
+    }
+
+    @Test("mixed completed and cancelled history is pruned while preserving all 201 recoverable jobs across restores")
+    func mixedCompletedAndCancelledHistoryPrunedWithoutDroppingRecoverableWork() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-mixed-history")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let pendingRecords: [TransferJobRecord] = (0..<201).map { index in
+            TransferJobRecord(
+                kind: .backupExport,
+                title: "export-\(index).atdlock",
+                state: .running,
+                createdAt: baseDate.addingTimeInterval(TimeInterval(index)),
+                updatedAt: baseDate.addingTimeInterval(TimeInterval(index))
+            )
+        }
+        let disposableRecords: [TransferJobRecord] = (0..<12).map { index in
+            TransferJobRecord(
+                kind: .blobDownload,
+                title: "disposable-\(index).bin",
+                state: index.isMultiple(of: 2) ? .completed : .cancelled,
+                createdAt: baseDate.addingTimeInterval(TimeInterval(500 + index)),
+                updatedAt: baseDate.addingTimeInterval(TimeInterval(500 + index))
+            )
+        }
+
+        let store = TransferStore(fileURL: fileURL)
+        try store.save(pendingRecords + disposableRecords)
+
+        let queue = TransferQueue(store: store, restoreOnInit: false)
+        await queue.restore()
+        await queue.flushPersistence()
+
+        let expectedRecoverableIDs = Set(pendingRecords.map(\.id))
+        let disposableIDs = Set(disposableRecords.map(\.id))
+
+        #expect(queue.lastPersistenceError == nil)
+        #expect(queue.jobs.count == 201)
+        #expect(Set(queue.jobs.map(\.id)) == expectedRecoverableIDs)
+        #expect(queue.jobs.allSatisfy { $0.state == .interrupted })
+        #expect(disposableIDs.isDisjoint(with: Set(queue.jobs.map(\.id))))
+
+        // Second restore preserves all 201 interrupted jobs from disk.
+        let secondQueue = TransferQueue(store: store, restoreOnInit: false)
+        await secondQueue.restore()
+        await secondQueue.flushPersistence()
+        #expect(secondQueue.jobs.count == 201)
+        #expect(Set(secondQueue.jobs.map(\.id)) == expectedRecoverableIDs)
+
+        // When recoverable count is below maxFinishedHistoryCount, newest mixed completed/cancelled entries fill remaining slots.
+        let partialInterrupted = [
+            TransferJobRecord(
+                kind: .backupExport,
+                title: "interrupted-a",
+                state: .interrupted,
+                createdAt: baseDate,
+                updatedAt: baseDate
+            ),
+            TransferJobRecord(
+                kind: .backupExport,
+                title: "interrupted-b",
+                state: .interrupted,
+                createdAt: baseDate.addingTimeInterval(1),
+                updatedAt: baseDate.addingTimeInterval(1)
+            )
+        ]
+        let oldestCompleted = TransferJobRecord(
+            kind: .blobDownload,
+            title: "completed-old",
+            state: .completed,
+            createdAt: baseDate.addingTimeInterval(2),
+            updatedAt: baseDate.addingTimeInterval(2)
+        )
+        let oldestCancelled = TransferJobRecord(
+            kind: .blobDownload,
+            title: "cancelled-old",
+            state: .cancelled,
+            createdAt: baseDate.addingTimeInterval(3),
+            updatedAt: baseDate.addingTimeInterval(3)
+        )
+        let newestCancelled = TransferJobRecord(
+            kind: .blobDownload,
+            title: "cancelled-new",
+            state: .cancelled,
+            createdAt: baseDate.addingTimeInterval(4),
+            updatedAt: baseDate.addingTimeInterval(4)
+        )
+        let newestCompleted = TransferJobRecord(
+            kind: .blobDownload,
+            title: "completed-new",
+            state: .completed,
+            createdAt: baseDate.addingTimeInterval(5),
+            updatedAt: baseDate.addingTimeInterval(5)
+        )
+
+        let pruned = TransferStore.pruneFinishedHistory(
+            partialInterrupted + [oldestCompleted, oldestCancelled, newestCancelled, newestCompleted],
+            maxFinishedCount: 4
+        )
+        let keptIDs = Set(pruned.records.map(\.id))
+        #expect(keptIDs == Set(partialInterrupted.map(\.id) + [newestCancelled.id, newestCompleted.id]))
+        #expect(pruned.prunedIDs == Set([oldestCompleted.id, oldestCancelled.id]))
+    }
+
+    @Test("TransferStore and TransferQueue enforce bounded persistence and surface capacity errors without losing pending work")
+    func boundedPersistenceSurfacesCapacityErrorsBeforeLosingPendingWork() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-store-capacity")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let initialRecords: [TransferJobRecord] = (0..<2).map { index in
+            TransferJobRecord(
+                kind: .backupExport,
+                title: "job-\(index).atdlock",
+                state: .interrupted,
+                createdAt: baseDate.addingTimeInterval(TimeInterval(index)),
+                updatedAt: baseDate.addingTimeInterval(TimeInterval(index))
+            )
+        }
+        let tightRecordStore = TransferStore(fileURL: fileURL, maxPersistedRecordCount: 2)
+        try tightRecordStore.save(initialRecords)
+        let originalData = try Data(contentsOf: fileURL)
+
+        // Exceeding record limit throws TransferStoreError.recordLimitExceeded without overwriting disk.
+        let thirdRecord = TransferJobRecord(
+            kind: .backupExport,
+            title: "job-2.atdlock",
+            state: .queued,
+            createdAt: baseDate.addingTimeInterval(2),
+            updatedAt: baseDate.addingTimeInterval(2)
+        )
+        #expect(throws: TransferStoreError.recordLimitExceeded(count: 3, limit: 2)) {
+            try tightRecordStore.save(initialRecords + [thirdRecord])
+        }
+        #expect(try Data(contentsOf: fileURL) == originalData)
+
+        // Exceeding byte limit throws TransferStoreError.payloadSizeLimitExceeded without overwriting disk.
+        let tightBytesStore = TransferStore(fileURL: fileURL, maxPersistedBytes: 32)
+        do {
+            try tightBytesStore.save(initialRecords)
+            Issue.record("Expected payloadSizeLimitExceeded when encoded JSON exceeds maxPersistedBytes")
+        } catch let error as TransferStoreError {
+            guard case let .payloadSizeLimitExceeded(byteCount, limit) = error else {
+                Issue.record("Unexpected TransferStoreError case: \(error)")
+                return
+            }
+            #expect(byteCount > 32)
+            #expect(limit == 32)
+        }
+        #expect(try Data(contentsOf: fileURL) == originalData)
+
+        // TransferQueue surfaces capacity error before dropping a pending operation, and recovers once user clears space.
+        let queue = TransferQueue(store: tightRecordStore, restoreOnInit: false)
+        await queue.restore()
+        #expect(queue.jobs.count == 2)
+        #expect(queue.lastPersistenceError == nil)
+
+        let started = AsyncSignal()
+        let release = AsyncSignal()
+        let pendingID = queue.enqueueAndRun(kind: .backupExport, title: "pending-over-capacity.atdlock") { _ in
+            await started.signal()
+            await release.wait()
+            return nil
+        }
+        await started.wait()
+        await queue.flushPersistence()
+
+        // All 3 jobs remain in memory (none disposed), disk keeps the prior 2 records, and lastPersistenceError is surfaced.
+        #expect(queue.jobs.count == 3)
+        #expect(queue.job(id: pendingID)?.state.isActive == true)
+        #expect(queue.lastPersistenceError?.contains("capacity exceeded") == true)
+        #expect(try tightRecordStore.load(normalizeInFlight: false).count == 2)
+
+        // Dismissing one interrupted job brings the queue back within capacity and clears the error.
+        queue.dismiss(jobID: initialRecords[0].id)
+        await queue.flushPersistence()
+        #expect(queue.lastPersistenceError == nil)
+        #expect(queue.jobs.count == 2)
+        #expect(Set(try tightRecordStore.load(normalizeInFlight: false).map(\.id)) == Set([initialRecords[1].id, pendingID]))
+
+        await release.signal()
+        await queue.waitForJob(id: pendingID)
+
+        // Disposable completed history is pruned first so a new pending job persists cleanly within maxPersistedRecordCount.
+        let (root2, fileURL2) = try Self.makeTempStoreURL(prefix: "transfer-store-disposable-room")
+        defer { try? FileManager.default.removeItem(at: root2) }
+        let disposableOnly = (0..<2).map { index in
+            TransferJobRecord(
+                kind: .blobDownload,
+                title: "done-\(index).bin",
+                state: .completed,
+                createdAt: baseDate.addingTimeInterval(TimeInterval(index)),
+                updatedAt: baseDate.addingTimeInterval(TimeInterval(index))
+            )
+        }
+        let roomStore = TransferStore(fileURL: fileURL2, maxPersistedRecordCount: 2)
+        try roomStore.save(disposableOnly)
+        let roomQueue = TransferQueue(store: roomStore, restoreOnInit: false, maxFinishedHistoryCount: 200)
+        await roomQueue.restore()
+
+        let roomStarted = AsyncSignal()
+        let roomRelease = AsyncSignal()
+        let newActiveID = roomQueue.enqueueAndRun(kind: .backupExport, title: "needs-room.atdlock") { _ in
+            await roomStarted.signal()
+            await roomRelease.wait()
+            return nil
+        }
+        await roomStarted.wait()
+        await roomQueue.flushPersistence()
+
+        #expect(roomQueue.lastPersistenceError == nil)
+        #expect(roomQueue.jobs.count == 2)
+        #expect(roomQueue.job(id: newActiveID)?.state.isActive == true)
+        #expect(roomQueue.job(id: disposableOnly[1].id) != nil)
+        #expect(roomQueue.job(id: disposableOnly[0].id) == nil)
+
+        await roomRelease.signal()
+        await roomQueue.waitForJob(id: newActiveID)
+    }
+
+    @Test("account removal across the 200-entry cap parks all matching jobs without pruning them")
+    func accountRemovalPreservesAllParkedJobsAcrossHistoryCap() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-account-removal-201")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let disposableCompleted = TransferJobRecord(
+            kind: .blobDownload,
+            title: "old-completed.bin",
+            state: .completed,
+            createdAt: baseDate,
+            updatedAt: baseDate
+        )
+        let store = TransferStore(fileURL: fileURL)
+        try store.save([disposableCompleted])
+
+        let queue = TransferQueue(store: store, restoreOnInit: false)
+        await queue.restore()
+
+        var activeIDs: [UUID] = []
+        activeIDs.reserveCapacity(201)
+        for index in 0..<201 {
+            let jobID = queue.enqueueAndRun(
+                kind: .backupExport,
+                title: "account-export-\(index).atdlock",
+                requiredAccountDIDs: ["did:plc:removed"],
+                allowRetry: true
+            ) { _ in
+                try await Task.sleep(for: .seconds(60))
+                return nil
+            }
+            activeIDs.append(jobID)
+        }
+
+        let receipt = await queue.markAccountsUnavailable(["did:plc:removed"])
+        #expect(receipt.parkedJobIDs.count == 201)
+        #expect(Set(receipt.parkedJobIDs) == Set(activeIDs))
+        #expect(queue.lastPersistenceError == nil)
+        #expect(queue.jobs.count == 201)
+        #expect(queue.job(id: disposableCompleted.id) == nil)
+        #expect(queue.jobs.allSatisfy { $0.isAccountRemovalInterrupted })
+        #expect(activeIDs.allSatisfy { !queue.canRetry(jobID: $0) && !queue.canResume(jobID: $0) })
+
+        let persisted = try store.load(normalizeInFlight: false)
+        #expect(persisted.count == 201)
+        #expect(Set(persisted.map(\.id)) == Set(activeIDs))
+        #expect(persisted.allSatisfy { $0.isAccountRemovalInterrupted })
+    }
+
     @Test("out-of-order immediate write flushes newer pending debounced snapshot immediately without waiting for timer")
     func immediateWriteNotDelayedByNewerDebouncedRevision() async throws {
         let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-actor-hop-race")
