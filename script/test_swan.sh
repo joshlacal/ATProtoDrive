@@ -19,7 +19,7 @@ cp ATProtoDrive/Drive/V3/{DriveV3Keys,DriveV3Records,DriveV3Host,DriveV3PetrelHo
 # DriveCatalog and DriveReplica also decode shared mounts and reference team storage.
 cp ATProtoDrive/Drive/V3/{DriveSharedCrypto,DriveSharedFolder,DriveV3GroupHost,TeamDriveStorage}.swift "$sources"
 cp ATProtoDrive/Accounts/DriveOAuthConfiguration.swift "$sources"
-cp ATProtoDrive/Finder/DriveSharedContainer.swift "$sources"
+cp ATProtoDrive/Finder/{DriveCrossProcessLock,DriveSharedContainer}.swift "$sources"
 rm -f "$sources/SpacePolicySummary.swift"
 cp ATProtoDrive/Spaces/SpacePolicyTypes.swift "$sources/SpacePolicyTypes.swift"
 test -s "$sources/SpacePolicyTypes.swift"
