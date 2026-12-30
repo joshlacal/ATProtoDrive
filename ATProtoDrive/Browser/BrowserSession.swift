@@ -33,28 +33,86 @@ struct DriveSidebarDropTarget {
     let source: BrowserSource
     let readOnly: Bool
     let inTrash: Bool
+    let isBusy: Bool
+    let isLoaded: Bool
     let accountDID: String?
-    let handleInternalDrop: @MainActor (BrowserSource, Set<UUID>) -> Bool
+    let handleDragDrop: @MainActor (BrowserSource, DriveDrag) -> Bool
     let handleFileDrop: @MainActor (BrowserSource, [URL]) -> Bool
 
+    init(
+        windowID: UUID,
+        source: BrowserSource,
+        readOnly: Bool,
+        inTrash: Bool,
+        isBusy: Bool = false,
+        isLoaded: Bool = true,
+        accountDID: String?,
+        handleDragDrop: @escaping @MainActor (BrowserSource, DriveDrag) -> Bool,
+        handleFileDrop: @escaping @MainActor (BrowserSource, [URL]) -> Bool
+    ) {
+        self.windowID = windowID
+        self.source = source
+        self.readOnly = readOnly
+        self.inTrash = inTrash
+        self.isBusy = isBusy
+        self.isLoaded = isLoaded
+        self.accountDID = accountDID
+        self.handleDragDrop = handleDragDrop
+        self.handleFileDrop = handleFileDrop
+    }
+
+    init(
+        windowID: UUID,
+        source: BrowserSource,
+        readOnly: Bool,
+        inTrash: Bool,
+        isBusy: Bool = false,
+        isLoaded: Bool = true,
+        accountDID: String?,
+        handleInternalDrop: @escaping @MainActor (BrowserSource, Set<UUID>) -> Bool,
+        handleFileDrop: @escaping @MainActor (BrowserSource, [URL]) -> Bool
+    ) {
+        self.init(
+            windowID: windowID,
+            source: source,
+            readOnly: readOnly,
+            inTrash: inTrash,
+            isBusy: isBusy,
+            isLoaded: isLoaded,
+            accountDID: accountDID,
+            handleDragDrop: { destination, payload in
+                guard payload.windowID == windowID else { return false }
+                return handleInternalDrop(destination, payload.ids)
+            },
+            handleFileDrop: handleFileDrop
+        )
+    }
+
+    var canMutate: Bool {
+        !readOnly && !inTrash && isLoaded && !isBusy
+    }
+
     func acceptsInternalDrop(on target: BrowserSource) -> Bool {
-        guard !readOnly, !inTrash else { return false }
+        guard canMutate else { return false }
         if let accountDID {
             if source == .account(did: accountDID, destination: .teamDrives) {
                 return target == .account(did: accountDID, destination: .teamDrives)
             }
             return target == .account(did: accountDID, destination: .drive)
+                || target == .account(did: accountDID, destination: .driveStarred)
+                || target == .account(did: accountDID, destination: .driveTrash)
         }
         return target == .global(.localDrive) || target == .global(.localStarred) || target == .global(.localTrash)
     }
 
     func acceptsFileDrop(on target: BrowserSource) -> Bool {
-        guard !readOnly, !inTrash else { return false }
+        guard canMutate else { return false }
         if let accountDID {
             if source == .account(did: accountDID, destination: .teamDrives) {
                 return target == .account(did: accountDID, destination: .teamDrives)
             }
             return target == .account(did: accountDID, destination: .drive)
+                || target == .account(did: accountDID, destination: .driveStarred)
         }
         return target == .global(.localDrive) || target == .global(.localStarred)
     }
@@ -65,6 +123,9 @@ struct DriveSidebarDropTarget {
 public final class BrowserSession {
     public var selectedSource: BrowserSource?
     public var path: BrowserPath?
+    public var recoverySection: BrowserRecoverySection
+    public var recoveryAccountDID: String?
+    public var activityAccountFilter: BrowserActivityAccountFilter
     public var selectedItemIDs: Set<String>
     public private(set) var selectedReferences: [String: ResourceReference]
     public var inspectedSpaceRecord: SpaceRecordInspection?
@@ -74,6 +135,7 @@ public final class BrowserSession {
     public var history: [BrowserPath]
     public private(set) var historyIndex: Int?
     public var openedPublicRepositories: [OpenedRepositorySummary]
+    public let forceDeveloperTools: Bool
     public var pendingOpenSpaceURI: String?
     public var omniPaletteIntent: OmniPaletteIntent = .general
 
@@ -116,7 +178,8 @@ public final class BrowserSession {
             switch targetSource {
             case .global(let dest) where BrowserSource.global(dest).isLocalDrive:
                 return accountDID == nil && teamSpaceURI == nil && currentTeamURI == nil
-            case .account(let did, .drive):
+            case .account(let did, .drive), .account(let did, .driveRecent),
+                 .account(let did, .driveStarred), .account(let did, .driveTrash):
                 return accountDID == did && teamSpaceURI == nil && currentTeamURI == nil
             case .account(let did, .teamDrives):
                 guard let teamSpaceURI else { return false }
@@ -129,6 +192,8 @@ public final class BrowserSession {
 
     var isLocationPickerPresented = false
     public var isAddAccountSheetPresented = false
+    var isOpenPublicRepositorySheetPresented = false
+    var isOpenSpaceSheetPresented = false
     var activeDriveDropTarget: DriveSidebarDropTarget?
     var navigationGuard: NavigationGuard?
     var activeDriveLens: DriveWorkspaceLens?
@@ -147,11 +212,10 @@ public final class BrowserSession {
     private(set) var pendingDriveRecoveryToken = 0
 
     func requestDriveLens(_ lens: DriveWorkspaceLens, for accountDID: String) {
-        let driveSource = BrowserSource.account(did: accountDID, destination: .drive)
-        if selectedSource != driveSource {
-            goToLocation(driveSource)
+        if selectedSource?.accountDriveDID != accountDID {
+            goToLocation(.account(did: accountDID, destination: .drive))
         }
-        guard selectedSource == driveSource else { return }
+        guard selectedSource?.accountDriveDID == accountDID else { return }
         requestedDriveLens = lens
         requestedDriveLensToken &+= 1
     }
@@ -310,21 +374,50 @@ public final class BrowserSession {
         history: [BrowserPath] = [],
         historyIndex: Int? = nil,
         openedPublicRepositories: [OpenedRepositorySummary] = [],
+        forceDeveloperTools: Bool = false,
         isInspectorPresented: Bool = false,
         columnVisibility: NavigationSplitViewVisibility = .all,
         sort: BrowserSort = BrowserSort(),
-        searchQuery: SearchQuery = SearchQuery()
+        searchQuery: SearchQuery = SearchQuery(),
+        recoverySection: BrowserRecoverySection = .encryptedArchives,
+        recoveryAccountDID: String? = nil,
+        activityAccountFilter: BrowserActivityAccountFilter = .allAccounts
     ) {
+        let migration = selectedSource?.legacyMigration ?? path?.source.legacyMigration
+        let resolvedSource = selectedSource?.canonicalized
+        let resolvedPath = path?.canonicalized
+        let resolvedHistory = history.map(\.canonicalized)
+
         // Drive destinations have a root immediately. Creating it during
         // view layout would publish a second navigation in the same frame.
-        let root = path == nil && history.isEmpty ? Self.driveRoot(selectedSource) : nil
-        self.selectedSource = selectedSource
-        self.path = path ?? root
+        let root = resolvedPath == nil && resolvedHistory.isEmpty ? Self.driveRoot(resolvedSource) : nil
+        self.selectedSource = resolvedSource
+        self.path = resolvedPath ?? root
+        if let migration {
+            if let section = migration.recoverySection {
+                self.recoverySection = section
+                self.recoveryAccountDID = migration.accountDID
+                self.activityAccountFilter = activityAccountFilter
+            } else if let did = migration.accountDID {
+                self.recoverySection = recoverySection
+                self.recoveryAccountDID = recoveryAccountDID
+                self.activityAccountFilter = .account(did)
+            } else {
+                self.recoverySection = recoverySection
+                self.recoveryAccountDID = recoveryAccountDID
+                self.activityAccountFilter = activityAccountFilter
+            }
+        } else {
+            self.recoverySection = recoverySection
+            self.recoveryAccountDID = recoveryAccountDID
+            self.activityAccountFilter = activityAccountFilter
+        }
         self.selectedItemIDs = selectedItemIDs
         self.selectedReferences = selectedReferences
-        self.history = root.map { [$0] } ?? history
+        self.history = root.map { [$0] } ?? resolvedHistory
         self.historyIndex = root == nil ? historyIndex : 0
         self.openedPublicRepositories = openedPublicRepositories
+        self.forceDeveloperTools = forceDeveloperTools
         self.isInspectorPresented = isInspectorPresented
         self.columnVisibility = columnVisibility
         self.sort = sort
@@ -374,8 +467,14 @@ public final class BrowserSession {
             isAddAccountSheetPresented = true
             return
         }
+        if source.legacyMigration != nil {
+            selectSource(source)
+            return
+        }
         if let current = selectedSource, current.isDrive, source.isDrive,
-           (current == source || (current.isLocalDrive && source.isLocalDrive)) {
+           (current == source
+            || (current.isLocalDrive && source.isLocalDrive)
+            || (current.accountDriveDID != nil && current.accountDriveDID == source.accountDriveDID)) {
             let target = BrowserPath(source: source)
             guard path != target else { return }
             if shouldGuardNavigation(to: target),
@@ -424,15 +523,21 @@ public final class BrowserSession {
         return effectiveDriveSection(for: newPath) != effectiveDriveSection(for: currentPath)
     }
 
+    var effectiveDriveSection: DriveSection? {
+        guard let currentPath = path,
+              let raw = effectiveDriveSection(for: currentPath) else { return nil }
+        return DriveSection(rawValue: raw)
+    }
+
     private func effectiveDriveSection(for browserPath: BrowserPath) -> String? {
         if let section = browserPath.driveSection {
             return section
         }
         switch browserPath.source {
-        case .global(.localDrive): return DriveSection.files.rawValue
-        case .global(.localRecent): return DriveSection.recent.rawValue
-        case .global(.localStarred): return DriveSection.starred.rawValue
-        case .global(.localTrash): return DriveSection.trash.rawValue
+        case .global(.localDrive), .account(_, .drive): return DriveSection.files.rawValue
+        case .global(.localRecent), .account(_, .driveRecent): return DriveSection.recent.rawValue
+        case .global(.localStarred), .account(_, .driveStarred): return DriveSection.starred.rawValue
+        case .global(.localTrash), .account(_, .driveTrash): return DriveSection.trash.rawValue
         default: return browserPath.source.isDrive ? DriveSection.files.rawValue : nil
         }
     }
@@ -474,6 +579,18 @@ public final class BrowserSession {
     private static func driveRoot(_ source: BrowserSource?) -> BrowserPath? {
         guard let source, source.isDrive else { return nil }
         return BrowserPath(source: source)
+    }
+
+    private func applyLegacyMigration(for source: BrowserSource?) -> BrowserSource? {
+        guard let source else { return nil }
+        guard let migration = source.legacyMigration else { return source }
+        if let section = migration.recoverySection {
+            recoverySection = section
+            recoveryAccountDID = migration.accountDID
+        } else if let did = migration.accountDID {
+            activityAccountFilter = .account(did)
+        }
+        return migration.source
     }
 
     public func registerActiveStudio(
@@ -520,7 +637,11 @@ public final class BrowserSession {
     }
 
     public func selectSource(_ source: BrowserSource?) {
-        guard selectedSource != source else { return }
+        let canonical = source?.canonicalized
+        if selectedSource == canonical {
+            _ = applyLegacyMigration(for: source)
+            return
+        }
         if let navigationGuard, !navigationGuard.shouldAllow(.selectSource(source)) {
             return
         }
@@ -530,8 +651,9 @@ public final class BrowserSession {
     }
 
     private func performSelectSource(_ source: BrowserSource?) {
-        guard selectedSource != source else { return }
-        selectSourceUnchecked(source)
+        let canonical = applyLegacyMigration(for: source)
+        guard selectedSource != canonical else { return }
+        selectSourceUnchecked(canonical)
     }
 
     private func selectSourceUnchecked(_ source: BrowserSource?) {
@@ -559,8 +681,12 @@ public final class BrowserSession {
     }
 
     public func navigate(to newPath: BrowserPath) {
-        guard path != newPath else { return }
-        if shouldGuardNavigation(to: newPath),
+        let canonicalPath = newPath.canonicalized
+        if path == canonicalPath {
+            _ = applyLegacyMigration(for: newPath.source)
+            return
+        }
+        if shouldGuardNavigation(to: canonicalPath),
            let navigationGuard, !navigationGuard.shouldAllow(.navigate(newPath)) {
             return
         }
@@ -570,8 +696,10 @@ public final class BrowserSession {
     }
 
     private func performNavigate(to newPath: BrowserPath) {
-        guard path != newPath else { return }
-        navigateUnchecked(to: newPath)
+        _ = applyLegacyMigration(for: newPath.source)
+        let canonicalPath = newPath.canonicalized
+        guard path != canonicalPath else { return }
+        navigateUnchecked(to: canonicalPath)
     }
 
     private func navigateUnchecked(to newPath: BrowserPath) {
@@ -708,6 +836,38 @@ public final class BrowserSession {
         openedPublicRepositories.insert(summary, at: 0)
         if openedPublicRepositories.count > 10 {
             openedPublicRepositories = Array(openedPublicRepositories.prefix(10))
+        }
+    }
+
+    public func reconcileDeveloperToolsVisibility(showDeveloperTools: Bool) {
+        guard !showDeveloperTools, !forceDeveloperTools else { return }
+        isOpenPublicRepositorySheetPresented = false
+        isOpenSpaceSheetPresented = false
+
+        if let current = selectedSource, current.isDeveloperToolDestination {
+            let fallback: BrowserSource
+            if case .account(let did, _) = current {
+                fallback = .account(did: did, destination: .drive)
+            } else {
+                fallback = .global(.localDrive)
+            }
+            selectSource(fallback)
+        } else {
+            let filteredHistory = history.filter { !$0.source.isDeveloperToolDestination }
+            if filteredHistory.count != history.count {
+                fileVisits.removeAll()
+                if let current = path, let newIndex = filteredHistory.lastIndex(of: current) {
+                    history = filteredHistory
+                    historyIndex = newIndex
+                } else if let root = Self.driveRoot(selectedSource) {
+                    path = root
+                    history = [root]
+                    historyIndex = 0
+                } else {
+                    history = []
+                    historyIndex = nil
+                }
+            }
         }
     }
 }
