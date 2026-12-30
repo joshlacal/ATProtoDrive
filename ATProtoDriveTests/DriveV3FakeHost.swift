@@ -311,11 +311,13 @@ struct DriveV3Mac: Sendable {
 
     let vaults = InMemoryDriveVaultKeyStore()
     let marks = InMemoryDriveV3MarkStore()
+    let lockRegistry = SpaceVaultLockRegistry(notificationCenter: NotificationCenter())
 
     /// A store with nothing cached, as after a restart.
     func store(_ host: any DriveV3Host) -> DriveV3Store {
         DriveV3Store(space: Self.space, host: host, vaultStore: vaults, marks: marks,
-                     busyWaits: [.milliseconds(1), .milliseconds(1)])
+                     busyWaits: [.milliseconds(1), .milliseconds(1)],
+                     lockRegistry: lockRegistry)
     }
 }
 

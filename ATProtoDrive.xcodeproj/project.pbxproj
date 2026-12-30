@@ -75,6 +75,8 @@
 		B1000000000000000000002D /* OpenPublicRepositorySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001D /* OpenPublicRepositorySheet.swift */; };
 		B1000000000000000000002E /* LoadState.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001E /* LoadState.swift */; };
 		B1000000000000000000002F /* BrowserFailure.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001F /* BrowserFailure.swift */; };
+		F80000000000000000000011 /* LogRedaction.swift in Sources */ = {isa = PBXBuildFile; fileRef = F80000000000000000000001 /* LogRedaction.swift */; };
+		F80000000000000000000012 /* LogRedactionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F80000000000000000000002 /* LogRedactionTests.swift */; };
 		B10000000000000000000041 /* DIDDocumentPDSResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000031 /* DIDDocumentPDSResolver.swift */; };
 		E90000000000000000000021 /* ATProtoIdentifierResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = E90000000000000000000011 /* ATProtoIdentifierResolver.swift */; };
 		E90000000000000000000022 /* OmniPaletteModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E90000000000000000000012 /* OmniPaletteModel.swift */; };
@@ -175,7 +177,6 @@
 		AE823BB9383D223BF45E707E /* DriveArchiveStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 563DE047E80654AF6D1FFE18 /* DriveArchiveStorage.swift */; };
 		E80000000000000000000202 /* DriveScheduledBackup.swift in Sources */ = {isa = PBXBuildFile; fileRef = E80000000000000000000201 /* DriveScheduledBackup.swift */; };
 		E80000000000000000000203 /* DriveScheduledBackup.swift in Sources */ = {isa = PBXBuildFile; fileRef = E80000000000000000000201 /* DriveScheduledBackup.swift */; };
-		E80000000000000000000204 /* LabyrinthFrames.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A155AFFD03F1C6671689C56 /* LabyrinthFrames.swift */; };
 		0133D956587B270E462C01C0 /* DriveExperienceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7AD9180ED7EE7FE7D8974480 /* DriveExperienceTests.swift */; };
 		A1B2C3D4E5F60718293A4B0A /* DriveStudioTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B09 /* DriveStudioTests.swift */; };
 		33767092C0C34D35A0784280 /* DriveTextChangesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 270477D52BF949818C9FA2FF /* DriveTextChangesTests.swift */; };
@@ -468,6 +469,8 @@
 		B1000000000000000000001D /* OpenPublicRepositorySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenPublicRepositorySheet.swift; sourceTree = "<group>"; };
 		B1000000000000000000001E /* LoadState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoadState.swift; sourceTree = "<group>"; };
 		B1000000000000000000001F /* BrowserFailure.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserFailure.swift; sourceTree = "<group>"; };
+		F80000000000000000000001 /* LogRedaction.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogRedaction.swift; sourceTree = "<group>"; };
+		F80000000000000000000002 /* LogRedactionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogRedactionTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000031 /* DIDDocumentPDSResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DIDDocumentPDSResolver.swift; sourceTree = "<group>"; };
 		E90000000000000000000011 /* ATProtoIdentifierResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ATProtoIdentifierResolver.swift; sourceTree = "<group>"; };
 		E90000000000000000000012 /* OmniPaletteModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniPaletteModel.swift; sourceTree = "<group>"; };
@@ -844,6 +847,7 @@
 				A10000000000000000000028 /* SpaceListModelTests.swift */,
 				A100000000000000000000E2 /* SpacesBrowserTests.swift */,
 				A1000000000000000000002B /* SpaceDetailModelTests.swift */,
+				F80000000000000000000002 /* LogRedactionTests.swift */,
 				A1000000000000000000002F /* RecordListModelTests.swift */,
 				A1000000000000000000003E /* RecordListModelPipelineTests.swift */,
 				A100000000000000000000A3 /* WritePipelineTests.swift */,
@@ -924,6 +928,7 @@
 			children = (
 				B1000000000000000000001E /* LoadState.swift */,
 				B1000000000000000000001F /* BrowserFailure.swift */,
+				F80000000000000000000001 /* LogRedaction.swift */,
 				F1000000000000000000000A /* Recovery */,
 			);
 			path = Support;
@@ -1356,12 +1361,18 @@
 /* Begin PBXShellScriptBuildPhase section */
 		F10000000000000000000002 /* Build Labyrinth */ = {
 			isa = PBXShellScriptBuildPhase;
-			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
+			dependencyFile = "$(DERIVED_FILE_DIR)/drive_labyrinth.d";
 			files = ();
-			inputPaths = ();
+			inputPaths = (
+				"$(SRCROOT)/script/build_labyrinth.sh",
+				"$(SRCROOT)/DriveLabyrinth/Cargo.toml",
+				"$(SRCROOT)/DriveLabyrinth/Cargo.lock",
+			);
 			name = "Build Labyrinth";
-			outputPaths = ("$(BUILT_PRODUCTS_DIR)/libdrive_labyrinth.a",);
+			outputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/libdrive_labyrinth.a",
+			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
 			shellScript = "\"$SRCROOT/script/build_labyrinth.sh\"";
@@ -1494,6 +1505,7 @@
 				B1000000000000000000002D /* OpenPublicRepositorySheet.swift in Sources */,
 				B1000000000000000000002E /* LoadState.swift in Sources */,
 				B1000000000000000000002F /* BrowserFailure.swift in Sources */,
+				F80000000000000000000011 /* LogRedaction.swift in Sources */,
 				B10000000000000000000041 /* DIDDocumentPDSResolver.swift in Sources */,
 				E90000000000000000000021 /* ATProtoIdentifierResolver.swift in Sources */,
 				E90000000000000000000022 /* OmniPaletteModel.swift in Sources */,
@@ -1586,6 +1598,7 @@
 				A10000000000000000000046 /* SpaceListModelTests.swift in Sources */,
 				A100000000000000000000E3 /* SpacesBrowserTests.swift in Sources */,
 				A10000000000000000000049 /* SpaceDetailModelTests.swift in Sources */,
+				F80000000000000000000012 /* LogRedactionTests.swift in Sources */,
 				A1000000000000000000004D /* RecordListModelTests.swift in Sources */,
 				A1000000000000000000004E /* RecordListModelPipelineTests.swift in Sources */,
 				A100000000000000000000A7 /* WritePipelineTests.swift in Sources */,
@@ -1696,7 +1709,6 @@
 				E70000000000000000000174 /* DriveFileProviderEngine.swift in Sources */,
 				E70000000000000000000184 /* DriveBackgroundSyncRunner.swift in Sources */,
 				E80000000000000000000203 /* DriveScheduledBackup.swift in Sources */,
-				E80000000000000000000204 /* LabyrinthFrames.swift in Sources */,
 				E70000000000000000000402 /* main.swift in Sources */,
 				A77000000000000000000027 /* DriveV3GroupHost.swift in Sources */,
 				A77000000000000000000029 /* TeamDriveStorage.swift in Sources */,

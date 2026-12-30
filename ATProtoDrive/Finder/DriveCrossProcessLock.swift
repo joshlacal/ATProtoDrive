@@ -22,6 +22,14 @@ enum DriveCrossProcessLock {
         let deadline = ContinuousClock.now.advanced(by: timeout)
         var delay: Duration = .milliseconds(40)
         while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            let err = errno
+            if err == EINTR {
+                try Task.checkCancellation()
+                continue
+            }
+            guard err == EWOULDBLOCK || err == EAGAIN else {
+                throw DriveError.cannotWrite
+            }
             try Task.checkCancellation()
             guard ContinuousClock.now < deadline else {
                 throw DriveError.syncInProgress
@@ -49,6 +57,13 @@ enum DriveCrossProcessLock {
         let deadline = ContinuousClock.now.advanced(by: timeout)
         var delayMicros: useconds_t = 5_000
         while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            let err = errno
+            if err == EINTR {
+                continue
+            }
+            guard err == EWOULDBLOCK || err == EAGAIN else {
+                throw DriveError.cannotWrite
+            }
             guard ContinuousClock.now < deadline else {
                 throw DriveError.syncInProgress
             }
@@ -85,8 +100,20 @@ enum DriveCrossProcessLock {
         return locksRoot.appendingPathComponent("\(key).remote.lock")
     }
 
+    static func domainStateLockURL(forDomainID domainID: String, root: URL = DriveSharedContainer.syncStateRootURL()) -> URL {
+        let safe = DriveFormat.digest(Data(domainID.utf8))
+        return root.appending(path: "domain-state", directoryHint: .isDirectory)
+            .appendingPathComponent("\(safe).lock")
+    }
+
+    static func domainStatusLockURL(forDomainID domainID: String, root: URL = DriveSharedContainer.syncStateRootURL()) -> URL {
+        let safe = DriveFormat.digest(Data(domainID.utf8))
+        return root.appending(path: "domain-status", directoryHint: .isDirectory)
+            .appendingPathComponent("\(safe).lock")
+    }
+
     static func backupLockURL(forLibraryID libraryID: String, locksRoot: URL = DriveSharedContainer.locksRootURL()) -> URL {
-        let key = DriveFormat.digest(Data("backup|\(libraryID)".utf8))
+        let key = DriveFormat.digest(Data(libraryID.utf8))
         return locksRoot.appendingPathComponent("\(key).backup.lock")
     }
 }

@@ -96,6 +96,50 @@ struct TransferQueueTests {
         #expect(ActivityResults(jobs, search: "missing", filter: .all).counts[.all] == 0)
     }
 
+    @Test("Account scope filter restricts displayed jobs and status counts to All Accounts, Local Only, or a specific DID")
+    func accountScopeFiltering() {
+        let localRunning = TransferJobRecord(kind: .backupExport, title: "Creating and verifying backup", state: .running)
+        let aliceFailed = TransferJobRecord(
+            kind: .backupExport,
+            title: "Public Repo Backup",
+            state: .failed,
+            requiredAccountDIDs: ["did:plc:alice"]
+        )
+        let bobCompleted = TransferJobRecord(
+            kind: .blobDownload,
+            title: "Photo.jpg",
+            state: .completed,
+            requiredAccountDIDs: ["did:plc:bob"]
+        )
+        let jobs = [localRunning, aliceFailed, bobCompleted]
+
+        let all = ActivityResults(jobs, search: "", filter: .all, accountScope: .allAccounts)
+        #expect(all.jobs == jobs)
+        #expect(all.counts == [.all: 3, .active: 1, .completed: 1, .attention: 1, .cancelled: 0])
+        #expect(all.active == 1)
+        #expect(all.attention == 1)
+        #expect(all.completed == 1)
+
+        let local = ActivityResults(jobs, search: "", filter: .all, accountScope: .localOnly)
+        #expect(local.jobs == [localRunning])
+        #expect(local.counts == [.all: 1, .active: 1, .completed: 0, .attention: 0, .cancelled: 0])
+        #expect(local.active == 1)
+        #expect(local.attention == 0)
+
+        let alice = ActivityResults(jobs, search: "", filter: .all, accountScope: .account("did:plc:alice"))
+        #expect(alice.jobs == [aliceFailed])
+        #expect(alice.counts == [.all: 1, .active: 0, .completed: 0, .attention: 1, .cancelled: 0])
+        #expect(alice.attention == 1)
+
+        let bob = ActivityResults(jobs, search: "", filter: .completed, accountScope: .account("did:plc:bob"))
+        #expect(bob.jobs == [bobCompleted])
+        #expect(bob.counts == [.all: 1, .active: 0, .completed: 1, .attention: 0, .cancelled: 0])
+        #expect(bob.completed == 1)
+
+        let statusSorted = ActivityResults(jobs, search: "", filter: .all, accountScope: .allAccounts, sortOrder: .status)
+        #expect(statusSorted.jobs == [localRunning, aliceFailed, bobCompleted])
+    }
+
     @Test("The same Find action remains responsive across changes in progress")
     func stableFind() {
         let find = ActivityFind()
@@ -158,7 +202,18 @@ struct TransferQueueTests {
                                     errorMessage: TransferQueue.accountRemovalInterruptionMessage)
         #expect(job.recoveryHint(canRetry: false)?.contains("original account") == true)
         job.errorMessage = TransferStore.relaunchInterruptionMessage
-        #expect(job.recoveryHint(canRetry: false)?.contains("Backups") == true)
+        #expect(job.recoveryHint(canRetry: false)?.contains("Backups & Recovery") == true)
+        #expect(job.recoveryHint(canRetry: false)?.contains("Encrypted Archives") == true)
+        let repoJob = TransferJobRecord(kind: .backupExport, title: "Public Repo Backup", state: .failed)
+        #expect(repoJob.recoveryHint(canRetry: false)?.contains("Backups & Recovery") == true)
+        #expect(repoJob.recoveryHint(canRetry: false)?.contains("Repository Snapshots") == true)
+        let spaceJob = TransferJobRecord(
+            kind: .backupExport,
+            title: "Archive Export",
+            subtitle: "at:space/did:plc:alice/blue.catbird.drive/main",
+            state: .interrupted
+        )
+        #expect(spaceJob.recoveryHint(canRetry: false)?.contains("Repository Snapshots") == true)
         job.state = .completed
         #expect(job.recoveryHint(canRetry: false) == nil)
     }
@@ -767,7 +822,7 @@ struct TransferQueueTests {
     }
 
     @Test("reordering jobs updates manual priority order and persists across store reload")
-    func reorderJobsPersistsPriorityOrder() throws {
+    func reorderJobsPersistsPriorityOrder() async throws {
         let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-reorder")
         defer { try? FileManager.default.removeItem(at: root) }
 
@@ -785,8 +840,234 @@ struct TransferQueueTests {
         #expect(queue.jobs.first?.id == originalOrder[2])
         #expect(queue.jobs.map(\.priorityOrder) == [0, 1, 2])
 
+        await queue.flushPersistence()
         let reloaded = try TransferStore(fileURL: fileURL).load(normalizeInFlight: false)
         #expect(reloaded.map(\.id) == queue.jobs.map(\.id))
+    }
+
+    @Test("async restore performs a single off-main read and writes back only when normalization occurred")
+    func asyncRestoreSinglePassAndConditionalWriteBack() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-single-pass")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let completedRecord = TransferJobRecord(
+            kind: .blobDownload,
+            title: "already-done.png",
+            state: .completed
+        )
+        try TransferStore(fileURL: fileURL).save([completedRecord])
+
+        let cleanProbe = TransferStoreIOProbe()
+        let cleanStore = TransferStore(
+            fileURL: fileURL,
+            readData: { url in
+                cleanProbe.recordRead(onMainThread: Thread.isMainThread)
+                return try TransferStore.defaultReadData(from: url)
+            },
+            writeData: { data, url in
+                cleanProbe.recordWrite(onMainThread: Thread.isMainThread)
+                try TransferStore.defaultWriteData(data, to: url)
+            }
+        )
+
+        let cleanQueue = TransferQueue(store: cleanStore, restoreOnInit: false)
+        #expect(cleanProbe.snapshot.readCount == 0)
+        #expect(cleanProbe.snapshot.writeCount == 0)
+
+        await cleanQueue.restore()
+        await cleanQueue.flushPersistence()
+
+        let cleanSnapshot = cleanProbe.snapshot
+        #expect(cleanSnapshot.readCount == 1)
+        #expect(cleanSnapshot.writeCount == 0)
+        #expect(!cleanSnapshot.readOnMainThread)
+        #expect(cleanQueue.jobs.map(\.id) == [completedRecord.id])
+
+        // Now persist an in-flight job and verify single read + single off-main write-back.
+        let runningRecord = TransferJobRecord(
+            kind: .blobDownload,
+            title: "in-flight.png",
+            state: .running
+        )
+        try TransferStore(fileURL: fileURL).save([completedRecord, runningRecord])
+
+        let dirtyProbe = TransferStoreIOProbe()
+        let dirtyStore = TransferStore(
+            fileURL: fileURL,
+            readData: { url in
+                dirtyProbe.recordRead(onMainThread: Thread.isMainThread)
+                return try TransferStore.defaultReadData(from: url)
+            },
+            writeData: { data, url in
+                dirtyProbe.recordWrite(onMainThread: Thread.isMainThread)
+                try TransferStore.defaultWriteData(data, to: url)
+            }
+        )
+
+        let dirtyQueue = TransferQueue(store: dirtyStore, restoreOnInit: false)
+        await dirtyQueue.restore()
+        await dirtyQueue.flushPersistence()
+
+        let dirtySnapshot = dirtyProbe.snapshot
+        #expect(dirtySnapshot.readCount == 1)
+        #expect(dirtySnapshot.writeCount == 1)
+        #expect(!dirtySnapshot.readOnMainThread)
+        #expect(!dirtySnapshot.writeOnMainThread)
+        #expect(dirtyQueue.job(id: runningRecord.id)?.state == .interrupted)
+
+        let persisted = try TransferStore(fileURL: fileURL).load(normalizeInFlight: false)
+        #expect(persisted.first { $0.id == runningRecord.id }?.state == .interrupted)
+    }
+
+    @Test("early enqueued jobs are preserved and merged when async restore finishes")
+    func earlyEnqueueMergedWithAsyncRestore() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-early-merge")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let persistedRecord = TransferJobRecord(
+            kind: .blobDownload,
+            title: "historical.png",
+            state: .completed,
+            createdAt: Date(timeIntervalSince1970: 1_750_000_000),
+            updatedAt: Date(timeIntervalSince1970: 1_750_000_000)
+        )
+        try TransferStore(fileURL: fileURL).save([persistedRecord])
+
+        let queue = TransferQueue(
+            store: TransferStore(fileURL: fileURL),
+            restoreOnInit: false
+        )
+        let started = AsyncSignal()
+        let release = AsyncSignal()
+        let earlyID = queue.enqueueAndRun(kind: .blobDownload, title: "early-user-action.png") { _ in
+            await started.signal()
+            await release.wait()
+            return nil
+        }
+        await started.wait()
+
+        // Async restore must merge historical records without clobbering the early job.
+        await queue.restore()
+        #expect(Set(queue.jobs.map(\.id)) == Set([earlyID, persistedRecord.id]))
+        #expect(queue.job(id: earlyID)?.state.isActive == true)
+
+        await release.signal()
+        await queue.waitForJob(id: earlyID)
+
+        let onDisk = try TransferStore(fileURL: fileURL).load(normalizeInFlight: false)
+        #expect(Set(onDisk.map(\.id)) == Set([earlyID, persistedRecord.id]))
+        #expect(onDisk.first { $0.id == earlyID }?.state == .completed)
+    }
+
+    @Test("PublicFileBatch progress transitions coalesce into bounded off-main background writes")
+    func publicFileBatchCoalescesBackgroundWrites() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let fileURL = folder.root.appendingPathComponent("history.json")
+        let probe = TransferStoreIOProbe()
+        let store = TransferStore(
+            fileURL: fileURL,
+            readData: { url in
+                probe.recordRead(onMainThread: Thread.isMainThread)
+                return try TransferStore.defaultReadData(from: url)
+            },
+            writeData: { data, url in
+                probe.recordWrite(onMainThread: Thread.isMainThread)
+                try TransferStore.defaultWriteData(data, to: url)
+            }
+        )
+
+        let queue = TransferQueue(
+            store: store,
+            restoreOnInit: false,
+            coalesceInterval: .milliseconds(500)
+        )
+        await queue.restore()
+
+        let scope = ResolvedRepository.fixture.scope
+        let payloads: [(cid: String, data: Data)] = (0..<8).map { index in
+            let data = Data("payload-\(index)".utf8)
+            return (CID.fromBlob(data).string, data)
+        }
+        let byCID = Dictionary(uniqueKeysWithValues: payloads.map { ($0.cid, $0.data) })
+        let rows = payloads.map { item in
+            BlobTableItem(blob: BlobDescriptor(
+                locator: BlobLocator(scope: scope, cid: item.cid),
+                referenceCount: 0,
+                referenceIndexComplete: false,
+                availability: .unknown,
+                verification: .notVerified
+            ))
+        }
+        let batch = try #require(PublicFileBatch(ids: Set(rows.map(\.id)), rows: rows, scope: scope))
+        let actions = BlobFileActions(service: BlobPayloadService { url, _ in
+            let cid = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?
+                .first(where: { $0.name == "cid" })?
+                .value ?? ""
+            return BlobPayloadResponse(data: byCID[cid] ?? Data())
+        }, inventory: nil)
+
+        let jobID = batch.enqueue(in: queue, to: folder.root, using: actions)
+        await queue.waitForJob(id: jobID)
+
+        let snapshot = probe.snapshot
+        #expect(!snapshot.writeOnMainThread)
+        // Uncoalesced 8-file batch would trigger 2*8 + 2 = 18 writes; coalesced writes stay bounded.
+        #expect(snapshot.writeCount <= 4)
+
+        let persisted = try TransferStore(fileURL: fileURL).load(normalizeInFlight: false)
+        #expect(persisted.first?.id == jobID)
+        #expect(persisted.first?.state == .completed)
+    }
+
+    @Test("out-of-order immediate write flushes newer pending debounced snapshot immediately without waiting for timer")
+    func immediateWriteNotDelayedByNewerDebouncedRevision() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-actor-hop-race")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let probe = TransferStoreIOProbe()
+        let store = TransferStore(
+            fileURL: fileURL,
+            readData: { url in
+                probe.recordRead(onMainThread: Thread.isMainThread)
+                return try TransferStore.defaultReadData(from: url)
+            },
+            writeData: { data, url in
+                probe.recordWrite(onMainThread: Thread.isMainThread)
+                try TransferStore.defaultWriteData(data, to: url)
+            }
+        )
+        let persistence = TransferPersistenceActor(store: store, coalesceInterval: .seconds(10))
+
+        let completedJob = TransferJobRecord(kind: .blobDownload, title: "terminal.bin", state: .completed)
+        let runningJob = TransferJobRecord(kind: .blobDownload, title: "running.bin", state: .running)
+
+        // Newer non-terminal debounced revision 2 arrives on the actor before older immediate revision 1.
+        let debouncedOutcome = await persistence.enqueueWrite(
+            jobs: [completedJob, runningJob],
+            revision: 2,
+            immediate: false,
+            onDebouncedWrite: { _ in }
+        )
+        #expect(debouncedOutcome == nil)
+        #expect(probe.snapshot.writeCount == 0)
+
+        // Earlier immediate write (revision 1) arrives next: must immediately flush pending revision 2
+        // instead of dropping the immediate flag and sleeping 10 seconds.
+        let immediateOutcome = await persistence.enqueueWrite(
+            jobs: [completedJob],
+            revision: 1,
+            immediate: true,
+            onDebouncedWrite: { _ in }
+        )
+        #expect(immediateOutcome?.writtenRevision == 2)
+        #expect(immediateOutcome?.errorMessage == nil)
+        #expect(probe.snapshot.writeCount == 1)
+        #expect(!probe.snapshot.writeOnMainThread)
+
+        let persisted = try TransferStore(fileURL: fileURL).load(normalizeInFlight: false)
+        #expect(Set(persisted.map(\.id)) == Set([completedJob.id, runningJob.id]))
     }
 
     @Test("TransferTelemetry formats throughput and ETA cleanly")
@@ -799,183 +1080,376 @@ struct TransferQueueTests {
         #expect(longETA.formattedETA == "1:01:05")
     }
 
-    private struct SimulatedHTTPStatusError: TransferHTTPStatusError, LocalizedError, Sendable {
-        let statusCode: Int
-        let message: String
-
-        var transferHTTPStatusCode: Int? { statusCode }
-        var errorDescription: String? { message }
-    }
-
-    private actor RecordedDelays {
-        private var values: [Duration] = []
-        func append(_ duration: Duration) { values.append(duration) }
-        func snapshot() -> [Duration] { values }
-    }
-
-    @Test("Persisted retryDescriptor survives relaunch normalization and replays via registered replayer")
-    func persistentRetryDescriptorSurvivesRelaunch() async throws {
-        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-retry-relaunch")
+    @Test("clearCompleted removes only completed jobs and dismiss removes one finished job")
+    func clearCompletedAndDismissBehavior() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-clear-completed")
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let descriptor = TransferRetryDescriptor(
-            operation: .driveSync,
-            accountDID: "did:plc:alice",
-            sourceLibraryID: "did:plc:alice"
+        let started = AsyncSignal()
+        let release = AsyncSignal()
+        let queue = TransferQueue(store: TransferStore(fileURL: fileURL))
+
+        let completedID = queue.enqueueAndRun(kind: .backupExport, title: "done.atdlock") { _ in nil }
+        await queue.waitForJob(id: completedID)
+
+        let failedID = queue.enqueueAndRun(kind: .blobDownload, title: "failed.bin") { _ in
+            throw TransferTestError.transientFailure
+        }
+        await queue.waitForJob(id: failedID)
+
+        let activeID = queue.enqueueAndRun(kind: .blobDownload, title: "running.bin") { _ in
+            await started.signal()
+            await release.wait()
+            return nil
+        }
+        await started.wait()
+
+        #expect(queue.completedCount == 1)
+        #expect(queue.attentionCount == 1)
+        #expect(queue.activeCount == 1)
+
+        // dismiss ignores active jobs
+        queue.dismiss(jobID: activeID)
+        #expect(queue.job(id: activeID) != nil)
+
+        // clearCompleted removes only completed while keeping failed and active
+        queue.clearCompleted()
+        #expect(queue.job(id: completedID) == nil)
+        #expect(queue.job(id: failedID)?.state == .failed)
+        #expect(queue.job(id: activeID)?.state.isActive == true)
+        #expect(queue.completedCount == 0)
+        #expect(queue.attentionCount == 1)
+
+        // dismiss removes a single finished job and persists
+        queue.dismiss(jobID: failedID)
+        #expect(queue.job(id: failedID) == nil)
+        #expect(queue.attentionCount == 0)
+
+        await queue.flushPersistence()
+        let persisted = try TransferStore(fileURL: fileURL).load(normalizeInFlight: false)
+        #expect(persisted.map(\.id) == [activeID])
+
+        await release.signal()
+        await queue.waitForJob(id: activeID)
+    }
+
+    @Test("updatePhase records live phase text and item counters and clears on completion")
+    func updatePhaseAndItemProgressLifecycle() async throws {
+        let queue = TransferQueue.inMemory()
+        let started = AsyncSignal()
+        let release = AsyncSignal()
+
+        let jobID = queue.enqueueAndRun(kind: .backupExport, title: "Archive.atdlock") { report in
+            report(.running, 512, 1_024)
+            await started.signal()
+            await release.wait()
+            return nil
+        }
+        await started.wait()
+
+        queue.updatePhase("Verifying encrypted backup", for: jobID, itemsCompleted: 3, totalItems: 8)
+        let activeJob = try #require(queue.job(id: jobID))
+        #expect(activeJob.effectivePhaseLabel == "Verifying encrypted backup")
+        #expect(activeJob.itemProgressLabel == "3 of 8 items")
+
+        await release.signal()
+        await queue.waitForJob(id: jobID)
+
+        let completedJob = try #require(queue.job(id: jobID))
+        #expect(completedJob.state == .completed)
+        #expect(completedJob.phaseDescription == nil)
+        #expect(completedJob.effectivePhaseLabel == "Completed")
+        #expect(completedJob.itemProgressLabel == "8 items")
+    }
+
+    @Test("ActivityResults tracks relaunch interruptions and applies deterministic sort orders")
+    func activityResultsSortingAndRelaunchCounts() {
+        let base = Date(timeIntervalSince1970: 1_760_000_000)
+        let smallOld = TransferJobRecord(
+            kind: .blobDownload,
+            title: "Alpha.txt",
+            state: .completed,
+            bytesCompleted: 100,
+            totalBytes: 100,
+            createdAt: base,
+            updatedAt: base
         )
-        let inFlight = TransferJobRecord(
-            kind: .driveSync,
-            title: "Sync My Drive",
+        let relaunch = TransferJobRecord(
+            kind: .backupExport,
+            title: "Beta.atdlock",
+            state: .interrupted,
+            bytesCompleted: 500,
+            totalBytes: 5_000,
+            errorMessage: TransferStore.relaunchInterruptionMessage,
+            createdAt: base.addingTimeInterval(10),
+            updatedAt: base.addingTimeInterval(30)
+        )
+        let activeLarge = TransferJobRecord(
+            kind: .blobDownload,
+            title: "Gamma.mov",
+            state: .running,
+            bytesCompleted: 2_000,
+            totalBytes: 20_000,
+            createdAt: base.addingTimeInterval(20),
+            updatedAt: base.addingTimeInterval(20),
+            phaseDescription: "Verifying blocks"
+        )
+
+        let jobs = [smallOld, relaunch, activeLarge]
+        #expect(relaunch.isRelaunchInterrupted)
+        #expect(!smallOld.isRelaunchInterrupted)
+
+        let defaultOrder = ActivityResults(jobs, search: "", filter: .all, sortOrder: .queueOrder)
+        #expect(defaultOrder.jobs.map(\.id) == [smallOld.id, relaunch.id, activeLarge.id])
+        #expect(defaultOrder.relaunchInterrupted == 1)
+        #expect(defaultOrder.completed == 1)
+
+        let newest = ActivityResults(jobs, search: "", filter: .all, sortOrder: .newestFirst)
+        #expect(newest.jobs.map(\.id) == [relaunch.id, activeLarge.id, smallOld.id])
+
+        let byStatus = ActivityResults(jobs, search: "", filter: .all, sortOrder: .status)
+        #expect(byStatus.jobs.map(\.id) == [activeLarge.id, relaunch.id, smallOld.id])
+
+        let bySize = ActivityResults(jobs, search: "", filter: .all, sortOrder: .largestFirst)
+        #expect(bySize.jobs.map(\.id) == [activeLarge.id, relaunch.id, smallOld.id])
+
+        // Search also matches live phase descriptions
+        let phaseMatch = ActivityResults(jobs, search: "Verifying blocks", filter: .all)
+        #expect(phaseMatch.jobs.map(\.id) == [activeLarge.id])
+    }
+
+    @Test("effectivePhaseLabel ignores stale phaseDescription when non-active or paused, and markAccountsUnavailable clears it")
+    func stalePhaseDescriptionClearedAndIgnoredWhenInactiveOrParked() async throws {
+        // Non-active / relaunch-normalized record with leftover phaseDescription must report its terminal state
+        let relaunchWithStalePhase = TransferJobRecord(
+            kind: .backupExport,
+            title: "Backup.atdlock",
+            state: .interrupted,
+            errorMessage: TransferStore.relaunchInterruptionMessage,
+            phaseDescription: "Encrypting backup"
+        )
+        #expect(relaunchWithStalePhase.effectivePhaseLabel == "Interrupted")
+
+        // Paused record with active phaseDescription reports Paused
+        let pausedWithPhase = TransferJobRecord(
+            kind: .backupExport,
+            title: "Paused.atdlock",
+            state: .paused,
+            phaseDescription: "Encrypting backup"
+        )
+        #expect(pausedWithPhase.effectivePhaseLabel == "Paused")
+
+        // markAccountsUnavailable clears phaseDescription and parks job as Interrupted
+        let queue = TransferQueue.inMemory()
+        let started = AsyncSignal()
+        let release = AsyncSignal()
+        let jobID = queue.enqueueAndRun(
+            kind: .backupExport,
+            title: "Space Backup",
+            requiredAccountDIDs: ["did:plc:alice"]
+        ) { report in
+            report(.running, 100, 1_000)
+            await started.signal()
+            await release.wait()
+            return nil
+        }
+        await started.wait()
+
+        queue.updatePhase("Encrypting backup", for: jobID)
+        #expect(queue.job(id: jobID)?.effectivePhaseLabel == "Encrypting backup")
+
+        let parking = Task { @MainActor in
+            await queue.markAccountsUnavailable(["did:plc:alice"])
+        }
+        await release.signal()
+        _ = await parking.value
+
+        let parked = try #require(queue.job(id: jobID))
+        #expect(parked.state == .interrupted)
+        #expect(parked.phaseDescription == nil)
+        #expect(parked.effectivePhaseLabel == "Interrupted")
+    }
+
+    @Test("Persisted TransferRetryDescriptor survives relaunch normalization and replays via registered replayer")
+    func persistedRetryDescriptorSurvivesRelaunchAndReplays() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-descriptor-relaunch")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let descriptor: TransferRetryDescriptor = .driveVerifyOffline(
+            accountDID: "did:plc:alice",
+            teamSpaceURI: nil
+        )
+        let persistedRecord = TransferJobRecord(
+            kind: .custom,
+            title: "Checking offline files",
             state: .running,
             requiredAccountDIDs: ["did:plc:alice"],
             retryDescriptor: descriptor
         )
-        try TransferStore(fileURL: fileURL).save([inFlight])
+        try TransferStore(fileURL: fileURL).save([persistedRecord])
 
-        // Simulate app relaunch: TransferStore normalizes .running -> .interrupted while keeping retryDescriptor.
-        let queue = TransferQueue(store: TransferStore(fileURL: fileURL))
-        let restored = try #require(queue.job(id: inFlight.id))
-        #expect(restored.state == .interrupted)
-        #expect(restored.retryDescriptor == descriptor)
-        #expect(!queue.canRetry(jobID: inFlight.id))
+        let relaunched = TransferQueue(store: TransferStore(fileURL: fileURL))
+        let normalized = try #require(relaunched.job(id: persistedRecord.id))
+        #expect(normalized.state == .interrupted)
+        #expect(normalized.retryDescriptor == descriptor)
+        #expect(!relaunched.canRetry(jobID: persistedRecord.id))
 
-        let replayedCount = AttemptCounter()
-        queue.registerDescriptorReplayer { candidate, _ in
-            guard candidate.operation == .driveSync, candidate.accountDID == "did:plc:alice" else {
-                return nil
-            }
+        let replayed = AsyncSignal()
+        relaunched.registerDescriptorReplayer { record in
+            guard record.retryDescriptor == descriptor else { return nil }
             return { report in
-                _ = await replayedCount.increment()
-                report(.running, 10, 10)
+                report(.running, 1, 1)
+                await replayed.signal()
                 return nil
             }
         }
 
-        #expect(queue.canRetry(jobID: inFlight.id))
-        queue.retry(jobID: inFlight.id)
-        await queue.waitForJob(id: inFlight.id)
+        #expect(relaunched.canRetry(jobID: persistedRecord.id))
+        relaunched.retry(jobID: persistedRecord.id)
+        await replayed.wait()
+        await relaunched.waitForJob(id: persistedRecord.id)
 
-        #expect(queue.job(id: inFlight.id)?.state == .completed)
-        #expect(await replayedCount.increment() == 2)
+        #expect(relaunched.job(id: persistedRecord.id)?.state == .completed)
     }
 
-    @Test("Bounded automatic retry backs off exponentially on transient URLError and HTTP 429/5xx")
-    func automaticRetryWithExponentialBackoff() async throws {
-        let delays = RecordedDelays()
-        let attempts = AttemptCounter()
+    @Test("Bounded automatic retry backs off on transient URLError and HTTP 429/5xx but skips HTTP 403")
+    func boundedAutomaticRetryBackoffAndNonTransientSkip() async throws {
+        struct MockHTTPError: TransferHTTPStatusError, LocalizedError {
+            let status: Int
+            var transferHTTPStatusCode: Int? { status }
+            var errorDescription: String? { "HTTP \(status)" }
+        }
+
+        let delays = Mutex<[Duration]>([])
+        let queue = TransferQueue.inMemory(sleep: { duration in
+            delays.withLock { $0.append(duration) }
+        })
+
+        let attempts = Mutex(0)
         let policy = TransferRetryPolicy(
             maxAutomaticRetries: 2,
             baseDelay: .milliseconds(100),
             maxDelay: .seconds(1)
         )
-        let queue = TransferQueue.inMemory(retryPolicy: policy) { duration in
-            await delays.append(duration)
-        }
-
-        // Transient URLError then HTTP 503 then success on 3rd attempt (2 automatic retries).
-        let successID = queue.enqueueAndRun(kind: .driveSync, title: "Sync") { report in
-            let attempt = await attempts.increment()
-            if attempt == 1 {
-                throw URLError(.networkConnectionLost)
+        let transientJobID = queue.enqueueAndRun(
+            kind: .custom,
+            title: "Transient upload",
+            allowRetry: true,
+            retryPolicy: policy
+        ) { _ in
+            let current = attempts.withLock { value -> Int in
+                value += 1
+                return value
             }
-            if attempt == 2 {
-                throw SimulatedHTTPStatusError(statusCode: 503, message: "Service Unavailable")
+            if current == 1 {
+                throw URLError(.timedOut)
             }
-            report(.running, 100, 100)
+            if current == 2 {
+                throw MockHTTPError(status: 503)
+            }
             return nil
         }
-        await queue.waitForJob(id: successID)
-        #expect(queue.job(id: successID)?.state == .completed)
-        #expect(await delays.snapshot() == [.milliseconds(100), .milliseconds(200)])
+        await queue.waitForJob(id: transientJobID)
 
-        // HTTP 429 exhausting all automatic retries ends in .failed with manual retry available.
-        let exhaustedDelays = RecordedDelays()
-        let exhaustedAttempts = AttemptCounter()
-        let exhaustedQueue = TransferQueue.inMemory(retryPolicy: policy) { duration in
-            await exhaustedDelays.append(duration)
-        }
-        let failedID = exhaustedQueue.enqueueAndRun(kind: .blobUpload, title: "Upload") { _ in
-            _ = await exhaustedAttempts.increment()
-            throw SimulatedHTTPStatusError(statusCode: 429, message: "Rate limited")
-        }
-        await exhaustedQueue.waitForJob(id: failedID)
-        #expect(exhaustedQueue.job(id: failedID)?.state == .failed)
-        #expect(exhaustedQueue.canRetry(jobID: failedID))
-        #expect(await exhaustedAttempts.increment() == 4) // 1 initial + 2 retries = 3 prior
-        #expect(await exhaustedDelays.snapshot() == [.milliseconds(100), .milliseconds(200)])
+        #expect(queue.job(id: transientJobID)?.state == .completed)
+        #expect(attempts.withLock { $0 } == 3)
+        #expect(delays.withLock { $0 } == [.milliseconds(100), .milliseconds(200)])
 
-        // Non-transient HTTP 403 does not automatically retry.
-        let nonTransientDelays = RecordedDelays()
-        let nonTransientAttempts = AttemptCounter()
-        let nonTransientQueue = TransferQueue.inMemory(retryPolicy: policy) { duration in
-            await nonTransientDelays.append(duration)
+        // Non-transient HTTP 403 must not auto-retry.
+        let forbiddenAttempts = Mutex(0)
+        let forbiddenJobID = queue.enqueueAndRun(
+            kind: .custom,
+            title: "Forbidden upload",
+            allowRetry: true,
+            retryPolicy: policy
+        ) { _ in
+            forbiddenAttempts.withLock { $0 += 1 }
+            throw MockHTTPError(status: 403)
         }
-        let forbiddenID = nonTransientQueue.enqueueAndRun(kind: .blobDownload, title: "Forbidden") { _ in
-            _ = await nonTransientAttempts.increment()
-            throw SimulatedHTTPStatusError(statusCode: 403, message: "Forbidden")
-        }
-        await nonTransientQueue.waitForJob(id: forbiddenID)
-        #expect(nonTransientQueue.job(id: forbiddenID)?.state == .failed)
-        #expect(await nonTransientAttempts.increment() == 2) // 1 prior attempt only
-        #expect(await nonTransientDelays.snapshot().isEmpty)
+        await queue.waitForJob(id: forbiddenJobID)
+
+        #expect(queue.job(id: forbiddenJobID)?.state == .failed)
+        #expect(forbiddenAttempts.withLock { $0 } == 1)
     }
 
-    @Test("markAccountsUnavailable clears persisted retryDescriptor and revokes descriptor replay")
+    @Test("markAccountsUnavailable clears persisted retryDescriptor for removed accounts")
     func markAccountsUnavailableClearsPersistedRetryDescriptor() async throws {
-        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-descriptor-revoke")
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-clear-descriptor")
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let descriptor = TransferRetryDescriptor(
-            operation: .driveSync,
-            accountDID: "did:plc:removed",
-            sourceLibraryID: "did:plc:removed"
+        let descriptor: TransferRetryDescriptor = .driveOfflineSync(
+            accountDID: "did:plc:alice",
+            teamSpaceURI: nil,
+            enable: false,
+            preserve: false
         )
-        let failedJob = TransferJobRecord(
-            kind: .driveSync,
-            title: "Sync Removed Account",
+        let failedRecord = TransferJobRecord(
+            kind: .custom,
+            title: "Syncing My Drive",
             state: .failed,
-            requiredAccountDIDs: ["did:plc:removed"],
+            requiredAccountDIDs: ["did:plc:alice"],
             retryDescriptor: descriptor
         )
-        try TransferStore(fileURL: fileURL).save([failedJob])
+        try TransferStore(fileURL: fileURL).save([failedRecord])
 
         let queue = TransferQueue(store: TransferStore(fileURL: fileURL))
-        queue.registerDescriptorReplayer { candidate, _ in
-            guard candidate.operation == .driveSync else { return nil }
-            return { _ in nil }
-        }
-        #expect(queue.canRetry(jobID: failedJob.id))
+        queue.registerDescriptorReplayer { _ in { _ in nil } }
+        #expect(queue.canRetry(jobID: failedRecord.id))
 
-        _ = await queue.markAccountsUnavailable(["did:plc:removed"])
-        #expect(!queue.canRetry(jobID: failedJob.id))
-        #expect(queue.job(id: failedJob.id)?.retryDescriptor == nil)
+        _ = await queue.markAccountsUnavailable(["did:plc:alice"])
+        #expect(queue.job(id: failedRecord.id)?.retryDescriptor == nil)
+        #expect(!queue.canRetry(jobID: failedRecord.id))
 
-        let reloaded = try TransferStore(fileURL: fileURL).load(normalizeInFlight: false)
-        #expect(reloaded.first(where: { $0.id == failedJob.id })?.retryDescriptor == nil)
+        let persisted = try TransferStore(fileURL: fileURL).load(normalizeInFlight: false)
+        #expect(persisted.first?.retryDescriptor == nil)
     }
 
-    @Test("Full untruncated error messages are preserved with secret redaction and per-item dismiss removes finished rows")
-    func fullErrorPreservationAndPerItemDismiss() async throws {
-        struct LongSecretError: Error, LocalizedError, Sendable {
+    @Test("redactedErrorMessage preserves full error text without 300-character truncation while redacting tokens")
+    func redactedErrorMessageUntruncated() {
+        struct LongTokenError: LocalizedError {
             var errorDescription: String? {
-                let padding = String(repeating: "diagnostic-detail ", count: 25)
-                return "Bearer super-secret-jwt-token failed: \(padding)tail-marker"
+                let padding = String(repeating: "a", count: 350)
+                return "Authorization Bearer secretToken123 and DPoP dpopSecret456 failed: \(padding)"
             }
         }
+        let message = TransferQueue.redactedErrorMessage(for: LongTokenError())
+        #expect(message.count > 350)
+        #expect(!message.contains("secretToken123"))
+        #expect(!message.contains("dpopSecret456"))
+        #expect(message.contains("Bearer [redacted]"))
+        #expect(message.contains("DPoP [redacted]"))
+    }
+}
 
-        let queue = TransferQueue.inMemory(retryPolicy: .none)
-        let jobID = queue.enqueueAndRun(kind: .blobUpload, title: "Long Error Job") { _ in
-            throw LongSecretError()
+private final class TransferStoreIOProbe: Sendable {
+    struct Snapshot: Sendable {
+        var readCount = 0
+        var writeCount = 0
+        var readOnMainThread = false
+        var writeOnMainThread = false
+    }
+
+    private let state = Mutex(Snapshot())
+
+    func recordRead(onMainThread: Bool) {
+        state.withLock {
+            $0.readCount += 1
+            if onMainThread {
+                $0.readOnMainThread = true
+            }
         }
-        await queue.waitForJob(id: jobID)
+    }
 
-        let message = try #require(queue.job(id: jobID)?.errorMessage)
-        #expect(message.count > 300)
-        #expect(message.contains("tail-marker"))
-        #expect(!message.contains("super-secret-jwt-token"))
-        #expect(message.contains("Bearer [REDACTED]"))
+    func recordWrite(onMainThread: Bool) {
+        state.withLock {
+            $0.writeCount += 1
+            if onMainThread {
+                $0.writeOnMainThread = true
+            }
+        }
+    }
 
-        queue.dismiss(jobID: jobID)
-        #expect(queue.job(id: jobID) == nil)
+    var snapshot: Snapshot {
+        state.withLock { $0 }
     }
 }

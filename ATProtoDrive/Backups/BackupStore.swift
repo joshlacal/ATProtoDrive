@@ -107,7 +107,8 @@ public final class BackupStore {
             guard generation == reloadGeneration else { return }
             self.error = error.localizedDescription
             isLoading = false
-            backupStoreLogger.error("Failed to reload backups: \(error.localizedDescription, privacy: .public)")
+            let errorSummary = error.redactedLogSummary
+            backupStoreLogger.error("Failed to reload backups: \(errorSummary, privacy: .public)")
         }
     }
 
@@ -169,12 +170,13 @@ public final class BackupStore {
                 issues: []
             )
             backupStoreLogger.info(
-                "Created public backup \(summary.packageURL.lastPathComponent, privacy: .public) (\(summary.manifest.recordCount, privacy: .public) records)"
+                "Created public backup \(summary.packageURL.lastPathComponent, privacy: .private(mask: .hash)) (\(summary.manifest.recordCount, privacy: .public) records)"
             )
             return summary
         } catch {
             self.error = error.localizedDescription
-            backupStoreLogger.error("Public backup failed: \(error.localizedDescription, privacy: .public)")
+            let errorSummary = error.redactedLogSummary
+            backupStoreLogger.error("Public backup failed: \(errorSummary, privacy: .public)")
             throw error
         }
     }
@@ -209,12 +211,13 @@ public final class BackupStore {
                 issues: []
             )
             backupStoreLogger.info(
-                "Created space backup \(summary.packageURL.lastPathComponent, privacy: .public) (\(summary.manifest.recordCount, privacy: .public) records)"
+                "Created space backup \(summary.packageURL.lastPathComponent, privacy: .private(mask: .hash)) (\(summary.manifest.recordCount, privacy: .public) records)"
             )
             return summary
         } catch {
             self.error = error.localizedDescription
-            backupStoreLogger.error("Space backup failed: \(error.localizedDescription, privacy: .public)")
+            let errorSummary = error.redactedLogSummary
+            backupStoreLogger.error("Space backup failed: \(errorSummary, privacy: .public)")
             throw error
         }
     }
@@ -390,7 +393,8 @@ public final class BackupStore {
     public func exportSelectedRecords(
         _ records: [BackupRecordEntry],
         from package: BackupPackageSummary,
-        to destinationURL: URL
+        to destinationURL: URL,
+        precomputedBlobsByCID: [String: [BackupReferencedBlob]] = [:]
     ) async throws -> BackupSelectiveExportSummary {
         let service = self.service
         let packageURL = package.packageURL
@@ -398,7 +402,8 @@ public final class BackupStore {
             try service.exportSelectedRecords(
                 records,
                 from: packageURL,
-                to: destinationURL
+                to: destinationURL,
+                precomputedBlobsByCID: precomputedBlobsByCID
             )
         }
     }
@@ -407,7 +412,8 @@ public final class BackupStore {
     @discardableResult
     public func exportSelectedRecordsToFolder(
         _ records: [BackupRecordEntry],
-        from package: BackupPackageSummary
+        from package: BackupPackageSummary,
+        precomputedBlobsByCID: [String: [BackupReferencedBlob]] = [:]
     ) async throws -> BackupSelectiveExportSummary? {
         guard !records.isEmpty else {
             throw BackupError.exportFailed("Select at least one record to export.")
@@ -423,7 +429,12 @@ public final class BackupStore {
         guard savePanel.runModal() == .OK, let targetURL = savePanel.url else {
             return nil
         }
-        return try await exportSelectedRecords(records, from: package, to: targetURL)
+        return try await exportSelectedRecords(
+            records,
+            from: package,
+            to: targetURL,
+            precomputedBlobsByCID: precomputedBlobsByCID
+        )
     }
 
     /// Creates an AppKit `NSFilePromiseProvider` for Finder drag-out of selected records.

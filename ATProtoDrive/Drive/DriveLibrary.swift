@@ -153,8 +153,8 @@ extension TransferQueue {
     /// Registers a persistent Drive descriptor replayer backed by `DriveLibrary` and `AccountStore`.
     @MainActor
     func registerDriveDescriptorReplayer(library: DriveLibrary, accountStore: AccountStore) {
-        registerDescriptorReplayer { [weak library, weak accountStore] _, descriptor in
-            guard let library, let accountStore else { return nil }
+        registerDescriptorReplayer { [weak library, weak accountStore] record in
+            guard let library, let accountStore, let descriptor = record.retryDescriptor else { return nil }
             return DriveTransferReplayer.operation(
                 for: descriptor,
                 library: library,

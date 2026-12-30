@@ -98,6 +98,31 @@ public enum TransferState: String, Codable, Hashable, Sendable, CaseIterable {
             "exclamationmark.triangle.fill"
         }
     }
+
+    public var phaseDescription: String {
+        switch self {
+        case .queued:
+            "Waiting in queue"
+        case .discovering:
+            "Scanning items"
+        case .waitingForPermission:
+            "Waiting for permission"
+        case .running:
+            "Transferring"
+        case .paused:
+            "Paused"
+        case .verifying:
+            "Verifying integrity"
+        case .completed:
+            "Completed"
+        case .interrupted:
+            "Interrupted"
+        case .cancelled:
+            "Cancelled"
+        case .failed:
+            "Failed"
+        }
+    }
 }
 
 /// High-level category of a durable transfer job.
@@ -290,6 +315,9 @@ public struct TransferJobRecord: Identifiable, Hashable, Codable, Sendable {
     public let createdAt: Date
     public var updatedAt: Date
     public var priorityOrder: Int?
+    public var phaseDescription: String?
+    public var itemsCompleted: Int?
+    public var totalItems: Int?
     public var retryDescriptor: TransferRetryDescriptor?
 
     public init(
@@ -306,6 +334,9 @@ public struct TransferJobRecord: Identifiable, Hashable, Codable, Sendable {
         createdAt: Date = Date(),
         updatedAt: Date = Date(),
         priorityOrder: Int? = nil,
+        phaseDescription: String? = nil,
+        itemsCompleted: Int? = nil,
+        totalItems: Int? = nil,
         retryDescriptor: TransferRetryDescriptor? = nil
     ) {
         self.id = id
@@ -321,6 +352,9 @@ public struct TransferJobRecord: Identifiable, Hashable, Codable, Sendable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.priorityOrder = priorityOrder
+        self.phaseDescription = phaseDescription
+        self.itemsCompleted = itemsCompleted
+        self.totalItems = totalItems
         self.retryDescriptor = retryDescriptor
     }
 
@@ -331,6 +365,40 @@ public struct TransferJobRecord: Identifiable, Hashable, Codable, Sendable {
 
     public var destinationURL: URL? {
         destinationPath.map { URL(fileURLWithPath: $0) }
+    }
+
+    public var effectivePhaseLabel: String {
+        if state.isActive && state != .paused, let phaseDescription {
+            let trimmed = phaseDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return state.displayLabel
+    }
+
+    public var itemProgressLabel: String? {
+        if let totalItems, totalItems > 0 {
+            let completed = min(max(0, itemsCompleted ?? 0), totalItems)
+            let unit = totalItems == 1 ? "item" : "items"
+            if state == .completed {
+                return "\(totalItems) \(unit)"
+            }
+            return "\(completed) of \(totalItems) \(unit)"
+        }
+        if let itemsCompleted, itemsCompleted > 0 {
+            let unit = itemsCompleted == 1 ? "item" : "items"
+            return "\(itemsCompleted) \(unit)"
+        }
+        return nil
+    }
+
+    public var isRelaunchInterrupted: Bool {
+        state == .interrupted && errorMessage == TransferStore.relaunchInterruptionMessage
+    }
+
+    public var isAccountRemovalInterrupted: Bool {
+        state == .interrupted && errorMessage == TransferQueue.accountRemovalInterruptionMessage
     }
 }
 

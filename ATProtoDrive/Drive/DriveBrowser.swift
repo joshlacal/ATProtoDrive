@@ -1,4 +1,5 @@
 import AppKit
+import FileProvider
 import Foundation
 import Observation
 import UniformTypeIdentifiers
@@ -248,6 +249,30 @@ struct DriveInlineRename: Equatable {
     let surface: DriveInlineRenameSurface
 }
 
+enum DriveErrorScope: Equatable, Sendable {
+    case workspace
+    case studio(saveFailure: Bool = false)
+    case quickPreview
+    case sheet
+}
+
+enum DrivePreviewState: Equatable, Sendable {
+    case idle
+    case loading(itemID: UUID?, bytesCompleted: Int64, totalBytes: Int64?)
+    case ready(URL)
+    case failed(String)
+
+    var isLoading: Bool {
+        if case .loading = self { return true }
+        return false
+    }
+
+    var readyURL: URL? {
+        if case .ready(let url) = self { return url }
+        return nil
+    }
+}
+
 struct DriveActiveTransfer: Identifiable, Equatable {
     let id: UUID
     let jobID: UUID?
@@ -272,12 +297,16 @@ struct DriveClipboardPayload: Codable, Equatable, Sendable {
 
 enum PendingStageTransition: Equatable {
     case close
+    case revertDraft
     case edit(DriveItem)
     case quickLook(DriveItem)
+    case openInlinePreview(DriveItem)
     case newTextDocument
     case railSelect(DriveItem)
     case railOpen(DriveItem)
     case railSpace(DriveItem)
+    case navigate(folder: UUID?, section: DriveSection, selecting: UUID?)
+    case lockVault
     case sessionNavigation(BrowserSession.NavigationTransition)
 }
 
@@ -285,6 +314,15 @@ enum PendingStageTransition: Equatable {
 final class DriveBrowser {
     let windowID = UUID()
     let thumbnails = DriveThumbnails()
+    /// Remote folders do not download full file payloads for thumbnails until
+    /// the user explicitly chooses to fetch previews.
+    var fetchRemoteThumbnails = false {
+        didSet {
+            if !fetchRemoteThumbnails && oldValue {
+                Task { await thumbnails.clear() }
+            }
+        }
+    }
     private let source: any DriveStorage
     private let replica: DriveReplica?
     private(set) var offlineStatus: DriveReplica.Status?
@@ -292,12 +330,30 @@ final class DriveBrowser {
     private(set) var catalogLevelOfflineConflict = false
     var offlineConflict: Bool { !offlineConflicts.isEmpty || catalogLevelOfflineConflict }
     var hasOfflineConflicts: Bool { offlineConflict }
-    var comparison: DriveComparisonMode?
+    var comparison: DriveComparisonMode? {
+        didSet {
+            sheetProblem = nil
+        }
+    }
     var remoteStorage: any DriveStorage { source }
     @ObservationIgnored private var syncAfterWrite = false
     var storage: any DriveStorage {
         if let replica, offlineStatus != nil { return replica }
         return source
+    }
+    var hasLocalContent: Bool {
+        storage is DiskDriveStorage || offlineStatus != nil
+    }
+    var isRemoteOnlyStorage: Bool {
+        !hasLocalContent
+    }
+    var allowsAutomaticThumbnails: Bool {
+        !vaultLocked && (!isRemoteOnlyStorage || fetchRemoteThumbnails)
+    }
+
+    func thumbnailImage(for item: DriveItem) async throws -> CGImage? {
+        guard allowsAutomaticThumbnails, DriveThumbnails.supports(item) else { return nil }
+        return try await thumbnails.image(item, from: storage)
     }
     let library: DriveLibrary
     let account: AccountStore.Account?
@@ -308,9 +364,20 @@ final class DriveBrowser {
     /// A drive in the format before storage v3, which can still be encrypted in place.
     private let locksRoot: URL
     private let syncStateRoot: URL
+    private let vaultKeyStore: any DriveVaultKeyStore
     var spaceStorage: SpaceDriveStorage? { source as? SpaceDriveStorage }
     var teamStorage: TeamDriveStorage? { source as? TeamDriveStorage }
     var libraryKey: String? { teamDrive.map { TeamDriveMetadata.replicaKey(for: $0.spaceURI) } ?? account?.id }
+    /// Canonical identity for distinguishing same-drive moves from cross-drive copies across windows.
+    var driveIdentity: String {
+        if readOnly {
+            return "readonly:\(windowID.uuidString)"
+        }
+        if let libraryKey {
+            return libraryKey
+        }
+        return "local:\(library.disk.root.standardizedFileURL.path)"
+    }
     private var newerItems = 0
     /// The server has an older copy than this Mac has seen.
     private(set) var rolledBack = false
@@ -322,7 +389,23 @@ final class DriveBrowser {
     var onTeamLocalChange: (@MainActor (_ spaceURI: String) -> Void)?
     var onTeamVaultUnlocked: (@MainActor (_ spaceURI: String) -> Void)?
     var onTeamVaultLocked: (@MainActor (_ spaceURI: String) async -> Void)?
+    var isFinderMounted: (@MainActor () -> Bool)?
+    var onUnmountFromFinder: (@MainActor () async throws -> Void)?
     var onOpenFolder: (@MainActor (_ folder: DriveItem) -> Void)?
+
+    var isMountedInFinder: Bool {
+        if let isFinderMounted {
+            return isFinderMounted()
+        }
+        let config = DriveSharedConfigStore(root: syncStateRoot).loadConfig()
+        if let teamURI = teamDrive?.spaceURI {
+            return config.enabledTeamDrives.contains { $0.spaceURI == teamURI }
+        }
+        if let accountID = account?.id {
+            return config.enabledAccountDIDs.contains(accountID)
+        }
+        return false
+    }
     var onSessionNavigation: (@MainActor (_ transition: BrowserSession.NavigationTransition) -> Void)?
     private(set) var visible: [DriveItem] = []
     private(set) var catalogIndex = DriveCatalogIndex.empty
@@ -428,9 +511,44 @@ final class DriveBrowser {
             modalBusy = newValue
         }
     }
-    var problem: String?
+    var workspaceProblem: String?
+    var studioProblem: String?
+    private(set) var studioSaveFailed = false
+    var previewProblem: String?
+    var sheetProblem: String?
+    var problem: String? {
+        get {
+            if dialog != nil || comparison != nil {
+                return sheetProblem ?? studioProblem ?? previewProblem ?? workspaceProblem
+            }
+            return workspaceProblem ?? studioProblem ?? previewProblem ?? sheetProblem
+        }
+        set {
+            if let newValue {
+                if dialog != nil || comparison != nil {
+                    sheetProblem = newValue
+                } else if stage?.draft != nil {
+                    studioProblem = newValue
+                } else if stage?.isQuickPreview == true {
+                    previewProblem = newValue
+                } else {
+                    workspaceProblem = newValue
+                }
+            } else {
+                workspaceProblem = nil
+                studioProblem = nil
+                studioSaveFailed = false
+                previewProblem = nil
+                sheetProblem = nil
+            }
+        }
+    }
     var notice: String?
-    var dialog: DriveDialog?
+    var dialog: DriveDialog? {
+        didSet {
+            sheetProblem = nil
+        }
+    }
     var deletion: DriveDeletion?
     var activeLens: DriveWorkspaceLens?
     var isShowingStorageLens: Bool {
@@ -449,8 +567,32 @@ final class DriveBrowser {
     private(set) var usage: DriveUsage?
     private(set) var isMeasuringUsage = false
     @ObservationIgnored private var usageTask: Task<Void, Never>?
-    var stage: DriveWorkspaceStage?
+    var stage: DriveWorkspaceStage? {
+        didSet {
+            guard oldValue != stage else { return }
+            switch stage {
+            case .document:
+                studioProblem = nil
+                studioSaveFailed = false
+                if case .quickPreview = oldValue {
+                    previewProblem = nil
+                }
+            case .quickPreview:
+                previewProblem = nil
+                if case .document = oldValue {
+                    studioProblem = nil
+                    studioSaveFailed = false
+                }
+            case nil:
+                studioProblem = nil
+                studioSaveFailed = false
+                previewProblem = nil
+            }
+        }
+    }
     var pendingStageTransition: PendingStageTransition?
+    @ObservationIgnored private var pendingLockDiscardingPendingEdits = false
+    @ObservationIgnored var onConfirmNavigate: (@MainActor (UUID?, DriveSection, UUID?) -> Void)?
     var popOutPreview: URL? {
         didSet {
             if popOutPreview == nil, let popOutPreviewDirectory {
@@ -459,25 +601,37 @@ final class DriveBrowser {
             }
         }
     }
+    var popOutPreviewItems: [URL] = []
     private(set) var popOutPreviewDirectory: URL?
     var movePopoverPresented = false
+    var previewState: DrivePreviewState = .idle
+    var isPreparingPreview: Bool { previewState.isLoading }
     var preview: URL?
     private(set) var previewDirectory: URL?
+    private struct CachedPreview {
+        let versionID: UUID
+        let file: URL
+        let directory: URL
+    }
+    private static let maxCachedPreviews = 24
+    private static let maxLocalPopOutPrewarmItems = 20
+    private static let maxLocalPopOutItemBytes: Int64 = 16 * 1024 * 1024
 
     // Track A: Non-blocking read tasks (previews, Document Studio reads, backup selection prep)
-    private(set) var isPreparingPreview = false
     private(set) var isReadingDocument = false
     private(set) var isPreparingBackup = false
     private var activeReadLabel: String? {
         if isReadingDocument { return "Reading document" }
         if isPreparingBackup { return "Preparing selected files" }
-        if isPreparingPreview { return "Preparing preview" }
         return nil
     }
     @ObservationIgnored private var pendingPreview: (item: DriveItem, request: UUID)?
+    @ObservationIgnored private var previewRequestID: UUID?
     @ObservationIgnored private var previewRead: Task<URL, Error>?
     @ObservationIgnored private var previewTask: Task<Void, Never>?
     @ObservationIgnored private var previewGeneration: UInt64 = 0
+    @ObservationIgnored private var cachedPreviews: [UUID: CachedPreview] = [:]
+    @ObservationIgnored private var cachedPreviewOrder: [UUID] = []
     @ObservationIgnored private var documentReadTask: Task<Void, Never>?
     @ObservationIgnored private var documentReadGeneration: UInt64 = 0
     @ObservationIgnored private var backupPrepTask: Task<Void, Never>?
@@ -524,7 +678,7 @@ final class DriveBrowser {
     @ObservationIgnored private nonisolated(unsafe) var vaultLockObserver: (any NSObjectProtocol)?
 
     private var vaultSpaceURI: String? {
-        guard !readOnly else { return nil }
+        guard !readOnly || teamDrive != nil else { return nil }
         if let uri = cloud?.spaceURI, !uri.isEmpty {
             return uri
         }
@@ -538,7 +692,7 @@ final class DriveBrowser {
     }
 
     private var isCloudVault: Bool {
-        !readOnly && (account != nil || teamDrive != nil || cloud != nil)
+        (!readOnly || teamDrive != nil) && (account != nil || teamDrive != nil || cloud != nil)
     }
 
     private static func buildIndex(for catalog: DriveCatalog) async -> DriveCatalogIndex {
@@ -691,6 +845,15 @@ final class DriveBrowser {
     var selected: DriveItem? { selection.count == 1 ? selection.first.flatMap { catalog.items[$0] } : nil }
     var canAdd: Bool { !readOnly && query.section == .files && query.term.isEmpty && loaded && !hasModalOperation }
     var canMutateActiveItems: Bool { !readOnly && query.section != .trash && loaded && !hasModalOperation }
+    var dropState: DriveDropState {
+        DriveDropState(
+            readOnly: readOnly,
+            section: query.section,
+            searchTerm: query.term,
+            loaded: loaded,
+            isBusy: hasModalOperation
+        )
+    }
     var progress: TransferJobRecord? { (job ?? activeTransferEntries.first?.jobID).flatMap { queue.job(id: $0) } }
     var waitingLabel: String? { library.waits(account?.id).map { "Waiting for your server until \(DriveError.time($0))" } }
     var busyLabel: String? { busy.map { waitingLabel ?? $0 } }
@@ -752,11 +915,48 @@ final class DriveBrowser {
             : "The latest versions of \(names) are no longer on the server or on this Mac, so they could not be kept."
     }
 
+    func recordError(_ message: String, in scope: DriveErrorScope) {
+        switch scope {
+        case .workspace:
+            workspaceProblem = message
+        case .studio(let saveFailure):
+            studioProblem = message
+            studioSaveFailed = saveFailure
+        case .quickPreview:
+            previewProblem = message
+        case .sheet:
+            sheetProblem = message
+        }
+    }
+
+    func clearError(for scope: DriveErrorScope) {
+        switch scope {
+        case .workspace:
+            workspaceProblem = nil
+        case .studio:
+            studioProblem = nil
+            studioSaveFailed = false
+        case .quickPreview:
+            previewProblem = nil
+        case .sheet:
+            sheetProblem = nil
+        }
+    }
+
+    private func hasError(in scope: DriveErrorScope) -> Bool {
+        switch scope {
+        case .workspace: workspaceProblem != nil
+        case .studio: studioProblem != nil
+        case .quickPreview: previewProblem != nil
+        case .sheet: sheetProblem != nil
+        }
+    }
+
     func dismissDropped() async {
         do {
             try await replica?.acknowledgeDropped()
             dropped = []
-        } catch { problem = Self.describe(error) }
+        } catch { recordError(Self.describe(error), in: .workspace) }
     }
 
     var selectedAreStarred: Bool { selection.allSatisfy { catalog.items[$0]?.starred == true } }
@@ -767,7 +967,7 @@ final class DriveBrowser {
 
     func beginInlineRename(_ item: DriveItem, surface: DriveInlineRenameSurface) {
         guard canInlineRename(item) else { return }
-        problem = nil
+        clearError(for: .workspace)
         if selection != [item.id] {
             selection = [item.id]
         }
@@ -794,10 +994,10 @@ final class DriveBrowser {
             rename(item.id, to: proposedName)
             return true
         case .occupied(let suggestion):
-            problem = "An item named “\(proposedName)” already exists in this folder. Try “\(suggestion)”."
+            recordError("An item named “\(proposedName)” already exists in this folder. Try “\(suggestion)”.", in: .workspace)
             return false
         case .invalid(let reason):
-            problem = reason
+            recordError(reason, in: .workspace)
             return false
         }
     }
@@ -805,7 +1005,8 @@ final class DriveBrowser {
     init(storage: any DriveStorage, library: DriveLibrary, account: AccountStore.Account? = nil,
          queue: TransferQueue, readOnly: Bool = false, teamDrive: TeamDriveMetadata? = nil,
          locksRoot: URL = DriveSharedContainer.locksRootURL(),
-         syncStateRoot: URL = DriveSharedContainer.syncStateRootURL()) {
+         syncStateRoot: URL = DriveSharedContainer.syncStateRootURL(),
+         vaultKeyStore: any DriveVaultKeyStore = KeychainDriveVaultKeyStore()) {
         self.source = storage
         self.teamDrive = teamDrive
         if readOnly {
@@ -822,6 +1023,7 @@ final class DriveBrowser {
         self.isEncrypted = teamDrive != nil
         self.locksRoot = locksRoot
         self.syncStateRoot = syncStateRoot
+        self.vaultKeyStore = vaultKeyStore
         if let targetSpaceURI = self.vaultSpaceURI {
             self.vaultLockObserver = NotificationCenter.default.addObserver(
                 forName: SpaceVaultLockRegistry.vaultDidLockNotification,
@@ -871,6 +1073,17 @@ final class DriveBrowser {
     }
 
     func navigate(to folder: UUID?, section: DriveSection, selecting id: UUID? = nil) {
+        if stage?.isDirty == true {
+            pendingStageTransition = .navigate(folder: folder, section: section, selecting: id)
+            return
+        }
+        performNavigate(to: folder, section: section, selecting: id)
+    }
+
+    private func performNavigate(to folder: UUID?, section: DriveSection, selecting id: UUID? = nil) {
+        if query.folder != folder || query.section != section {
+            closeStage()
+        }
         cancelPendingQuery()
         syncSearchText(to: "")
         dismissResult()
@@ -902,24 +1115,24 @@ final class DriveBrowser {
         let generation = library.token(libraryKey)
         let token = UUID()
         loadingID = token
-        problem = nil
+        clearError(for: .workspace)
         do {
             if let space = spaceStorage, !readOnly {
                 try space.requireLocallyUnlocked()
-            } else if let teamDrive, !readOnly {
-                try KeychainDriveVaultKeyStore().requireNotLocked(for: teamDrive.spaceURI)
+            } else if let teamDrive {
+                try vaultKeyStore.requireNotLocked(for: teamDrive.spaceURI)
             } else if let account, !readOnly {
                 let spaceURI = try SpaceDriveStorage.personalSpaceURI(forAccountDID: account.id)
-                try KeychainDriveVaultKeyStore().requireNotLocked(for: spaceURI)
+                try vaultKeyStore.requireNotLocked(for: spaceURI)
             }
             let snapshot = try await replica?.snapshot()
             let latest: DriveCatalog
             if let snapshot {
                 latest = snapshot.catalog
-                if let cloud, !readOnly { isEncrypted = (try? await cloud.isEncrypted()) ?? isEncrypted }
+                if let cloud, !readOnly || teamDrive != nil { isEncrypted = (try? await cloud.isEncrypted()) ?? isEncrypted }
             } else {
                 latest = try await source.load()
-                if let cloud, !readOnly { isEncrypted = (try? await cloud.isEncrypted()) ?? (teamDrive != nil) }
+                if let cloud, !readOnly || teamDrive != nil { isEncrypted = (try? await cloud.isEncrypted()) ?? (teamDrive != nil) }
                 await countNewerItems()
             }
             let builtIndex = await Self.buildIndex(for: latest)
@@ -958,7 +1171,7 @@ final class DriveBrowser {
             } else if error as? DriveError == .rolledBack, canRepair {
                 rolledBack = true
             } else {
-                problem = Self.describe(error)
+                recordError(Self.describe(error), in: .workspace)
             }
             if isCloud {
                 setCatalog(DriveCatalog(), index: .empty)
@@ -981,7 +1194,8 @@ final class DriveBrowser {
     func planRepair(openComparison: Bool = false) {
         guard canRepair, rolledBack, let drive = source as? DriveV3Storage else { return }
         let replica = replica
-        run("Checking the server’s copy") {
+        let scope: DriveErrorScope = (dialog != nil || comparison != nil) ? .sheet : .workspace
+        run("Checking the server’s copy", scope: scope) {
             do {
                 let plan = try await drive.planRepair(from: replica)
                 self.repairPlan = plan
@@ -1015,14 +1229,14 @@ final class DriveBrowser {
             do {
                 plan = try basePlan.selecting(selectedIDs)
             } catch {
-                problem = Self.describe(error)
+                recordError(Self.describe(error), in: .sheet)
                 return
             }
         } else {
             plan = basePlan
         }
         let replica = replica, title = "Repairing My Drive"
-        run(title) {
+        run(title, scope: .sheet) {
             // After a failure too, what is left is for a sync or a new check to find.
             defer { self.finishRepair() }
             _ = try await self.queue.driveOperation(title, accounts: self.account.map { [$0.id] } ?? [], onStart: { self.job = $0 }) { report in
@@ -1069,7 +1283,7 @@ final class DriveBrowser {
     }
 
     func unlockVault(recoveryCode: String) {
-        guard let cloud, !readOnly else { return }
+        guard let cloud, !readOnly || teamDrive != nil else { return }
         let label = teamDrive != nil ? "Unlocking Team Drive" : "Unlocking My Drive"
         run(label) {
             try await cloud.unlock(with: recoveryCode)
@@ -1085,7 +1299,8 @@ final class DriveBrowser {
 
     func upgradeToEncrypted(recoveryCode: String) {
         guard let space = spaceStorage, let owner = account?.id, !readOnly, loaded else { return }
-        run("Encrypting My Drive") {
+        let scope: DriveErrorScope = (dialog != nil || comparison != nil) ? .sheet : .workspace
+        run("Encrypting My Drive", scope: scope) {
             let updated = try await self.queue.driveOperation("Encrypting My Drive", accounts: [owner], onStart: { self.job = $0 }) { report in
                 try await space.upgradeToEncrypted(recoveryCode: recoveryCode, progress: report)
             }
@@ -1115,9 +1330,22 @@ final class DriveBrowser {
 
     @discardableResult
     func lockVaultLocally(discardingPendingEdits: Bool = false) async -> Bool {
-        guard let cloud, !readOnly, !hasModalOperation else { return false }
+        guard cloud != nil, !readOnly || teamDrive != nil, !hasModalOperation else { return false }
+        if stage?.isDirty == true {
+            pendingLockDiscardingPendingEdits = discardingPendingEdits
+            pendingStageTransition = .lockVault
+            if dialog != nil { dialog = nil }
+            return false
+        }
+        return await performLockVaultLocally(discardingPendingEdits: discardingPendingEdits)
+    }
+
+    @discardableResult
+    private func performLockVaultLocally(discardingPendingEdits: Bool = false) async -> Bool {
+        guard let cloud, !readOnly || teamDrive != nil, !hasModalOperation else { return false }
+        let errorScope: DriveErrorScope = dialog != nil ? .sheet : .workspace
         if !discardingPendingEdits, await hasPendingOfflineEdits() {
-            problem = DriveError.pendingChanges.localizedDescription
+            recordError(DriveError.pendingChanges.localizedDescription, in: errorScope)
             return false
         }
 
@@ -1129,11 +1357,11 @@ final class DriveBrowser {
 
         loadingID = UUID()
         modalBusy = teamDrive != nil ? "Locking Team Drive" : "Locking My Drive"
-        problem = nil
+        clearError(for: errorScope)
         notice = nil
         defer { modalBusy = nil }
 
-        invalidateQuickLook()
+        clearPreview()
 
         let owner = account?.id
         let teamSpaceURI = teamDrive?.spaceURI
@@ -1188,7 +1416,7 @@ final class DriveBrowser {
             }
             return true
         } catch {
-            problem = Self.describe(error)
+            recordError(Self.describe(error), in: errorScope)
             return false
         }
     }
@@ -1202,6 +1430,7 @@ final class DriveBrowser {
         cancel()
         task = nil
         job = nil
+        cancelPreview()
         mutationRunner?.cancel()
         mutationRunner = nil
         pendingMutations.removeAll()
@@ -1215,9 +1444,6 @@ final class DriveBrowser {
         documentReadTask = nil
         backupPrepTask = nil
         activeTransferEntries.removeAll()
-        isPreparingPreview = false
-        pendingPreview = nil
-        previewRead = nil
         expectedUndoRevision = nil
         undoManager?.removeAllActions(withTarget: self)
 
@@ -1239,7 +1465,12 @@ final class DriveBrowser {
         setupRequired = false
         rolledBack = false
         repairPlan = nil
-        problem = nil
+        pendingStageTransition = nil
+        pendingLockDiscardingPendingEdits = false
+        clearError(for: .workspace)
+        clearError(for: .studio(saveFailure: false))
+        clearError(for: .quickPreview)
+        clearError(for: .sheet)
         notice = nil
         closeLens()
         closeStage()
@@ -1258,6 +1489,7 @@ final class DriveBrowser {
     /// Exclusive lifecycle/modal track (vault unlock/lock, setup, repair, encryption upgrade, share).
     func run(
         _ label: String,
+        scope: DriveErrorScope = .workspace,
         retainingResult: Bool = false,
         afterSuccess: (@MainActor () -> Void)? = nil,
         _ operation: @escaping @MainActor () async throws -> Void
@@ -1266,7 +1498,7 @@ final class DriveBrowser {
         loadingID = UUID()
         modalBusy = label
         if !retainingResult { dismissResult() }
-        problem = nil
+        clearError(for: scope)
         notice = nil
         task = Task {
             var succeeded = false
@@ -1282,7 +1514,7 @@ final class DriveBrowser {
                 if error as? DriveError == .vaultLocked, isCloudVault {
                     handleVaultLocked()
                 } else {
-                    if error as? DriveError == .rolledBack, canRepair { rolledBack = true } else { problem = Self.describe(error) }
+                    if error as? DriveError == .rolledBack, canRepair { rolledBack = true } else { recordError(Self.describe(error), in: scope) }
                     await showWhatWasSaved()
                 }
             }
@@ -1293,7 +1525,7 @@ final class DriveBrowser {
                 afterSuccess()
             }
             if !hasModalOperation {
-                if !loaded && !setupRequired && !vaultLocked && !rolledBack && problem == nil { await load() }
+                if !loaded && !setupRequired && !vaultLocked && !rolledBack && !hasError(in: scope) { await load() }
                 else if syncAfterWrite {
                     syncAfterWrite = false
                     if !catalogLevelOfflineConflict && !Task.isCancelled && !vaultLocked { sync() }
@@ -1306,6 +1538,7 @@ final class DriveBrowser {
 
     private func enqueueMutation(
         _ label: String,
+        scope: DriveErrorScope = .workspace,
         affectedIDs: Set<UUID> = [],
         catalogWide: Bool = false,
         retainingResult: Bool = false,
@@ -1314,7 +1547,7 @@ final class DriveBrowser {
     ) {
         guard !hasModalOperation else { return }
         if !retainingResult { dismissResult() }
-        problem = nil
+        clearError(for: scope)
         notice = nil
         let work = PendingCatalogMutation(
             label: label,
@@ -1339,7 +1572,7 @@ final class DriveBrowser {
                     if error as? DriveError == .rolledBack, self.canRepair {
                         self.rolledBack = true
                     } else {
-                        self.problem = Self.describe(error)
+                        self.recordError(Self.describe(error), in: scope)
                     }
                     await self.showWhatWasSaved()
                 }
@@ -1397,12 +1630,13 @@ final class DriveBrowser {
 
     func runTransfer(
         _ label: String,
+        scope: DriveErrorScope = .workspace,
         retainingResult: Bool = false,
         _ operation: @escaping @MainActor (_ trackJob: @escaping @MainActor (UUID) -> Void) async throws -> Void
     ) {
         guard !hasModalOperation else { return }
         if !retainingResult { dismissResult() }
-        problem = nil
+        clearError(for: scope)
         notice = nil
         let transferID = UUID()
         activeTransferEntries.append(ActiveTransferEntry(id: transferID, title: label, jobID: nil, task: nil))
@@ -1427,7 +1661,7 @@ final class DriveBrowser {
                     if error as? DriveError == .rolledBack, self.canRepair {
                         self.rolledBack = true
                     } else {
-                        self.problem = Self.describe(error)
+                        self.recordError(Self.describe(error), in: scope)
                     }
                     await self.showWhatWasSaved()
                 }
@@ -1484,11 +1718,14 @@ final class DriveBrowser {
     func cancelPreview() {
         previewGeneration &+= 1
         pendingPreview = nil
+        previewRequestID = nil
         previewRead?.cancel()
         previewRead = nil
         previewTask?.cancel()
         previewTask = nil
-        isPreparingPreview = false
+        if previewState.isLoading {
+            previewState = .idle
+        }
     }
 
     /// A storage v3 drive saves in steps, so work that failed or was cancelled may be partly done.
@@ -1521,32 +1758,38 @@ final class DriveBrowser {
         cancelAllTransfers()
     }
 
+    static let genericFallbackDescription = "The operation could not be completed. Try again or check your local settings and connection."
+
     static func describe(_ error: any Error) -> String {
         if let error = error as? DriveImportError { return "\(error.progress) \(describe(error.reason))" }
         if let error = error as? DriveError { return error.localizedDescription }
         if let error = error as? DriveKeychainError { return error.localizedDescription }
+        if let error = error as? DriveSyncAuthError { return error.localizedDescription }
+        if let error = error as? NSFileProviderError { return error.localizedDescription }
         if let error = error as? CocoaError { return error.localizedDescription }
         if let error = error as? URLError { return error.localizedDescription }
+        if let error = error as? POSIXError { return error.localizedDescription }
         if let error = error as? BackupError { return error.localizedDescription }
         if let error = error as? SpaceAdminError { return error.localizedDescription }
 
-        let detail = ((error as? any LocalizedError)?.errorDescription ?? error.localizedDescription)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = detail.lowercased()
-        if lower.contains("atproto_kem") || lower.contains("kem key") || lower.contains("kem") {
-            return detail.isEmpty
-                ? "My Drive requires an #atproto_kem key in your account’s DID document."
-                : "My Drive requires an #atproto_kem key in your account’s DID document. (\(detail))"
+        if let localized = error as? any LocalizedError,
+           let rawDescription = localized.errorDescription {
+            let detail = rawDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !detail.isEmpty {
+                let lower = detail.lowercased()
+                if lower.contains("atproto_kem") || lower.contains("kem key") {
+                    return "My Drive requires an #atproto_kem key in your account’s DID document. (\(detail))"
+                }
+                if lower.contains("atproto_space_host") || lower.contains("space_host") || lower.contains("space host") {
+                    return "My Drive requires an #atproto_space_host service in your account’s DID document. (\(detail))"
+                }
+                if lower.contains("com.atproto.space.") || (lower.contains("xrpcnotsupported") && lower.contains("space")) {
+                    return "\(DriveError.unsupportedServer.localizedDescription) (\(detail))"
+                }
+                return detail
+            }
         }
-        if lower.contains("atproto_space_host") || lower.contains("space_host") || lower.contains("space host") {
-            return detail.isEmpty
-                ? "My Drive requires an #atproto_space_host service in your account’s DID document."
-                : "My Drive requires an #atproto_space_host service in your account’s DID document. (\(detail))"
-        }
-        if !detail.isEmpty {
-            return "\(DriveError.unsupportedServer.localizedDescription) (\(detail))"
-        }
-        return DriveError.unsupportedServer.localizedDescription
+        return genericFallbackDescription
     }
 
     func apply(_ change: DriveChange, index: DriveCatalogIndex? = nil, reveal: (kind: ResultKind, start: UInt)? = nil) {
@@ -1577,10 +1820,21 @@ final class DriveBrowser {
         (account != nil || teamDrive != nil) && !readOnly
     }
 
+    /// True whenever the inline Labyrinth Vault lens is available, including read-only Team Shared Drives
+    /// so members can inspect vault metadata, verify their recovery code, and lock locally.
+    var supportsVaultLens: Bool {
+        supportsSyncAndVaultLenses || (teamDrive != nil && (isEncrypted || cloud != nil))
+    }
+
     func openLens(_ lens: DriveWorkspaceLens) {
         guard loaded else { return }
-        if (lens == .offlineSync || lens == .vault) && !supportsSyncAndVaultLenses {
-            return
+        switch lens {
+        case .storage:
+            break
+        case .offlineSync:
+            guard supportsSyncAndVaultLenses else { return }
+        case .vault:
+            guard supportsVaultLens else { return }
         }
         dialog = nil
         comparison = nil
@@ -1664,7 +1918,7 @@ final class DriveBrowser {
         let remote = source
         let snapshot = catalog
         togglingOfflineItemIDs.insert(item.id)
-        problem = nil
+        clearError(for: .workspace)
         Task {
             defer { self.togglingOfflineItemIDs.remove(item.id) }
             do {
@@ -1684,7 +1938,7 @@ final class DriveBrowser {
                 if error as? DriveError == .vaultLocked, self.isCloudVault {
                     self.handleVaultLocked()
                 } else if !self.vaultLocked {
-                    self.problem = Self.describe(error)
+                    self.recordError(Self.describe(error), in: .workspace)
                 }
             }
         }
@@ -1709,7 +1963,7 @@ final class DriveBrowser {
             } catch {
                 guard !Task.isCancelled else { return }
                 self.isMeasuringUsage = false
-                self.problem = Self.describe(error)
+                self.recordError(Self.describe(error), in: .workspace)
             }
         }
     }
@@ -1755,17 +2009,17 @@ final class DriveBrowser {
         let remote = source
         let owner = replica.ownerKey
         let involved = accounts
-        dialog = nil
-        let descriptor = TransferRetryDescriptor.driveVerifyOffline(
+        let retryDescriptor: TransferRetryDescriptor = .driveVerifyOffline(
             accountDID: account?.id,
             teamSpaceURI: teamDrive?.spaceURI
         )
+        dialog = nil
         runTransfer("Checking offline files") { trackJob in
             let count = try await self.queue.driveOperation(
                 "Checking offline files",
                 accounts: involved,
                 allowRetry: true,
-                retryDescriptor: descriptor,
+                retryDescriptor: retryDescriptor,
                 onStart: trackJob
             ) { report in
                 try await replica.verifyOfflineFiles(with: remote, owner: owner, progress: report)
@@ -1805,15 +2059,15 @@ final class DriveBrowser {
         let remote = source, local = library.disk
         let owner = replica.ownerKey
         let involved = accounts
-        let driveLabel = teamDrive?.displayTitle ?? "My Drive"
-        let title = enable ? "Downloading \(driveLabel)" : preserve ? "Preserving offline edits" : "Syncing \(driveLabel)"
-        dialog = nil
-        let descriptor = TransferRetryDescriptor.driveOfflineSync(
+        let retryDescriptor: TransferRetryDescriptor = .driveOfflineSync(
             accountDID: account?.id,
             teamSpaceURI: teamDrive?.spaceURI,
             enable: enable,
             preserve: preserve
         )
+        let driveLabel = teamDrive?.displayTitle ?? "My Drive"
+        let title = enable ? "Downloading \(driveLabel)" : preserve ? "Preserving offline edits" : "Syncing \(driveLabel)"
+        dialog = nil
         isSyncing = true
         runTransfer(title, retainingResult: !enable && !preserve) { trackJob in
             defer {
@@ -1825,7 +2079,7 @@ final class DriveBrowser {
                     title,
                     accounts: involved,
                     allowRetry: true,
-                    retryDescriptor: descriptor,
+                    retryDescriptor: retryDescriptor,
                     onStart: trackJob
                 ) { report in
                     if preserve {
@@ -1879,7 +2133,7 @@ final class DriveBrowser {
                 await self.showOfflineCopy()
                 if case DriveError.paused(let until) = error, !preserve { self.syncAgain(at: until) }
                 if self.offlineStatus != nil {
-                    self.problem = "Sync paused. The offline copy is still available. " + Self.describe(error)
+                    self.recordError("Sync paused. The offline copy is still available. " + Self.describe(error), in: .workspace)
                 } else { throw error }
             }
         }
@@ -1955,7 +2209,8 @@ final class DriveBrowser {
         let owner = replica.ownerKey
         let involved = accounts
         let remote = source
-        runTransfer(title, retainingResult: true) { trackJob in
+        let errorScope: DriveErrorScope = (dialog != nil || comparison != nil) ? .sheet : .workspace
+        runTransfer(title, scope: errorScope, retainingResult: true) { trackJob in
             let result = try await self.queue.driveOperation(title, accounts: involved, onStart: trackJob) { report in
                 try await replica.resolveConflicts(resolutions, with: remote, owner: owner, progress: report)
             }
@@ -2015,12 +2270,36 @@ final class DriveBrowser {
             throw error
         }
     }
-    func stopKeepingOffline() {
-        guard let replica, offlineStatus?.pending == false, offlineConflicts.isEmpty, !hasModalOperation else { return }
-        let key = libraryKey
+    private enum FinderMountGuardError: LocalizedError {
+        case stillMounted(driveLabel: String)
+
+        var errorDescription: String? {
+            switch self {
+            case .stillMounted(let driveLabel):
+                "\(driveLabel) is currently shown in Finder. Unmount it from Finder before removing the offline copy."
+            }
+        }
+    }
+
+    func stopKeepingOffline(unmountFromFinder: Bool = false) {
+        guard let replica, offlineStatus?.pending == false, offlineConflicts.isEmpty, !catalogLevelOfflineConflict, !hasModalOperation else { return }
         let driveLabel = teamDrive?.displayTitle ?? "My Drive"
+        if isMountedInFinder && !unmountFromFinder {
+            problem = FinderMountGuardError.stillMounted(driveLabel: driveLabel).localizedDescription
+            return
+        }
+        let key = libraryKey
         dialog = nil
         run("Removing offline copy") {
+            if self.isMountedInFinder {
+                guard unmountFromFinder, let unmount = self.onUnmountFromFinder else {
+                    throw FinderMountGuardError.stillMounted(driveLabel: driveLabel)
+                }
+                try await unmount()
+                if self.isMountedInFinder {
+                    throw FinderMountGuardError.stillMounted(driveLabel: driveLabel)
+                }
+            }
             try await replica.moveToTrash()
             self.offlineStatus = nil
             self.offlineConflicts = []
@@ -2048,7 +2327,7 @@ final class DriveBrowser {
             guard expectedUndoRevision == catalog.revision,
                   delta.canApply(reversing: reversing, onto: catalog) else {
                 expectedUndoRevision = nil
-                problem = DriveError.conflict.localizedDescription
+                recordError(DriveError.conflict.localizedDescription, in: .workspace)
                 return false
             }
         }
@@ -2104,7 +2383,7 @@ final class DriveBrowser {
             guard self.expectedUndoRevision == current.revision,
                   delta.canApply(reversing: reversing, onto: current) else {
                 self.resetUndoState()
-                self.problem = DriveError.conflict.localizedDescription
+                self.recordError(DriveError.conflict.localizedDescription, in: .workspace)
                 return
             }
             do {
@@ -2133,7 +2412,8 @@ final class DriveBrowser {
         guard !readOnly, loaded else { return }
         let target = storage, pending = reveal.map { ($0, interaction) }
         let previousSelection = selection
-        enqueueMutation(label, affectedIDs: affectedIDs, catalogWide: catalogWide) {
+        let errorScope: DriveErrorScope = (dialog != nil || comparison != nil) ? .sheet : .workspace
+        enqueueMutation(label, scope: errorScope, affectedIDs: affectedIDs, catalogWide: catalogWide) {
             let before = self.catalog
             var draft = before
             let selected = try change(&draft)
@@ -2206,8 +2486,7 @@ final class DriveBrowser {
     }
 
     func moveItems(_ ids: Set<UUID>, into destination: UUID?) {
-        guard canMutateActiveItems, !ids.isEmpty else { return }
-        if let destination, ids.contains(destination) { return }
+        guard canMutateActiveItems, DriveDropPolicy.canMoveItems(ids, into: destination, in: catalog) else { return }
         update("Moving files", affectedIDs: ids, undoActionName: "Move") { catalog in
             try catalog.move(ids, into: destination)
             return []
@@ -2249,7 +2528,7 @@ final class DriveBrowser {
         backupPrepGeneration &+= 1
         let generation = backupPrepGeneration
         isPreparingBackup = true
-        problem = nil
+        clearError(for: .workspace)
         backupPrepTask = Task { [weak self] in
             guard let self else { return }
             defer {
@@ -2270,7 +2549,7 @@ final class DriveBrowser {
             } catch {
                 guard self.backupPrepGeneration == generation else { return }
                 if !self.vaultLocked {
-                    self.problem = Self.describe(error)
+                    self.recordError(Self.describe(error), in: .workspace)
                 }
             }
         }
@@ -2374,7 +2653,7 @@ final class DriveBrowser {
         let snapshot = catalog, target = storage
         let pending = id == nil ? (ResultKind.added, interaction) : nil
         let label = id != nil ? "Uploading new version" : (account == nil ? "Importing files" : "Uploading files")
-        let descriptor = TransferRetryDescriptor.driveUpload(
+        let retryDescriptor: TransferRetryDescriptor = .driveUpload(
             accountDID: account?.id,
             teamSpaceURI: teamDrive?.spaceURI,
             sourcePaths: urls.map(\.path),
@@ -2387,7 +2666,7 @@ final class DriveBrowser {
                 label,
                 accounts: self.accounts,
                 allowRetry: true,
-                retryDescriptor: descriptor,
+                retryDescriptor: retryDescriptor,
                 onStart: trackJob
             ) { report in
                 try await DriveFiles.importItems(urls, into: folder, catalog: snapshot, storage: target, replacing: id, progress: report)
@@ -2409,7 +2688,7 @@ final class DriveBrowser {
     func compareFinderFiles(_ urls: [URL]) {
         guard canAdd, dialog == nil else { return }
         let folder = query.folder, snapshot = catalog, source = storage
-        let descriptor = TransferRetryDescriptor.driveFinderCompare(
+        let retryDescriptor: TransferRetryDescriptor = .driveFinderCompare(
             accountDID: account?.id,
             teamSpaceURI: teamDrive?.spaceURI,
             sourcePaths: urls.map(\.path),
@@ -2420,7 +2699,7 @@ final class DriveBrowser {
                 "Comparing Finder files",
                 accounts: self.accounts,
                 allowRetry: true,
-                retryDescriptor: descriptor,
+                retryDescriptor: retryDescriptor,
                 onStart: trackJob
             ) { report in
                 try await DriveFinderUpdate.compare(urls, into: folder, catalog: snapshot, storage: source, progress: report)
@@ -2433,7 +2712,8 @@ final class DriveBrowser {
     func applyFinderUpdate(_ plan: DriveFinderUpdate, selected: Set<UUID>) {
         guard canAdd, !selected.isEmpty else { return }
         let target = storage
-        runTransfer("Applying Finder changes") { trackJob in
+        let errorScope: DriveErrorScope = (dialog != nil || comparison != nil) ? .sheet : .workspace
+        runTransfer("Applying Finder changes", scope: errorScope) { trackJob in
             do {
                 let result = try await self.queue.driveOperation("Applying Finder changes", accounts: self.accounts,
                                                                  onStart: trackJob) { report in
@@ -2459,17 +2739,24 @@ final class DriveBrowser {
 
     private func openNewTextDocument() {
         guard canAdd, dialog == nil else { return }
-        problem = nil
+        clearError(for: .workspace)
+        clearError(for: .studio(saveFailure: false))
         invalidateQuickLook()
-        stage = .document(DriveTextDraft(item: nil, value: ""))
+        stage = .document(DriveTextDraft(item: nil, value: "", targetFolder: query.folder))
     }
 
     func saveTextCopy(_ text: String, name: String) {
-        guard !readOnly else { return }
-        let folder = query.folder, target = storage
+        guard !readOnly, !hasModalOperation else { return }
+        let folder: UUID?
+        if let draft = stage?.draft {
+            folder = draft.targetFolder
+        } else {
+            folder = query.folder
+        }
+        let target = storage
         let pending = (ResultKind.added, interaction)
         isSavingDocument = true
-        enqueueMutation("Saving a separate copy") {
+        enqueueMutation("Saving a separate copy", scope: .studio(saveFailure: true)) {
             defer { self.isSavingDocument = false }
             let latest = try await target.load()
             let parent = (try? latest.folder(folder))?.id
@@ -2489,10 +2776,16 @@ final class DriveBrowser {
 
     func saveText(_ text: String, name: String, id: UUID?, afterSuccess: (@MainActor () -> Void)? = nil) {
         guard !readOnly, !hasModalOperation else { return }
-        let folder = query.folder, target = storage
+        let folder: UUID?
+        if let draft = stage?.draft {
+            folder = draft.targetFolder
+        } else {
+            folder = query.folder
+        }
+        let target = storage
         let pending = id == nil ? (ResultKind.added, interaction) : nil
         isSavingDocument = true
-        enqueueMutation("Saving document", affectedIDs: id.map { [$0] } ?? [], afterSuccess: afterSuccess) {
+        enqueueMutation("Saving document", scope: .studio(saveFailure: id != nil), affectedIDs: id.map { [$0] } ?? [], afterSuccess: afterSuccess) {
             defer { self.isSavingDocument = false }
             let snapshot = self.catalog
             let change = try await DriveFiles.text(text, named: name, parent: folder, catalog: snapshot, storage: target, replacing: id)
@@ -2510,13 +2803,21 @@ final class DriveBrowser {
     }
 
     func edit(_ item: DriveItem) {
+        if stage?.isDirty == true {
+            pendingStageTransition = .edit(item)
+            return
+        }
+        performEdit(item)
+    }
+
+    func performEdit(_ item: DriveItem) {
         guard let version = item.current, !hasModalOperation else { return }
         invalidateQuickLook()
         documentReadTask?.cancel()
         documentReadGeneration &+= 1
         let generation = documentReadGeneration
         isReadingDocument = true
-        problem = nil
+        clearError(for: .workspace)
         let source = storage
         documentReadTask = Task { [weak self] in
             guard let self else { return }
@@ -2533,10 +2834,10 @@ final class DriveBrowser {
                 guard self.documentReadGeneration == generation else { return }
                 guard !self.vaultLocked else { throw DriveError.vaultLocked }
                 guard let content = String(data: data, encoding: .utf8) else {
-                    self.openInlinePreview(for: item)
+                    self.performOpenInlinePreview(for: item)
                     return
                 }
-                self.stage = .document(DriveTextDraft(item: item, value: content))
+                self.stage = .document(DriveTextDraft(item: item, value: content, targetFolder: item.parent))
             } catch is CancellationError {
                 return
             } catch {
@@ -2544,7 +2845,7 @@ final class DriveBrowser {
                 if error as? DriveError == .vaultLocked, self.isCloudVault {
                     self.handleVaultLocked()
                 } else if !self.vaultLocked {
-                    self.problem = Self.describe(error)
+                    self.recordError(Self.describe(error), in: .workspace)
                 }
             }
         }
@@ -2559,7 +2860,7 @@ final class DriveBrowser {
         } else {
             title = "Saving \(ids.count) items to Finder"
         }
-        let descriptor = TransferRetryDescriptor.driveExport(
+        let retryDescriptor: TransferRetryDescriptor = .driveExport(
             accountDID: account?.id,
             teamSpaceURI: teamDrive?.spaceURI,
             itemIDs: Array(ids),
@@ -2573,7 +2874,7 @@ final class DriveBrowser {
                 kind: .blobDownload,
                 recordDestination: true,
                 allowRetry: true,
-                retryDescriptor: descriptor,
+                retryDescriptor: retryDescriptor,
                 onStart: trackJob
             ) { report in
                 try await DriveFiles.export(snapshot.projection(of: ids), from: source, to: directory, progress: report)
@@ -2585,21 +2886,22 @@ final class DriveBrowser {
     func exportVersion(_ version: DriveVersion, of item: DriveItem, to directory: URL) {
         guard !readOnly, item.versions.contains(version), catalog.items[item.id] == item else { return }
         let source = storage
-        let descriptor = TransferRetryDescriptor.driveExport(
+        let errorScope: DriveErrorScope = (dialog != nil || comparison != nil) ? .sheet : .workspace
+        let retryDescriptor: TransferRetryDescriptor = .driveExport(
             accountDID: account?.id,
             teamSpaceURI: teamDrive?.spaceURI,
             itemIDs: [item.id],
             destinationDirectoryPath: directory.path,
             versionID: version.id
         )
-        runTransfer("Saving version") { trackJob in
+        runTransfer("Saving version", scope: errorScope) { trackJob in
             let url = try await self.queue.driveOperation(
                 "Save version to Finder",
                 accounts: self.accounts,
                 kind: .blobDownload,
                 recordDestination: true,
                 allowRetry: true,
-                retryDescriptor: descriptor,
+                retryDescriptor: retryDescriptor,
                 onStart: trackJob
             ) { report in
                 var snapshot = DriveCatalog()
@@ -2616,7 +2918,7 @@ final class DriveBrowser {
         guard !ids.isEmpty else { return }
         let involved = accounts.union(destination.map { [$0.id] } ?? [])
         let title = destination == nil ? "Copying to this Mac" : "Copying to My Drive"
-        let descriptor = TransferRetryDescriptor.driveCopy(
+        let retryDescriptor: TransferRetryDescriptor = .driveCopy(
             sourceAccountDID: account?.id,
             sourceTeamSpaceURI: teamDrive?.spaceURI,
             destinationAccountDID: destination?.id,
@@ -2627,7 +2929,7 @@ final class DriveBrowser {
                 title,
                 accounts: involved,
                 allowRetry: true,
-                retryDescriptor: descriptor,
+                retryDescriptor: retryDescriptor,
                 onStart: trackJob
             ) { report in
                 let target: any DriveStorage
@@ -2641,6 +2943,58 @@ final class DriveBrowser {
         }
     }
 
+    func copyItems(
+        _ ids: Set<UUID>,
+        from sourceSnapshot: DriveCatalog,
+        source: any DriveReadable,
+        sourceAccounts: Set<String> = [],
+        into folder: UUID?,
+        starCopied: Bool = false
+    ) {
+        guard canMutateActiveItems, !ids.isEmpty else { return }
+        let destinationSnapshot = catalog
+        let target = storage
+        let involved = accounts.union(sourceAccounts)
+        let pending = (ResultKind.added, interaction)
+        let title: String
+        if let teamDrive {
+            title = "Copying to \(teamDrive.displayTitle)"
+        } else if account != nil {
+            title = "Copying to My Drive"
+        } else {
+            title = "Copying to On My Mac"
+        }
+        runTransfer(title) { trackJob in
+            let subset = try sourceSnapshot.projection(of: ids, currentOnly: false)
+            var result = try await self.queue.driveOperation(title, accounts: involved, onStart: trackJob) { report in
+                try await DriveCopy.transfer(subset, from: source, to: target,
+                                             catalog: destinationSnapshot, parent: folder, progress: report)
+            }
+            if starCopied && !result.selection.isEmpty {
+                var starredCatalog = result.catalog
+                try starredCatalog.star(result.selection, value: true)
+                let saved = try await target.save(starredCatalog, replacing: result.catalog)
+                result = DriveChange(saved, result.selection)
+            }
+            let builtIndex = await Self.buildIndex(for: result.catalog)
+            self.expectedUndoRevision = nil
+            self.apply(result, index: builtIndex, reveal: pending)
+            guard self.hiddenResult == nil else { return }
+            self.notice = "Copied \(result.selection.count) \(result.selection.count == 1 ? "item" : "items")"
+        }
+    }
+
+    /// Centralized Quick Look eligibility guard excluding folders, trashed items,
+    /// and encrypted `.atdlock` backup archives.
+    func canQuickLook(_ item: DriveItem) -> Bool {
+        let allowed = isShowingStorageLens ? !catalogIndex.isTrashed(item) : query.section != .trash
+        return allowed
+            && !item.isFolder
+            && item.trashedAt == nil
+            && !catalogIndex.isTrashed(item)
+            && item.fileExtension != DriveArchive.fileExtension
+    }
+
     // MARK: - Guarded Stage Transitions
 
     func requestCloseStage() {
@@ -2648,6 +3002,15 @@ final class DriveBrowser {
             pendingStageTransition = .close
         } else {
             closeStage()
+        }
+    }
+
+    func requestRevertDraft() {
+        guard case .document = stage else { return }
+        if stage?.isDirty == true {
+            pendingStageTransition = .revertDraft
+        } else {
+            clearError(for: .studio(saveFailure: false))
         }
     }
 
@@ -2662,7 +3025,7 @@ final class DriveBrowser {
             return
         }
         selection = [item.id]
-        edit(item)
+        performEdit(item)
     }
 
     @discardableResult
@@ -2670,8 +3033,7 @@ final class DriveBrowser {
         if isShowingStorageLens {
             return quickLookPopOut(item)
         }
-        guard !item.isFolder, query.section != .trash, dialog == nil,
-              !hasModalOperation else { return false }
+        guard canQuickLook(item), dialog == nil, !hasModalOperation else { return false }
         if stage?.isDirty == true {
             pendingStageTransition = .quickLook(item)
             return true
@@ -2679,7 +3041,7 @@ final class DriveBrowser {
         if selection != [item.id] {
             selection = [item.id]
         }
-        return quickLook(item)
+        return performQuickLook(item)
     }
 
     func requestNewTextDocument() {
@@ -2719,14 +3081,19 @@ final class DriveBrowser {
     }
 
     func requestRailSpace(_ item: DriveItem) {
-        guard !item.isFolder, query.section != .trash, dialog == nil,
-              !hasModalOperation else { return }
+        guard query.section != .trash, dialog == nil, !hasModalOperation else { return }
+        if !item.isFolder && item.fileExtension == DriveArchive.fileExtension {
+            selection = [item.id]
+            dialog = .openBackup(item)
+            return
+        }
+        guard canQuickLook(item) else { return }
         if stage?.isDirty == true {
             pendingStageTransition = .railSpace(item)
             return
         }
         selection = [item.id]
-        quickLook(item)
+        _ = performQuickLook(item)
     }
 
     func requestSessionNavigation(_ transition: BrowserSession.NavigationTransition) -> Bool {
@@ -2737,35 +3104,48 @@ final class DriveBrowser {
 
     func cancelPendingStageTransition() {
         pendingStageTransition = nil
+        pendingLockDiscardingPendingEdits = false
     }
 
     func discardAndContinuePendingStageTransition() {
         guard let transition = pendingStageTransition else { return }
         pendingStageTransition = nil
-        performStageTransition(transition)
+        let discardLockEdits = pendingLockDiscardingPendingEdits
+        pendingLockDiscardingPendingEdits = false
+        performStageTransition(transition, discardingLockEdits: discardLockEdits)
     }
 
     func saveAndContinuePendingStageTransition() {
         guard !readOnly,
               case .document(let draft) = stage,
               draft.canSave,
-              let transition = pendingStageTransition else { return }
+              let transition = pendingStageTransition,
+              transition != .revertDraft else { return }
         pendingStageTransition = nil
+        let discardLockEdits = pendingLockDiscardingPendingEdits
+        pendingLockDiscardingPendingEdits = false
         saveText(draft.text, name: draft.filename, id: draft.item?.id) { [weak self] in
-            self?.performStageTransition(transition)
+            self?.performStageTransition(transition, discardingLockEdits: discardLockEdits)
         }
     }
 
-    private func performStageTransition(_ transition: PendingStageTransition) {
+    private func performStageTransition(_ transition: PendingStageTransition, discardingLockEdits: Bool = false) {
         switch transition {
         case .close:
             closeStage()
+        case .revertDraft:
+            if case .document(let draft) = stage {
+                draft.revert()
+            }
+            clearError(for: .studio(saveFailure: false))
         case .edit(let item):
             selection = [item.id]
-            edit(item)
+            performEdit(item)
         case .quickLook(let item):
             selection = [item.id]
-            quickLook(item)
+            _ = performQuickLook(item)
+        case .openInlinePreview(let item):
+            performOpenInlinePreview(for: item)
         case .newTextDocument:
             openNewTextDocument()
         case .railSelect(let item):
@@ -2774,7 +3154,17 @@ final class DriveBrowser {
             applyRailOpen(item)
         case .railSpace(let item):
             selection = [item.id]
-            quickLook(item)
+            _ = performQuickLook(item)
+        case .navigate(let folder, let section, let selecting):
+            closeStage()
+            if let onConfirmNavigate {
+                onConfirmNavigate(folder, section, selecting)
+            } else {
+                performNavigate(to: folder, section: section, selecting: selecting)
+            }
+        case .lockVault:
+            closeStage()
+            Task { _ = await self.performLockVaultLocally(discardingPendingEdits: discardingLockEdits) }
         case .sessionNavigation(let transition):
             closeStage()
             onSessionNavigation?(transition)
@@ -2784,16 +3174,16 @@ final class DriveBrowser {
     private func applyRailSelect(_ item: DriveItem) {
         selection = [item.id]
         if case .quickPreview = stage {
-            openInlinePreview(for: item)
+            performOpenInlinePreview(for: item)
         } else if case .document = stage {
             guard !item.isFolder else { return }
             if item.fileExtension == DriveArchive.fileExtension { return }
             if item.canEditText {
                 if stage?.itemID != item.id {
-                    edit(item)
+                    performEdit(item)
                 }
-            } else {
-                openInlinePreview(for: item)
+            } else if canQuickLook(item) {
+                performOpenInlinePreview(for: item)
             }
         }
     }
@@ -2805,16 +3195,17 @@ final class DriveBrowser {
             if let onOpenFolder {
                 onOpenFolder(item)
             } else {
-                navigate(to: item.id, section: .files)
+                performNavigate(to: item.id, section: .files, selecting: nil)
             }
         } else {
             selection = [item.id]
             if item.fileExtension == DriveArchive.fileExtension {
+                closeStage()
                 dialog = .openBackup(item)
             } else if item.canEditText {
-                edit(item)
+                performEdit(item)
             } else {
-                openInlinePreview(for: item)
+                performOpenInlinePreview(for: item)
             }
         }
     }
@@ -2826,11 +3217,24 @@ final class DriveBrowser {
         if isShowingStorageLens {
             return quickLookPopOut(item)
         }
-        guard !item.isFolder, selected == item, query.section != .trash, dialog == nil,
-              !hasModalOperation else { return false }
-        if preview != nil || pendingPreview != nil {
+        guard canQuickLook(item), selected == item, dialog == nil, !hasModalOperation else { return false }
+        if stage?.isDirty == true {
+            pendingStageTransition = .quickLook(item)
+            return true
+        }
+        return performQuickLook(item)
+    }
+
+    @discardableResult
+    private func performQuickLook(_ item: DriveItem) -> Bool {
+        if isShowingStorageLens {
+            return quickLookPopOut(item)
+        }
+        guard canQuickLook(item), selected == item, dialog == nil, !hasModalOperation else { return false }
+        if preview != nil || pendingPreview != nil || previewState.isLoading {
             invalidateQuickLook()
             if stage?.isQuickPreview == true { stage = nil }
+            clearPreview()
             return true
         }
         return startInlinePreview(for: item)
@@ -2840,30 +3244,52 @@ final class DriveBrowser {
     /// (`popOutPreview`) without mutating `stage` or the inline `preview`.
     @discardableResult
     func quickLookPopOut(_ item: DriveItem) -> Bool {
-        guard !item.isFolder, !catalogIndex.isTrashed(item), dialog == nil, !hasModalOperation else { return false }
+        guard canQuickLook(item), dialog == nil, !hasModalOperation else { return false }
         if let version = item.current, version.size > DriveFormat.maximumQuickLookBytes {
-            problem = DriveError.previewTooLarge.localizedDescription
+            let message = DriveError.previewTooLarge.localizedDescription
+            previewState = .failed(message)
+            recordError(message, in: .workspace)
             return false
         }
         clearPopOutPreview()
         cancelPreview()
         previewGeneration &+= 1
         let generation = previewGeneration
-        isPreparingPreview = true
-        problem = nil
-        previewTask = Task { [weak self] in
+        let request = UUID()
+        previewRequestID = request
+        previewState = .loading(itemID: item.id, bytesCompleted: 0, totalBytes: item.current?.size)
+        clearError(for: .workspace)
+        previewTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
                 if self.previewGeneration == generation {
-                    self.isPreparingPreview = false
+                    if self.previewRequestID == request {
+                        self.previewRequestID = nil
+                    }
                     self.previewTask = nil
+                    if self.previewState.isLoading {
+                        self.previewState = .idle
+                    }
                 }
             }
             guard self.previewGeneration == generation else { return }
             do {
-                let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-popout-preview-\(UUID().uuidString)")
+                let directory = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("ATD-popout-preview-\(UUID().uuidString)")
                 let snapshot = self.catalog, source = self.storage
-                let read = Task {
+                let onProgress: DriveProgress = { [weak self] completed, total in
+                    Task { @MainActor in
+                        guard let self,
+                              self.previewGeneration == generation,
+                              self.previewRequestID == request else { return }
+                        self.previewState = .loading(
+                            itemID: item.id,
+                            bytesCompleted: completed,
+                            totalBytes: total
+                        )
+                    }
+                }
+                let read = Task<URL, Error> {
                     try Task.checkCancellation()
                     let subset = try snapshot.projection(of: [item.id])
                     if subset.byteCount > DriveFormat.maximumQuickLookBytes {
@@ -2875,7 +3301,8 @@ final class DriveBrowser {
                         subset,
                         from: source,
                         to: directory,
-                        maximumExpandedBytes: DriveFormat.maximumQuickLookBytes
+                        maximumExpandedBytes: DriveFormat.maximumQuickLookBytes,
+                        progress: onProgress
                     )
                 }
                 self.previewRead = read
@@ -2887,12 +3314,14 @@ final class DriveBrowser {
                     if self.popOutPreviewDirectory != directory { try? FileManager.default.removeItem(at: directory) }
                 }
                 try Task.checkCancellation()
-                guard self.previewGeneration == generation else { return }
+                guard self.previewGeneration == generation, self.previewRequestID == request else { return }
                 guard !self.vaultLocked else { throw DriveError.vaultLocked }
                 guard self.isShowingStorageLens, self.dialog == nil else { return }
                 let file = try result.get()
                 self.popOutPreviewDirectory = directory
+                self.popOutPreviewItems = [file]
                 self.popOutPreview = file
+                self.previewState = .ready(file)
             } catch is CancellationError {
                 return
             } catch {
@@ -2900,7 +3329,9 @@ final class DriveBrowser {
                 if error as? DriveError == .vaultLocked, self.isCloudVault {
                     self.handleVaultLocked()
                 } else if !self.vaultLocked {
-                    self.problem = Self.describe(error)
+                    let message = Self.describe(error)
+                    self.previewState = .failed(message)
+                    self.recordError(message, in: .workspace)
                 }
             }
         }
@@ -2911,103 +3342,255 @@ final class DriveBrowser {
     func openInlinePreview(for item: DriveItem) {
         let allowed = isShowingStorageLens ? !catalogIndex.isTrashed(item) : query.section != .trash
         guard allowed, dialog == nil else { return }
-        if item.isFolder {
+        if stage?.isDirty == true {
+            pendingStageTransition = .openInlinePreview(item)
+            return
+        }
+        performOpenInlinePreview(for: item)
+    }
+
+    func performOpenInlinePreview(for item: DriveItem) {
+        let allowed = isShowingStorageLens ? !catalogIndex.isTrashed(item) : query.section != .trash
+        guard allowed, dialog == nil else { return }
+        if selection != [item.id] {
+            selection = [item.id]
+        }
+        clearError(for: .quickPreview)
+        if item.isFolder || item.fileExtension == DriveArchive.fileExtension {
             invalidateQuickLook()
             stage = .quickPreview(item)
             return
         }
-        guard !hasModalOperation else { return }
+        guard canQuickLook(item), !hasModalOperation else { return }
         _ = startInlinePreview(for: item)
     }
 
     @discardableResult
     private func startInlinePreview(for item: DriveItem) -> Bool {
+        guard canQuickLook(item), !hasModalOperation else { return false }
+        clearError(for: .quickPreview)
         if let version = item.current, version.size > DriveFormat.maximumQuickLookBytes {
-            problem = DriveError.previewTooLarge.localizedDescription
+            cancelPreview()
+            if let dir = previewDirectory, !isCachedPreviewDirectory(dir) {
+                try? FileManager.default.removeItem(at: dir)
+            }
+            preview = nil
+            previewDirectory = nil
+            let message = DriveError.previewTooLarge.localizedDescription
+            if stage?.isQuickPreview == true {
+                stage = .quickPreview(item)
+                previewState = .failed(message)
+                recordError(message, in: .quickPreview)
+            } else {
+                previewState = .failed(message)
+                recordError(message, in: .workspace)
+            }
             return false
         }
+
         stage = .quickPreview(item)
-        if previewDirectory != nil { clearPreview() }
-        let hasActiveInlinePreview = isPreparingPreview && pendingPreview != nil
-        if !hasActiveInlinePreview, isPreparingPreview {
-            cancelPreview()
-        }
-        pendingPreview = (item, UUID())
-        guard !hasActiveInlinePreview else { return true }
         previewGeneration &+= 1
         let generation = previewGeneration
-        isPreparingPreview = true
-        problem = nil
-        previewTask = Task { [weak self] in
+        previewRead?.cancel()
+        previewRead = nil
+        previewTask?.cancel()
+        previewTask = nil
+
+        if let expectedVersionID = item.current?.id,
+           let cached = cachedPreviews[item.id],
+           cached.versionID == expectedVersionID,
+           FileManager.default.fileExists(atPath: cached.file.path) {
+            touchCachedPreview(item.id)
+            pendingPreview = nil
+            previewRequestID = nil
+            previewDirectory = cached.directory
+            preview = cached.file
+            previewState = .ready(cached.file)
+            popOutPreviewItems = orderedPopOutPreviewItems(including: cached.file)
+            return true
+        }
+
+        preview = nil
+        previewDirectory = nil
+        popOutPreview = nil
+
+        let request = UUID()
+        pendingPreview = (item, request)
+        previewRequestID = request
+        previewState = .loading(itemID: item.id, bytesCompleted: 0, totalBytes: item.current?.size)
+
+        let snapshot = catalog
+        let source = storage
+        let expectedVersionID = item.current?.id
+
+        previewTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
                 if self.previewGeneration == generation {
-                    self.pendingPreview = nil
-                    self.isPreparingPreview = false
+                    if self.previewRequestID == request {
+                        self.pendingPreview = nil
+                        self.previewRequestID = nil
+                    }
                     self.previewTask = nil
                 }
             }
-            guard self.previewGeneration == generation else { return }
-            do {
-                while let next = self.pendingPreview {
-                    try Task.checkCancellation()
-                    guard self.previewGeneration == generation else { return }
-                    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-preview-\(UUID().uuidString)")
-                    let snapshot = self.catalog, source = self.storage
-                    let read = Task {
-                        try Task.checkCancellation()
-                        let subset = try snapshot.projection(of: [next.item.id])
-                        if subset.byteCount > DriveFormat.maximumQuickLookBytes {
-                            throw DriveError.previewTooLarge
-                        }
-                        _ = try subset.validateExpansion(maximumExpandedBytes: DriveFormat.maximumQuickLookBytes)
-                        try DiskDriveStorage.makePrivateDirectory(directory)
-                        return try await DriveFiles.export(
-                            subset,
-                            from: source,
-                            to: directory,
-                            maximumExpandedBytes: DriveFormat.maximumQuickLookBytes
-                        )
-                    }
-                    self.previewRead = read
-                    let result = await read.result
-                    if self.previewGeneration == generation {
-                        self.previewRead = nil
-                    }
-                    // Until published, the temporary directory belongs only to this read.
-                    defer {
-                        if self.previewDirectory != directory { try? FileManager.default.removeItem(at: directory) }
-                    }
-                    try Task.checkCancellation()
-                    guard self.previewGeneration == generation else { return }
-                    // Even A → B → A must discard the first A, including its errors.
-                    guard self.pendingPreview?.request == next.request else { continue }
-                    guard self.selected == next.item, self.dialog == nil else { return }
-                    let file = try result.get()
-                    guard !self.vaultLocked else { throw DriveError.vaultLocked }
-                    self.previewDirectory = directory
-                    self.preview = file
-                    return
+            guard self.previewGeneration == generation, self.previewRequestID == request else { return }
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ATD-preview-\(UUID().uuidString)")
+            let onProgress: DriveProgress = { [weak self] completed, total in
+                Task { @MainActor in
+                    guard let self,
+                          self.previewGeneration == generation,
+                          self.previewRequestID == request,
+                          self.selected?.id == item.id else { return }
+                    self.previewState = .loading(
+                        itemID: item.id,
+                        bytesCompleted: completed,
+                        totalBytes: total
+                    )
                 }
-            } catch is CancellationError {
+            }
+            let read = Task<URL, Error> {
+                try Task.checkCancellation()
+                let subset = try snapshot.projection(of: [item.id])
+                if subset.byteCount > DriveFormat.maximumQuickLookBytes {
+                    throw DriveError.previewTooLarge
+                }
+                _ = try subset.validateExpansion(maximumExpandedBytes: DriveFormat.maximumQuickLookBytes)
+                try DiskDriveStorage.makePrivateDirectory(directory)
+                return try await DriveFiles.export(
+                    subset,
+                    from: source,
+                    to: directory,
+                    maximumExpandedBytes: DriveFormat.maximumQuickLookBytes,
+                    progress: onProgress
+                )
+            }
+            self.previewRead = read
+            let result = await read.result
+            if self.previewGeneration == generation {
+                self.previewRead = nil
+            }
+            // Until published, the temporary directory belongs only to this read.
+            defer {
+                if self.previewDirectory != directory && !self.isCachedPreviewDirectory(directory) {
+                    try? FileManager.default.removeItem(at: directory)
+                }
+            }
+            // Even A -> B -> A must discard the first A, including its errors.
+            guard self.previewGeneration == generation,
+                  self.previewRequestID == request,
+                  !Task.isCancelled,
+                  !self.vaultLocked else { return }
+            guard self.selected == item,
+                  self.dialog == nil,
+                  self.stage == .quickPreview(item) else {
+                self.previewState = .idle
                 return
-            } catch {
-                guard self.previewGeneration == generation else { return }
+            }
+            switch result {
+            case .success(let file):
+                if let expectedVersionID {
+                    self.storeCachedPreview(
+                        itemID: item.id,
+                        versionID: expectedVersionID,
+                        file: file,
+                        directory: directory
+                    )
+                }
+                self.previewDirectory = directory
+                self.preview = file
+                self.previewState = .ready(file)
+                self.popOutPreviewItems = self.orderedPopOutPreviewItems(including: file)
+            case .failure(let error):
                 if error as? DriveError == .vaultLocked, self.isCloudVault {
                     self.handleVaultLocked()
-                } else if !self.vaultLocked {
-                    self.problem = Self.describe(error)
+                } else if error is CancellationError || self.vaultLocked {
+                    self.previewState = .idle
+                } else {
+                    let message = Self.describe(error)
+                    self.previewState = .failed(message)
+                    self.recordError(message, in: .quickPreview)
                 }
             }
         }
         return true
     }
 
+    func orderedPopOutPreviewItems(including currentURL: URL? = nil) -> [URL] {
+        var urls: [URL] = []
+        var seen = Set<URL>()
+        for item in visible where canQuickLook(item) {
+            guard let versionID = item.current?.id,
+                  let cached = cachedPreviews[item.id],
+                  cached.versionID == versionID,
+                  FileManager.default.fileExists(atPath: cached.file.path) else { continue }
+            if seen.insert(cached.file).inserted {
+                urls.append(cached.file)
+            }
+        }
+        if let currentURL, seen.insert(currentURL).inserted {
+            urls.append(currentURL)
+        }
+        return urls
+    }
+
+    /// Populates `popOutPreviewItems` with ordered ready local and cached preview URLs
+    /// from `visible` and presents system Quick Look on the active preview.
+    func preparePopOutPreview() async {
+        guard let currentURL = preview else { return }
+        if hasLocalContent {
+            let snapshot = catalog
+            let source = storage
+            let candidates = visible.filter { item in
+                guard canQuickLook(item),
+                      let version = item.current,
+                      version.size <= Self.maxLocalPopOutItemBytes else { return false }
+                if let cached = cachedPreviews[item.id],
+                   cached.versionID == version.id,
+                   FileManager.default.fileExists(atPath: cached.file.path) {
+                    return false
+                }
+                return true
+            }.prefix(Self.maxLocalPopOutPrewarmItems)
+
+            for item in candidates {
+                guard !Task.isCancelled, !self.vaultLocked, self.preview == currentURL, let versionID = item.current?.id else { break }
+                let directory = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("ATD-preview-\(UUID().uuidString)")
+                do {
+                    let subset = try snapshot.projection(of: [item.id])
+                    guard subset.byteCount <= DriveFormat.maximumQuickLookBytes else { continue }
+                    _ = try subset.validateExpansion(maximumExpandedBytes: DriveFormat.maximumQuickLookBytes)
+                    try DiskDriveStorage.makePrivateDirectory(directory)
+                    let file = try await DriveFiles.export(
+                        subset,
+                        from: source,
+                        to: directory,
+                        maximumExpandedBytes: DriveFormat.maximumQuickLookBytes
+                    )
+                    guard !Task.isCancelled, !self.vaultLocked, self.preview == currentURL else {
+                        try? FileManager.default.removeItem(at: directory)
+                        break
+                    }
+                    storeCachedPreview(itemID: item.id, versionID: versionID, file: file, directory: directory)
+                } catch {
+                    try? FileManager.default.removeItem(at: directory)
+                }
+            }
+        }
+        guard !Task.isCancelled, !self.vaultLocked, self.preview == currentURL else { return }
+        popOutPreviewItems = orderedPopOutPreviewItems(including: currentURL)
+        popOutPreview = currentURL
+    }
+
     func closeStage() {
         pendingStageTransition = nil
+        pendingLockDiscardingPendingEdits = false
         stage = nil
-        clearPopOutPreview()
-        invalidateQuickLook()
+        clearError(for: .studio(saveFailure: false))
+        clearError(for: .quickPreview)
+        clearPreview()
     }
 
     private func invalidateQuickLook() {
@@ -3018,50 +3601,129 @@ final class DriveBrowser {
             clearPopOutPreview()
             return
         }
-        cancelPreview()
-        if previewDirectory != nil || preview != nil { clearPreview() }
+        previewGeneration &+= 1
+        pendingPreview = nil
+        previewRequestID = nil
+        previewRead?.cancel()
+        previewRead = nil
+        previewTask?.cancel()
+        previewTask = nil
+        popOutPreview = nil
+        let previousDirectory = previewDirectory
+        preview = nil
+        previewDirectory = nil
+        previewState = .idle
+        if stage?.isQuickPreview == true {
+            pruneStaleCachedPreviews()
+            if let previousDirectory, !isCachedPreviewDirectory(previousDirectory) {
+                try? FileManager.default.removeItem(at: previousDirectory)
+            }
+        } else {
+            removeAllCachedPreviews()
+            if let previousDirectory {
+                try? FileManager.default.removeItem(at: previousDirectory)
+            }
+            popOutPreviewItems = []
+        }
     }
 
     func quickLookVersion(_ version: DriveVersion, named name: String, from readable: any DriveReadable) {
-        guard !hasModalOperation else { return }
-        if previewDirectory != nil { clearPreview() }
+        guard !hasModalOperation,
+              (name as NSString).pathExtension.lowercased() != DriveArchive.fileExtension else { return }
+        let errorScope: DriveErrorScope = (dialog != nil || comparison != nil) ? .sheet : .quickPreview
+        if version.size > DriveFormat.maximumQuickLookBytes {
+            let message = DriveError.previewTooLarge.localizedDescription
+            previewState = .failed(message)
+            recordError(message, in: errorScope)
+            return
+        }
         cancelPreview()
+        if let previousDirectory = previewDirectory, !isCachedPreviewDirectory(previousDirectory) {
+            try? FileManager.default.removeItem(at: previousDirectory)
+        }
+        preview = nil
+        previewDirectory = nil
+        popOutPreview = nil
+        clearError(for: errorScope)
+
         previewGeneration &+= 1
         let generation = previewGeneration
-        isPreparingPreview = true
-        problem = nil
-        previewTask = Task { [weak self] in
+        let request = UUID()
+        previewRequestID = request
+        previewState = .loading(itemID: nil, bytesCompleted: 0, totalBytes: version.size)
+
+        previewTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
                 if self.previewGeneration == generation {
-                    self.isPreparingPreview = false
+                    if self.previewRequestID == request {
+                        self.previewRequestID = nil
+                    }
                     self.previewTask = nil
                 }
             }
-            guard self.previewGeneration == generation else { return }
-            do {
-                let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-preview-\(UUID().uuidString)")
-                try DiskDriveStorage.makePrivateDirectory(directory)
-                defer {
-                    if self.previewDirectory != directory { try? FileManager.default.removeItem(at: directory) }
+            guard self.previewGeneration == generation, self.previewRequestID == request else { return }
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ATD-preview-\(UUID().uuidString)")
+            let onProgress: DriveProgress = { [weak self] completed, total in
+                Task { @MainActor in
+                    guard let self,
+                          self.previewGeneration == generation,
+                          self.previewRequestID == request else { return }
+                    self.previewState = .loading(
+                        itemID: nil,
+                        bytesCompleted: completed,
+                        totalBytes: total
+                    )
                 }
+            }
+            let read = Task<URL, Error> {
+                try Task.checkCancellation()
                 var snapshot = DriveCatalog()
                 try snapshot.insert(DriveItem(parent: nil, name: name, kind: .file, date: version.date, versions: [version]))
-                let file = try await DriveFiles.export(snapshot, from: readable, to: directory)
-                try Task.checkCancellation()
-                guard self.previewGeneration == generation else { return }
-                guard !self.vaultLocked else { throw DriveError.vaultLocked }
+                if snapshot.byteCount > DriveFormat.maximumQuickLookBytes {
+                    throw DriveError.previewTooLarge
+                }
+                _ = try snapshot.validateExpansion(maximumExpandedBytes: DriveFormat.maximumQuickLookBytes)
+                try DiskDriveStorage.makePrivateDirectory(directory)
+                return try await DriveFiles.export(
+                    snapshot,
+                    from: readable,
+                    to: directory,
+                    maximumExpandedBytes: DriveFormat.maximumQuickLookBytes,
+                    progress: onProgress
+                )
+            }
+            self.previewRead = read
+            let result = await read.result
+            if self.previewGeneration == generation {
+                self.previewRead = nil
+            }
+            defer {
+                if self.previewDirectory != directory && !self.isCachedPreviewDirectory(directory) {
+                    try? FileManager.default.removeItem(at: directory)
+                }
+            }
+            guard self.previewGeneration == generation,
+                  self.previewRequestID == request,
+                  !Task.isCancelled,
+                  !self.vaultLocked else { return }
+            switch result {
+            case .success(let file):
                 self.previewDirectory = directory
                 self.preview = file
+                self.previewState = .ready(file)
+                self.popOutPreviewItems = [file]
                 self.popOutPreview = file
-            } catch is CancellationError {
-                return
-            } catch {
-                guard self.previewGeneration == generation else { return }
+            case .failure(let error):
                 if error as? DriveError == .vaultLocked, self.isCloudVault {
                     self.handleVaultLocked()
-                } else if !self.vaultLocked {
-                    self.problem = Self.describe(error)
+                } else if error is CancellationError || self.vaultLocked {
+                    self.previewState = .idle
+                } else {
+                    let message = Self.describe(error)
+                    self.previewState = .failed(message)
+                    self.recordError(message, in: errorScope)
                 }
             }
         }
@@ -3069,6 +3731,7 @@ final class DriveBrowser {
 
     func clearPopOutPreview() {
         popOutPreview = nil
+        popOutPreviewItems = []
         if let popOutPreviewDirectory {
             try? FileManager.default.removeItem(at: popOutPreviewDirectory)
         }
@@ -3076,9 +3739,72 @@ final class DriveBrowser {
     }
 
     func clearPreview() {
+        previewGeneration &+= 1
+        pendingPreview = nil
+        previewRequestID = nil
+        previewRead?.cancel()
+        previewRead = nil
+        previewTask?.cancel()
+        previewTask = nil
         preview = nil
         clearPopOutPreview()
-        if let previewDirectory { try? FileManager.default.removeItem(at: previewDirectory) }
+        previewState = .idle
+        let activeDir = previewDirectory
         previewDirectory = nil
+        removeAllCachedPreviews()
+        if let activeDir { try? FileManager.default.removeItem(at: activeDir) }
+    }
+
+    private func isCachedPreviewDirectory(_ directory: URL) -> Bool {
+        cachedPreviews.values.contains { $0.directory == directory }
+    }
+
+    private func touchCachedPreview(_ itemID: UUID) {
+        cachedPreviewOrder.removeAll { $0 == itemID }
+        cachedPreviewOrder.append(itemID)
+    }
+
+    private func storeCachedPreview(itemID: UUID, versionID: UUID, file: URL, directory: URL) {
+        if let existing = cachedPreviews[itemID], existing.directory != directory {
+            try? FileManager.default.removeItem(at: existing.directory)
+        }
+        cachedPreviews[itemID] = CachedPreview(versionID: versionID, file: file, directory: directory)
+        touchCachedPreview(itemID)
+        while cachedPreviewOrder.count > Self.maxCachedPreviews {
+            let evictedID = cachedPreviewOrder.removeFirst()
+            guard let evicted = cachedPreviews[evictedID] else { continue }
+            if evicted.directory == previewDirectory {
+                cachedPreviewOrder.append(evictedID)
+                break
+            }
+            cachedPreviews.removeValue(forKey: evictedID)
+            try? FileManager.default.removeItem(at: evicted.directory)
+        }
+    }
+
+    private func pruneStaleCachedPreviews() {
+        var staleIDs: [UUID] = []
+        for (id, entry) in cachedPreviews {
+            guard let item = catalog.items[id],
+                  canQuickLook(item),
+                  item.current?.id == entry.versionID else {
+                staleIDs.append(id)
+                continue
+            }
+        }
+        for id in staleIDs {
+            if let removed = cachedPreviews.removeValue(forKey: id) {
+                try? FileManager.default.removeItem(at: removed.directory)
+            }
+            cachedPreviewOrder.removeAll { $0 == id }
+        }
+    }
+
+    private func removeAllCachedPreviews() {
+        for entry in cachedPreviews.values {
+            try? FileManager.default.removeItem(at: entry.directory)
+        }
+        cachedPreviews.removeAll()
+        cachedPreviewOrder.removeAll()
     }
 }
