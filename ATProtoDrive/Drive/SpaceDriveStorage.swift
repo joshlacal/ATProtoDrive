@@ -1,7 +1,7 @@
 import Foundation
 import Petrel
 
-private final class AtomicEpoch: @unchecked Sendable {
+final class AtomicEpoch: @unchecked Sendable {
     private let lock = NSLock()
     private var value: UInt64 = 0
 
@@ -41,31 +41,43 @@ extension ATProtoXRPCError: SpaceRPCError {
 extension ATProtoError: SpaceRPCError {
     fileprivate var errorNameString: String { error.errorName }
 }
-/// Process-wide registry coordinating vault lock epochs and registered `SpaceVaultCache`
-/// instances keyed by Space URI. Holds weak references so caches deallocate normally.
+/// Any in-memory vault cache or storage instance that participates in process-wide vault locking.
+protocol SpaceVaultLockParticipant: AnyObject, Sendable {
+    func invalidateUnlocked()
+    func invalidateAll()
+}
+
+/// Process-wide registry coordinating vault lock epochs and registered `SpaceVaultLockParticipant`
+/// instances keyed by Space URI. Holds weak references so participants deallocate normally.
 final class SpaceVaultLockRegistry: @unchecked Sendable {
     static let shared = SpaceVaultLockRegistry()
     static let vaultDidLockNotification = Notification.Name("blue.catbird.atprotodrive.vaultDidLock")
     static let spaceURIUserInfoKey = "spaceURI"
 
-    private struct WeakCache {
-        weak var cache: SpaceVaultCache?
+    private struct WeakParticipant {
+        weak var participant: (any SpaceVaultLockParticipant)?
     }
 
     private struct SpaceEntry {
         var epoch: UInt64 = 0
-        var caches: [ObjectIdentifier: WeakCache] = [:]
+        var participants: [ObjectIdentifier: WeakParticipant] = [:]
     }
 
     private let lock = NSLock()
+    private let notificationCenter: NotificationCenter
     private var entries: [String: SpaceEntry] = [:]
 
-    func register(_ cache: SpaceVaultCache, for spaceURI: String) {
+    init(notificationCenter: NotificationCenter = .default) {
+        self.notificationCenter = notificationCenter
+    }
+
+    func register(_ participant: any SpaceVaultLockParticipant, for spaceURI: String) {
         guard !spaceURI.isEmpty else { return }
+        let id = ObjectIdentifier(participant)
         lock.withLock {
             var entry = entries[spaceURI] ?? SpaceEntry()
-            entry.caches = entry.caches.filter { $0.value.cache != nil }
-            entry.caches[ObjectIdentifier(cache)] = WeakCache(cache: cache)
+            entry.participants = entry.participants.filter { $0.value.participant != nil }
+            entry.participants[id] = WeakParticipant(participant: participant)
             entries[spaceURI] = entry
         }
     }
@@ -74,8 +86,8 @@ final class SpaceVaultLockRegistry: @unchecked Sendable {
         guard !spaceURI.isEmpty else { return }
         lock.withLock {
             guard var entry = entries[spaceURI] else { return }
-            entry.caches.removeValue(forKey: id)
-            entry.caches = entry.caches.filter { $0.value.cache != nil }
+            entry.participants.removeValue(forKey: id)
+            entry.participants = entry.participants.filter { $0.value.participant != nil }
             entries[spaceURI] = entry
         }
     }
@@ -87,31 +99,38 @@ final class SpaceVaultLockRegistry: @unchecked Sendable {
         }
     }
 
+    /// Returns all Space URIs currently tracked by this registry.
+    func registeredSpaceURIs() -> Set<String> {
+        lock.withLock {
+            Set(entries.keys)
+        }
+    }
+
     /// Bumps the lock epoch for `spaceURI`, immediately invalidates and wipes all registered
-    /// in-process caches for that Space, and posts `vaultDidLockNotification`.
+    /// in-process participants for that Space, and posts `vaultDidLockNotification`.
     @discardableResult
     func lockSpace(_ spaceURI: String, invalidateDescriptors: Bool = false) -> UInt64 {
         guard !spaceURI.isEmpty else { return 0 }
-        let (newEpoch, liveCaches): (UInt64, [SpaceVaultCache]) = lock.withLock {
+        let (newEpoch, liveParticipants): (UInt64, [any SpaceVaultLockParticipant]) = lock.withLock {
             var entry = entries[spaceURI] ?? SpaceEntry()
             entry.epoch &+= 1
-            var live: [SpaceVaultCache] = []
-            entry.caches = entry.caches.filter { _, weakRef in
-                guard let cache = weakRef.cache else { return false }
-                live.append(cache)
+            var live: [any SpaceVaultLockParticipant] = []
+            entry.participants = entry.participants.filter { _, weakRef in
+                guard let participant = weakRef.participant else { return false }
+                live.append(participant)
                 return true
             }
             entries[spaceURI] = entry
             return (entry.epoch, live)
         }
-        for cache in liveCaches {
+        for participant in liveParticipants {
             if invalidateDescriptors {
-                cache.invalidateAll()
+                participant.invalidateAll()
             } else {
-                cache.invalidateUnlocked()
+                participant.invalidateUnlocked()
             }
         }
-        NotificationCenter.default.post(
+        notificationCenter.post(
             name: Self.vaultDidLockNotification,
             object: nil,
             userInfo: [Self.spaceURIUserInfoKey: spaceURI]
@@ -119,14 +138,28 @@ final class SpaceVaultLockRegistry: @unchecked Sendable {
         return newEpoch
     }
 
-    /// Prunes deallocated weak references and returns the count of live caches for `spaceURI`.
+    /// Convenience alias for `lockSpace(_:invalidateDescriptors:)`.
+    @discardableResult
+    func lock(spaceURI: String, invalidateDescriptors: Bool = false) -> UInt64 {
+        lockSpace(spaceURI, invalidateDescriptors: invalidateDescriptors)
+    }
+
+    /// Locks every currently registered Space URI (used on full sign-out / last-account removal).
+    func lockAll(invalidateDescriptors: Bool = true) {
+        let uris = registeredSpaceURIs()
+        for uri in uris {
+            lockSpace(uri, invalidateDescriptors: invalidateDescriptors)
+        }
+    }
+
+    /// Prunes deallocated weak references and returns the count of live participants for `spaceURI`.
     func registeredCacheCount(for spaceURI: String) -> Int {
         guard !spaceURI.isEmpty else { return 0 }
         return lock.withLock {
             guard var entry = entries[spaceURI] else { return 0 }
-            entry.caches = entry.caches.filter { $0.value.cache != nil }
+            entry.participants = entry.participants.filter { $0.value.participant != nil }
             entries[spaceURI] = entry
-            return entry.caches.count
+            return entry.participants.count
         }
     }
 }
@@ -165,7 +198,7 @@ private final class ActiveSecretBox: @unchecked Sendable {
     }
 }
 
-actor SpaceVaultCache {
+actor SpaceVaultCache: SpaceVaultLockParticipant {
     private struct UnlockedEntry {
         let descriptor: DriveSpaceVaultDescriptor
         let session: DriveSpaceCipher.Session?
@@ -1691,7 +1724,12 @@ extension SpaceDriveStorage {
             guard access != .reader else { throw DriveError.readOnly }
             let input = try ComAtprotoSpaceCreateRecord.Input(space: ref, repo: did, collection: NSID(nsidString: collection),
                                                               rkey: RecordKey(keyString: key), validate: false, record: record)
-            let stored = try await create(input)
+            let stored: ComAtprotoSpaceCreateRecord.Output
+            do {
+                stored = try await create(input)
+            } catch {
+                throw Self.mapCreateRecordError(error)
+            }
             let expected = try ref.recordURI(authorDID: ref.spaceDID, collection: collection, recordKey: key)
             guard stored.uri == expected else { throw DriveError.invalidData }
         }
@@ -1842,9 +1880,12 @@ extension SpaceDriveStorage {
             },
             create: { input in
                 try await checkAccount()
-                let (status, output) = try await client.com.atproto.space.createRecord(input: input)
-                guard (200...299).contains(status), let output else { throw DriveError.invalidData }
-                return output
+                do {
+                    let (status, output) = try await client.com.atproto.space.createRecord(input: input)
+                    return try Self.unwrapCreateRecordResponse(status: status, output: output)
+                } catch {
+                    throw Self.mapCreateRecordError(error)
+                }
             },
             put: { input in
                 try await checkAccount()
@@ -1887,6 +1928,44 @@ extension SpaceDriveStorage {
             cursor = next
         } while cursor != nil
         return latest
+    }
+
+    static func mapCreateRecordError(_ error: any Error) -> Error {
+        if let serverError = error as? any DriveV3ServerError {
+            if serverError.name == "AccountBlobQuotaExceeded" {
+                return DriveError.storageFull
+            }
+            if serverError.statusCode == 403 {
+                return DriveError.uploadPermissionMissing
+            }
+            if serverError.statusCode == 413 || serverError.name == "BlobTooLarge" {
+                return DriveError.tooLarge
+            }
+        }
+        return error
+    }
+
+    static func unwrapCreateRecordResponse(
+        status: Int,
+        output: ComAtprotoSpaceCreateRecord.Output?
+    ) throws -> ComAtprotoSpaceCreateRecord.Output {
+        if status == 413 {
+            throw DriveError.tooLarge
+        }
+        if status == 403 {
+            throw DriveError.uploadPermissionMissing
+        }
+        guard (200...299).contains(status) else {
+            throw ATProtoXRPCError(
+                error: "CreateRecordFailed",
+                message: "HTTP \(status)",
+                statusCode: status
+            )
+        }
+        guard let output else {
+            throw DriveError.invalidData
+        }
+        return output
     }
 }
 

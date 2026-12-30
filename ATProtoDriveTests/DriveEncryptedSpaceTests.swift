@@ -811,8 +811,9 @@ struct DriveEncryptedSpaceTests {
         let item = try #require(browser.catalog.items[itemID])
         browser.selection = [itemID]
         #expect(browser.quickLook(item))
+        #expect(browser.busy == nil)
         let previewDeadline = ContinuousClock.now + .seconds(5)
-        while browser.busy != nil && ContinuousClock.now < previewDeadline {
+        while browser.isPreparingPreview && ContinuousClock.now < previewDeadline {
             try await Task.sleep(for: .milliseconds(5))
         }
         let previewDir = try #require(browser.previewDirectory)
@@ -1536,7 +1537,7 @@ struct DriveEncryptedSpaceTests {
 
         // Start an inline preview so an ATD-preview-<UUID> directory is materialized on disk.
         browserB.openInlinePreview(for: item)
-        for _ in 0..<100 where browserB.previewDirectory == nil || browserB.busy != nil {
+        for _ in 0..<100 where browserB.previewDirectory == nil || browserB.isPreparingPreview {
             try await Task.sleep(for: .milliseconds(20))
         }
         let previewDir = try #require(browserB.previewDirectory)

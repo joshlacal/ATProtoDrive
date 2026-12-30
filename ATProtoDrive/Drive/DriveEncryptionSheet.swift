@@ -37,6 +37,11 @@ struct DriveEncryptionSheet: View {
     @State private var rotationCompleted = false
     @State private var confirmingLock = false
     @State private var hasPendingEdits = false
+    @State private var copiedField: String?
+
+    private var vaultName: String {
+        model.teamDrive?.displayTitle ?? "My Drive"
+    }
 
     private var isRotating: Bool {
         rotationCode != nil && rotationChallenge != nil
@@ -76,33 +81,56 @@ struct DriveEncryptionSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Label(
-                model.isEncrypted ? "Labyrinth Encryption Active" : "Encrypt My Drive with Labyrinth",
-                systemImage: model.isEncrypted ? "lock.shield.fill" : "lock.shield"
-            )
-            .font(.title2.bold())
-            .foregroundStyle(model.isEncrypted ? Color.green : Color.primary)
+        VStack(spacing: 0) {
+            sheetHeader
+                .padding(.horizontal, 22)
+                .padding(.top, 20)
+                .padding(.bottom, 14)
 
-            if model.isEncrypted {
-                activeView
-            } else {
-                upgradeView
-            }
+            Divider()
 
-            if let authNotice {
-                Label(authNotice, systemImage: "exclamationmark.shield")
-                    .font(.callout)
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if model.isEncrypted {
+                        activeView
+                    } else {
+                        upgradeView
+                    }
 
-            if let error = model.problem {
-                Text(error)
-                    .font(.callout)
-                    .foregroundStyle(.red)
-                    .textSelection(.enabled)
+                    if let authNotice {
+                        Label(authNotice, systemImage: "exclamationmark.shield")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if let error = model.problem {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.callout)
+                                .foregroundStyle(DriveTheme.destructiveRed)
+                                .padding(.top, 1)
+                            Text(error)
+                                .font(.callout)
+                                .foregroundStyle(DriveTheme.destructiveRed)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(DriveTheme.destructiveRed.opacity(0.09), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                                .strokeBorder(DriveTheme.destructiveRed.opacity(0.28), lineWidth: 1)
+                        )
+                    }
+                }
+                .padding(.horizontal, 22)
+                .padding(.vertical, 16)
             }
+            .frame(maxHeight: 540)
+
+            Divider()
 
             if let busy = model.busy {
                 if let id = model.job, let record = model.queue.job(id: id), let total = record.totalBytes, total > 0 {
@@ -135,10 +163,11 @@ struct DriveEncryptionSheet: View {
                     .disabled(!canCommitRotation)
                 }
             }
+            .padding(.horizontal, 22)
+            .padding(.vertical, 14)
         }
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(24)
-        .frame(width: 490)
+        .frame(width: 460)
+        .background(DriveTheme.workspaceCanvas)
         .interactiveDismissDisabled(model.busy != nil)
         .task {
             descriptor = try? await model.spaceStorage?.encryptionDescriptor()
@@ -199,6 +228,40 @@ struct DriveEncryptionSheet: View {
             } else {
                 Text("This removes the recovery code from this Mac’s Keychain and permanently deletes the local offline copy, cached previews, and Finder cache from this Mac. Background Finder sync pauses until you enter your 40-character Labyrinth recovery code again. Your encrypted files stay on the server.")
             }
+        }
+    }
+
+    private var sheetHeader: some View {
+        HStack(spacing: 14) {
+            LabyrinthVaultEmblem(
+                systemImage: model.isEncrypted ? "lock.shield.fill" : "lock.shield",
+                accent: model.isEncrypted ? .indigo : .accentColor,
+                size: 44
+            )
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text(model.isEncrypted ? "Labyrinth Vault" : "Encrypt \(vaultName)")
+                        .font(.title2.bold())
+                    Text(model.isEncrypted ? "Active" : "Unencrypted")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(model.isEncrypted ? DriveTheme.encryptedGreen : DriveTheme.conflictAmber)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            (model.isEncrypted ? DriveTheme.encryptedGreen : DriveTheme.conflictAmber).opacity(0.14),
+                            in: Capsule()
+                        )
+                }
+                Text(
+                    model.teamDrive != nil
+                        ? "\(vaultName) · Labyrinth Storage v3"
+                        : (model.account?.handle ?? "Personal Space")
+                )
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            }
+            Spacer(minLength: 0)
         }
     }
 
@@ -318,6 +381,7 @@ struct DriveEncryptionSheet: View {
         verifyCode.clear()
         verifyValidationMessage = nil
         verificationStatus = nil
+        copiedField = nil
         clearPendingUpgradeBuffers()
         clearRotationBuffers()
     }
@@ -338,6 +402,17 @@ struct DriveEncryptionSheet: View {
         rotationHasRecordedCard = false
         rotationAuthMethod = nil
         isCommittingRotation = false
+    }
+
+    private func copyMetadata(_ value: String, field: String) {
+        guard PasteboardHelper.copyString(value) else { return }
+        copiedField = field
+        Task {
+            try? await Task.sleep(for: .seconds(1.8))
+            if copiedField == field {
+                copiedField = nil
+            }
+        }
     }
 
     private func verifySavedCode() {
@@ -373,52 +448,56 @@ struct DriveEncryptionSheet: View {
 
     @ViewBuilder
     private var activeView: some View {
-        Text(model.teamDrive != nil
-             ? "Every file, folder name, version history entry, and catalog revision stored in this Team Shared Drive is encrypted on this Mac before upload using Labyrinth Storage v3. Access policy is governed by the Atmosphere Group (`org.atgrp.policy`) while ciphertext keys stay local."
-             : "Every file, folder name, version history entry, and catalog revision stored in your personal Space is encrypted on this Mac before upload using Labyrinth v1.1 (AES-256-DNDK-GCM) with keyed record identifiers.")
-            .foregroundStyle(.secondary)
+        LabyrinthTrustSummaryCard(isTeamDrive: model.teamDrive != nil, compact: true)
 
         if let space = model.cloud {
-            VStack(alignment: .leading, spacing: 6) {
-                LabeledContent("Suite", value: model.teamDrive != nil ? "Labyrinth Storage v3" : DriveSpaceVaultDescriptor.suiteName)
+            VStack(spacing: 0) {
+                metadataRow("Cipher Suite") {
+                    Text(model.teamDrive != nil ? "Labyrinth Storage v3" : DriveSpaceVaultDescriptor.suiteName)
+                        .font(.callout)
+                }
                 if let team = model.teamDrive {
-                    LabeledContent("Group Authority") {
-                        Text(team.groupDID)
-                            .font(.caption.monospaced())
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .textSelection(.enabled)
+                    Divider()
+                    metadataRow("Group Authority") {
+                        copyableMonospaceValue(team.groupDID, field: "groupDID")
                     }
                 }
-                LabeledContent("Space") {
-                    Text(space.spaceURI)
-                        .font(.caption.monospaced())
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
+                Divider()
+                metadataRow("Space") {
+                    copyableMonospaceValue(space.spaceURI, field: "spaceURI")
                 }
                 if let descriptor {
-                    LabeledContent("Salt fingerprint") {
+                    Divider()
+                    metadataRow("Salt Fingerprint") {
                         Text(String(descriptor.saltHex.prefix(16)) + "…")
-                            .font(.caption.monospaced())
+                            .font(.system(.caption, design: .monospaced))
+                            .monospacedDigit()
                             .textSelection(.enabled)
                     }
                 }
-                LabeledContent("Keychain") {
-                    Text(hasStoredKeychainCode ? "Unlocked on this Mac" : "Locked on this Mac")
-                        .foregroundStyle(hasStoredKeychainCode ? Color.green : Color.secondary)
+                Divider()
+                metadataRow("This Mac Keychain") {
+                    Label(
+                        hasStoredKeychainCode ? "Unlocked on this Mac" : "Locked on this Mac",
+                        systemImage: hasStoredKeychainCode ? "checkmark.circle.fill" : "lock.fill"
+                    )
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(hasStoredKeychainCode ? DriveTheme.encryptedGreen : .secondary)
                 }
             }
-            .font(.callout)
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+            .padding(.horizontal, 12)
+            .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+            .overlay(
+                RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                    .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+            )
         }
 
         if model.teamDrive == nil && !isRotating {
             Text("Shared copies created with Share a Copy are separate restricted Spaces and remain readable by their hosting server.")
-                .font(.callout)
+                .font(.caption)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
 
         if rotationCompleted && !isRotating {
@@ -427,11 +506,9 @@ struct DriveEncryptionSheet: View {
                 systemImage: "checkmark.circle.fill"
             )
             .font(.callout)
-            .foregroundStyle(.green)
+            .foregroundStyle(DriveTheme.encryptedGreen)
             .fixedSize(horizontal: false, vertical: true)
         }
-
-        Divider()
 
         if let rotationCode, let rotationChallenge {
             VStack(alignment: .leading, spacing: 10) {
@@ -442,7 +519,7 @@ struct DriveEncryptionSheet: View {
                     if let method = rotationAuthMethod {
                         Label(method.verifiedLabel, systemImage: method.symbolName)
                             .font(.caption.weight(.medium))
-                            .foregroundStyle(.green)
+                            .foregroundStyle(DriveTheme.encryptedGreen)
                     }
                 }
 
@@ -463,37 +540,26 @@ struct DriveEncryptionSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         } else if let revealedCode {
-            let displayCode = LabyrinthRecoveryCode.parse(revealedCode)?.groupedHyphenated ?? revealedCode
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Recovery code (auto-hides after 60 seconds):")
-                        .font(.callout.weight(.medium))
-                    Spacer()
-                    if let method = revealAuthMethod {
+            VStack(alignment: .leading, spacing: 6) {
+                if let method = revealAuthMethod {
+                    HStack {
+                        Spacer()
                         Label(method.verifiedLabel, systemImage: method.symbolName)
                             .font(.caption.weight(.medium))
-                            .foregroundStyle(.green)
+                            .foregroundStyle(DriveTheme.encryptedGreen)
                     }
                 }
-                Text(displayCode)
-                    .font(.body.monospaced())
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
-                    .textSelection(.enabled)
-                    .privacySensitive()
-                HStack {
-                    Button("Copy Code", systemImage: "doc.on.doc") {
-                        _ = Self.copyRecoveryCode(displayCode)
-                    }
-                    Button("Hide Code") {
-                        hideRevealedCode()
-                    }
-                }
+                LabyrinthRevealedCodeCard(
+                    rawCode: revealedCode,
+                    accountHandle: model.teamDrive?.groupHandle ?? model.account?.handle,
+                    spaceURI: model.spaceStorage?.spaceURI,
+                    title: "Recovery code (auto-hides after 60 seconds):",
+                    onHide: { hideRevealedCode() }
+                )
             }
         } else {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Button("Reveal Recovery Code", systemImage: "key") {
                         Task { await authenticateAndRevealRecoveryCode() }
                     }
@@ -513,17 +579,17 @@ struct DriveEncryptionSheet: View {
                     }
                     .disabled(descriptor == nil)
 
-                    Spacer()
+                    Spacer(minLength: 4)
                 }
 
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     if canRotateRecoveryCode {
                         Button("Rotate Recovery Code", systemImage: "arrow.triangle.2.circlepath") {
                             Task { await authenticateAndStartRotation() }
                         }
                         .disabled(isAuthenticating || model.busy != nil)
                     }
-                    Spacer()
+                    Spacer(minLength: 4)
                     Button("Lock on This Mac…", systemImage: "lock", role: .destructive) {
                         Task {
                             hasPendingEdits = await model.hasPendingOfflineEdits()
@@ -531,13 +597,16 @@ struct DriveEncryptionSheet: View {
                         }
                     }
                     .disabled(model.busy != nil)
+                    .help("Lock \(vaultName) on this Mac")
                 }
             }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
         }
 
         if showingVerify && revealedCode == nil && !isRotating {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Test a saved recovery code against this vault without locking My Drive on this Mac.")
+                Text("Test a saved recovery code against this vault without locking \(vaultName) on this Mac.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -555,17 +624,17 @@ struct DriveEncryptionSheet: View {
                 if let verificationStatus {
                     switch verificationStatus {
                     case .matched:
-                        Label("Recovery code matches this My Drive vault.", systemImage: "checkmark.circle.fill")
+                        Label("Recovery code matches this \(vaultName) vault.", systemImage: "checkmark.circle.fill")
                             .font(.callout)
-                            .foregroundStyle(.green)
+                            .foregroundStyle(DriveTheme.encryptedGreen)
                     case .mismatch:
-                        Label("That recovery code does not match this My Drive vault.", systemImage: "xmark.circle.fill")
+                        Label("That recovery code does not match this \(vaultName) vault.", systemImage: "xmark.circle.fill")
                             .font(.callout)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(DriveTheme.destructiveRed)
                     case .unavailable:
                         Label("Vault descriptor is not loaded yet. Try reopening this sheet.", systemImage: "exclamationmark.triangle")
                             .font(.callout)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(DriveTheme.conflictAmber)
                     }
                 }
 
@@ -573,25 +642,45 @@ struct DriveEncryptionSheet: View {
                     Button("Import Recovery File") {
                         importCodeForVerification()
                     }
+                    .controlSize(.small)
                     Spacer()
                     Button("Verify Recovery Code") {
                         verifySavedCode()
                     }
                     .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                     .disabled(!verifyCode.isValid || descriptor == nil)
                 }
             }
-            .padding(.top, 2)
+            .padding(12)
+            .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+            .overlay(
+                RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                    .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+            )
         }
     }
 
     @ViewBuilder
     private var upgradeView: some View {
-        Text("Encrypt your personal Space end-to-end using Labyrinth so your hosting server can only see ciphertext sizes and opaque record keys — never filenames, folder names, or file contents.")
+        LabyrinthTrustSummaryCard(isTeamDrive: model.teamDrive != nil, compact: true)
 
-        Text("Important: Upgrading encrypts the new revision and all future edits. Earlier plaintext records that were already written to your Space may still remain on the server.")
-            .font(.callout)
-            .foregroundStyle(.orange)
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.callout)
+                .foregroundStyle(DriveTheme.conflictAmber)
+                .padding(.top, 1)
+            Text("Upgrading encrypts the new revision and all future edits. Earlier plaintext records that were already written to your Space may still remain on the server.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .background(DriveTheme.conflictAmber.opacity(0.09), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                .strokeBorder(DriveTheme.conflictAmber.opacity(0.28), lineWidth: 1)
+        )
 
         if let pendingCode, let pendingChallenge {
             VStack(alignment: .leading, spacing: 12) {
@@ -607,7 +696,7 @@ struct DriveEncryptionSheet: View {
                 )
                 HStack {
                     Spacer()
-                    Button("Encrypt My Drive") {
+                    Button("Encrypt \(vaultName)") {
                         let canonical = pendingCode.canonicalV2Code
                         model.upgradeToEncrypted(recoveryCode: canonical)
                     }
@@ -636,6 +725,39 @@ struct DriveEncryptionSheet: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(model.busy != nil || model.spaceStorage == nil)
+        }
+    }
+
+    private func metadataRow<Value: View>(_ label: String, @ViewBuilder value: () -> Value) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .layoutPriority(1)
+            Spacer(minLength: 8)
+            value()
+        }
+        .padding(.vertical, 8)
+    }
+
+    private func copyableMonospaceValue(_ value: String, field: String) -> some View {
+        HStack(spacing: 6) {
+            Text(value)
+                .font(.system(.caption, design: .monospaced))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+                .help(value)
+            Button {
+                copyMetadata(value, field: field)
+            } label: {
+                Image(systemName: copiedField == field ? "checkmark" : "doc.on.doc")
+                    .font(.caption2)
+                    .foregroundStyle(copiedField == field ? DriveTheme.encryptedGreen : .secondary)
+            }
+            .buttonStyle(.borderless)
+            .help(copiedField == field ? "Copied" : "Copy")
+            .accessibilityLabel(copiedField == field ? "Copied" : "Copy \(field)")
         }
     }
 }

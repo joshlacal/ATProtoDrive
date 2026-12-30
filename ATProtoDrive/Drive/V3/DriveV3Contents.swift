@@ -230,14 +230,18 @@ extension DriveV3Store {
             switch driveError {
             case .fileChanged, .tooLarge, .invalidData, .invalidBlock, .invalidName,
                  .invalidLocation, .readOnly, .wrongPolicy, .unsupportedServer,
-                 .notConfigured, .rolledBack, .accountChanged, .expansionLimitExceeded,
-                 .unsupportedFile, .duplicateName, .missing, .previewTooLarge:
+                 .notConfigured, .rolledBack, .accountChanged, .groupAuthorityRequired,
+                 .expansionLimitExceeded, .unsupportedFile, .duplicateName, .missing,
+                 .previewTooLarge:
                 return true
             case .conflict, .disconnected, .offline, .storageFull, .vaultLocked,
                  .syncInProgress, .pendingChanges, .offlineConflict, .cannotWrite,
                  .noSelection, .invalidReaders, .unconfirmedShare, .invalidCode,
                  .invalidArchive, .unsupportedArchive, .vaultMissing,
-                 .insufficientDiskSpace, .uploadPermissionMissing, .paused:
+                 .insufficientDiskSpace, .uploadPermissionMissing, .paused,
+                 .sharingIdentityRequired, .recipientSharingNotEnabled,
+                 .sharingKeyChanged, .tooManyEditors, .folderKeyOmitted,
+                 .memberRemovalIncomplete:
                 return false
             }
         }

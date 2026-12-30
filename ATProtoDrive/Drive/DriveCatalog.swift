@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 
 enum DriveError: LocalizedError, Equatable {
     case invalidName, duplicateName, missing, invalidLocation, invalidData, invalidBlock
-    case conflict, readOnly, notConfigured, wrongPolicy, offline, accountChanged
+    case conflict, readOnly, notConfigured, wrongPolicy, offline, accountChanged, groupAuthorityRequired
     case tooLarge, unsupportedFile, fileChanged, cannotWrite, invalidArchive, invalidCode
     case unsupportedArchive, noSelection, unsupportedServer, disconnected
     case offlineConflict, syncInProgress, pendingChanges, invalidReaders, unconfirmedShare
@@ -13,6 +13,12 @@ enum DriveError: LocalizedError, Equatable {
     case paused(until: Date)
     case expansionLimitExceeded, previewTooLarge
     case insufficientDiskSpace(required: Int64, available: Int64)
+    case sharingIdentityRequired
+    case recipientSharingNotEnabled(did: String)
+    case sharingKeyChanged(did: String)
+    case tooManyEditors
+    case folderKeyOmitted
+    case memberRemovalIncomplete
 
     var errorDescription: String? {
         switch self {
@@ -30,6 +36,7 @@ enum DriveError: LocalizedError, Equatable {
         case .wrongPolicy: "The Space no longer has the required privacy settings. Drive stopped the operation."
         case .offline: "This item isn't available offline. Reconnect to download its contents."
         case .accountChanged: "The connected account changed. Reopen the drive to continue."
+        case .groupAuthorityRequired: "Creating a Team Shared Drive for this group requires signing into the group authority account in ATProtoDrive."
         case .tooLarge: "This operation exceeds Drive’s file, folder depth or index limits."
         case .unsupportedFile: "Select ordinary files or folders. Remove links, aliases, packages and special files before importing."
         case .fileChanged: "A file changed while it was being read. Try importing it again."
@@ -38,7 +45,7 @@ enum DriveError: LocalizedError, Equatable {
         case .invalidCode: "Enter the 40-character offline recovery code that came with this backup."
         case .unsupportedArchive: "Choose an ATProtoDrive encrypted backup in a supported format."
         case .noSelection: "Select a file or folder first."
-        case .unsupportedServer: "Your server could not complete this Space request. Check its Spaces support and your account permissions."
+        case .unsupportedServer: "Your account server could not complete this Space request. My Drive requires an AT Protocol Spaces host (#atproto_space_host and #atproto_kem) and Space permissions."
         case .offlineConflict: "This Mac and the server have conflicting changes. Both copies are intact."
         case .syncInProgress: "Another window is syncing this drive. Try again when it finishes."
         case .pendingChanges: "Sync your changes or preserve them in On My Mac before removing the offline copy."
@@ -53,6 +60,18 @@ enum DriveError: LocalizedError, Equatable {
         case .previewTooLarge: "This file is too large for Quick Look preview. Save it to Finder to open it."
         case .insufficientDiskSpace(let required, let available):
             "Not enough free space at the destination. At least \(ByteCountFormatter.string(fromByteCount: required, countStyle: .file)) is required, but only \(ByteCountFormatter.string(fromByteCount: available, countStyle: .file)) is available."
+        case .sharingIdentityRequired:
+            "Enable your Labyrinth sharing identity before creating or joining encrypted shared folders."
+        case .recipientSharingNotEnabled(let did):
+            "\(did) has not enabled ATProtoDrive sharing yet. Ask them to turn on sharing in ATProtoDrive, or use Share a Copy for a static snapshot."
+        case .sharingKeyChanged(let did):
+            "The sharing key for \(did) has changed since you last shared with them. Verify their safety number and confirm the new key before sharing."
+        case .tooManyEditors:
+            "A shared folder supports at most 20 editors and 100 members total."
+        case .folderKeyOmitted:
+            "Another editor has seen a newer folder key than the host returned. Drive stopped writing to protect your files."
+        case .memberRemovalIncomplete:
+            "Some files from the removed editor could not be copied yet. Drive will retry automatically."
         }
     }
 
@@ -168,7 +187,7 @@ struct DriveBlock: Sendable {
 }
 
 struct DriveItem: Codable, Hashable, Identifiable, Sendable {
-    enum Kind: String, Codable, Sendable { case file, folder }
+    enum Kind: String, Codable, Sendable { case file, folder, shared }
 
     let id: UUID
     var parent: UUID?
@@ -179,9 +198,10 @@ struct DriveItem: Codable, Hashable, Identifiable, Sendable {
     var starred: Bool
     var trashedAt: Date?
     var versions: [DriveVersion]
+    var sharedMount: DriveSharedMount?
 
     init(id: UUID = UUID(), parent: UUID? = nil, name: String, kind: Kind,
-         date: Date = Date(), versions: [DriveVersion] = []) {
+         date: Date = Date(), versions: [DriveVersion] = [], sharedMount: DriveSharedMount? = nil) {
         self.id = id
         self.parent = parent
         self.name = name
@@ -190,6 +210,7 @@ struct DriveItem: Codable, Hashable, Identifiable, Sendable {
         self.modified = date
         self.starred = false
         self.versions = versions
+        self.sharedMount = sharedMount
     }
 
     /// Pending restores from older clients can point to other pending restores. Resolve each
@@ -222,7 +243,8 @@ struct DriveItem: Codable, Hashable, Identifiable, Sendable {
         return item
     }
 
-    var isFolder: Bool { kind == .folder }
+    var isFolder: Bool { kind == .folder || kind == .shared }
+    var isSharedFolder: Bool { kind == .shared }
     var current: DriveVersion? { versions.last }
     var fileExtension: String { (name as NSString).pathExtension.lowercased() }
     var contentType: UTType {
@@ -230,6 +252,7 @@ struct DriveItem: Codable, Hashable, Identifiable, Sendable {
     }
 
     var typeLabel: String {
+        if kind == .shared { return "Shared Folder" }
         if isFolder { return "Folder" }
         if contentType == .data || contentType.isDynamic { return fileExtension.isEmpty ? "File" : "\(fileExtension.uppercased()) file" }
         return contentType.localizedDescription ?? "File"
@@ -1053,5 +1076,98 @@ struct DriveCatalog: Codable, Equatable, Sendable {
         try result.validate()
         self = result
         return pruned
+    }
+
+    /// Duplicate each selected subtree into an active destination folder,
+    /// choosing non-colliding names in the destination while preserving descendants.
+    mutating func pasteCopies(of selection: Set<UUID>, into destination: UUID?) throws -> Set<UUID> {
+        let parentFolder = try folder(destination)
+        let sources = try roots(of: selection)
+        guard !sources.contains(where: isTrashed) else { throw DriveError.missing }
+        if let parentFolder,
+           selection.contains(parentFolder.id) || ancestors(of: parentFolder).contains(where: { selection.contains($0.id) }) {
+            throw DriveError.invalidLocation
+        }
+
+        let children = Dictionary(grouping: items.values.filter { $0.trashedAt == nil }, by: \.parent)
+        var result = self
+        var copies = Set<UUID>()
+        var taken = Set(children[destination, default: []].map { DriveFormat.nameKey($0.name) })
+        var pending = [(source: DriveItem, parent: UUID?, name: String)]()
+        for source in sources {
+            let name = try Self.uniqueName(source.name, excluding: taken)
+            taken.insert(DriveFormat.nameKey(name))
+            pending.append((source, destination, name))
+        }
+
+        let rootIDs = Set(sources.map(\.id))
+        while let (source, parent, name) = pending.popLast() {
+            var copy = DriveItem(parent: parent, name: name, kind: source.kind,
+                                 date: source.created, versions: source.versions)
+            copy.starred = source.starred
+            copy.modified = source.modified
+            try result.insert(copy)
+            if rootIDs.contains(source.id) { copies.insert(copy.id) }
+            for child in children[source.id, default: []] {
+                pending.append((child, copy.id, child.name))
+            }
+        }
+        try result.validate()
+        self = result
+        return copies
+    }
+
+    /// Replay a recorded undo or redo delta after verifying that every affected item
+    /// still matches the expected state.
+    mutating func apply(_ delta: DriveCatalogDelta, reversing: Bool) throws {
+        guard delta.canApply(reversing: reversing, onto: self) else {
+            throw DriveError.conflict
+        }
+        var result = self
+        let targetState = reversing ? delta.before : delta.after
+        for (id, item) in targetState {
+            if let item {
+                result.items[id] = item
+            } else {
+                result.items.removeValue(forKey: id)
+            }
+        }
+        try result.validate()
+        self = result
+    }
+}
+
+/// Minimal before/after item diff used by `UndoManager` to reverse or replay a catalog mutation.
+struct DriveCatalogDelta: Equatable, Sendable {
+    let before: [UUID: DriveItem?]
+    let after: [UUID: DriveItem?]
+
+    var isEmpty: Bool { before.isEmpty && after.isEmpty }
+    var affectedIDs: Set<UUID> { Set(before.keys).union(after.keys) }
+
+    init(from previous: DriveCatalog, to next: DriveCatalog) {
+        var beforeMap: [UUID: DriveItem?] = [:]
+        var afterMap: [UUID: DriveItem?] = [:]
+        let allIDs = Set(previous.items.keys).union(next.items.keys)
+        for id in allIDs {
+            let oldItem = previous.items[id]
+            let newItem = next.items[id]
+            if oldItem != newItem {
+                beforeMap[id] = oldItem
+                afterMap[id] = newItem
+            }
+        }
+        self.before = beforeMap
+        self.after = afterMap
+    }
+
+    func canApply(reversing: Bool, onto catalog: DriveCatalog) -> Bool {
+        let expectedCurrent = reversing ? after : before
+        for (id, expectedItem) in expectedCurrent {
+            if catalog.items[id] != expectedItem {
+                return false
+            }
+        }
+        return true
     }
 }

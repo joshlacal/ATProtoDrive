@@ -3,8 +3,10 @@
 //  ATProtoDriveTests
 //
 
+import AppKit
 import Foundation
 import Petrel
+import SwiftUI
 import Testing
 @testable import ATProtoDrive
 
@@ -104,7 +106,7 @@ struct SpacesBrowserTests {
             SpaceDetailModel.summarizePolicy(.comAtprotoPersonalspacePolicy(.init())) == .personal
         )
 
-        let appURI = try URI(uriString: "https://catbird.blue/oauth-client-metadata.json")
+        let appURI = URI(uriString: "https://catbird.blue/oauth-client-metadata.json")
         let memberSummary = SpaceDetailModel.summarizePolicy(
             .comAtprotoMemberspacePolicy(
                 ComAtprotoMemberspacePolicy(
@@ -150,7 +152,7 @@ struct SpacesBrowserTests {
             repoRev: "3l3vbfz2zsk22"
         )
         let bobDID = try DID(didString: "did:plc:bob456")
-        let appURI = try URI(uriString: "https://catbird.blue/oauth-client-metadata.json")
+        let appURI = URI(uriString: "https://catbird.blue/oauth-client-metadata.json")
 
         let model = SpaceDetailModel()
         await model.load(
@@ -387,10 +389,184 @@ struct SpacesBrowserTests {
         #expect(fields.contains(where: { $0.key == "revision" && $0.value == "4" }))
         #expect(fields.contains(where: { $0.key == "notes" && $0.value == "null" }))
         #expect(fields.contains(where: { $0.key == "author" && $0.isSectionHeader && $0.depth == 0 }))
-        #expect(fields.contains(where: { $0.key == "did" && $0.value == "did:plc:alice123" && $0.depth == 1 }))
+        let didField = fields.first(where: { $0.key == "did" })
+        #expect(didField?.value == "did:plc:alice123")
+        #expect(didField?.depth == 1)
         #expect(fields.contains(where: { $0.key == "tags" && $0.isSectionHeader && $0.value == "2 items" }))
-        #expect(fields.contains(where: { $0.key == "[0]" && $0.value == "spaces" && $0.depth == 1 }))
+        let firstTagField = fields.first(where: { $0.key == "[0]" })
+        #expect(firstTagField?.value == "spaces")
+        #expect(firstTagField?.depth == 1)
 
         #expect(RecordInspectorFieldParser.parseFields(from: "not-json").isEmpty)
+    }
+
+    @Test("SpacePolicySummary titles reflect all access postures cleanly")
+    func testSpacePolicySummaryPostureTitles() {
+        #expect(SpacePolicySummary.personal.title == "Personal Space")
+        #expect(
+            SpacePolicySummary.memberList(
+                publicRead: false,
+                publicWrite: false,
+                allowedApps: [],
+                publishPolicy: false,
+                publishMembers: false
+            ).title == "Member Space"
+        )
+        #expect(
+            SpacePolicySummary.memberList(
+                publicRead: true,
+                publicWrite: true,
+                allowedApps: [],
+                publishPolicy: false,
+                publishMembers: false
+            ).title == "Member Space (Public Read & Write)"
+        )
+        #expect(
+            SpacePolicySummary.group(publicRead: true, unlisted: false, grants: []).title == "Group Space (Public Read)"
+        )
+        #expect(
+            SpacePolicySummary.group(publicRead: false, unlisted: true, grants: []).title == "Group Space"
+        )
+    }
+
+    @MainActor
+    @Test("SpaceListModel.deleteSpace refuses all four Drive backing Space types without network calls")
+    func testDeleteSpaceRefusesAllDriveBackingSpaces() async throws {
+        let account = await makeTestAccount(id: "did:plc:alice123")
+        let protectedTypes = [
+            SpaceDriveStorage.personalType,
+            SpaceDriveStorage.shareType,
+            DriveV3GroupHost.teamDriveSpaceType,
+            DriveSharedFolder.spaceType
+        ]
+        let protectedSpaces = try protectedTypes.enumerated().map { index, spaceType in
+            try SpaceItem(
+                uriString: "at:space/did:plc:alice123/\(spaceType)/item-\(index)",
+                accountDID: account.id
+            )
+        }
+        let regularSpace = try SpaceItem(
+            uriString: "at:space/did:plc:alice123/space.swan.notes/journal",
+            accountDID: account.id
+        )
+
+        #expect(protectedSpaces.allSatisfy { $0.isDriveBackingSpace })
+        #expect(regularSpace.isDriveBackingSpace == false)
+
+        actor CallFlag {
+            var called = false
+            func mark() { called = true }
+        }
+        let transportCalled = CallFlag()
+        let model = SpaceListModel(spaces: protectedSpaces)
+
+        for space in protectedSpaces {
+            await #expect(throws: SpaceDeletionError.protectedDriveSpace(space.spaceType)) {
+                try await model.deleteSpace(
+                    space: space,
+                    account: account,
+                    transport: { _ in
+                        await transportCalled.mark()
+                        return 200
+                    }
+                )
+            }
+        }
+
+        #expect(await transportCalled.called == false)
+        #expect(model.spaces.count == protectedSpaces.count)
+    }
+
+    @MainActor
+    @Test("BrowserSearchFocusTrigger increments request token when action performs")
+    func testBrowserSearchFocusTriggerIncrementsRequest() {
+        let trigger = BrowserSearchFocusTrigger()
+        #expect(trigger.request == 0)
+
+        let action = trigger.action
+        action.perform()
+        #expect(trigger.request == 1)
+
+        trigger.action.perform()
+        #expect(trigger.request == 2)
+    }
+
+    @Test("RecordTableView.filterRows matches collection, rkey, and cid case-insensitively")
+    func testRecordTableFilterRows() {
+        let rows = [
+            RecordRow(
+                uri: "at:space/did:plc:space1/com.atproto.feed/main/did:plc:alice/app.bsky.feed.post/3l3vbfz",
+                collection: "app.bsky.feed.post",
+                rkey: "3l3vbfz",
+                cid: "bafyreih321aaa",
+                json: "{}"
+            ),
+            RecordRow(
+                uri: "at:space/did:plc:space1/com.atproto.feed/main/did:plc:alice/app.bsky.actor.profile/self",
+                collection: "app.bsky.actor.profile",
+                rkey: "self",
+                cid: "bafyreih999zzz",
+                json: "{}"
+            ),
+            RecordRow(
+                uri: "at:space/did:plc:space1/com.atproto.feed/main/did:plc:alice/app.bsky.feed.like/3l3vb99",
+                collection: "app.bsky.feed.like",
+                rkey: "3l3vb99",
+                cid: "bafyreih555mmm",
+                json: "{}"
+            )
+        ]
+
+        #expect(RecordTableView.filterRows(rows, query: "").count == 3)
+        #expect(RecordTableView.filterRows(rows, query: "   \n  ").count == 3)
+        #expect(RecordTableView.filterRows(rows, query: "APP.BSKY.ACTOR.PROFILE").map(\.rkey) == ["self"])
+        #expect(RecordTableView.filterRows(rows, query: "3L3VBFZ").map(\.collection) == ["app.bsky.feed.post"])
+        #expect(RecordTableView.filterRows(rows, query: "BAFYREIH555").map(\.rkey) == ["3l3vb99"])
+        #expect(RecordTableView.filterRows(rows, query: "nonexistent-record-token").isEmpty)
+    }
+
+    @MainActor
+    @Test("renders offscreen Create Space sheet and Space Detail snapshots when snapshot dir is configured")
+    func captureSpacesSnapshotsIfRequested() async throws {
+        guard let dir = try OmniPaletteTests.snapshotOutputDirectory() else {
+            return
+        }
+
+        let account = await makeTestAccount(id: "did:plc:alice123", handle: "alice.bsky.social")
+        let accountStore = AccountStore()
+
+        let createSheet = CreateSpaceSheet(account: account)
+            .environment(accountStore)
+        try OmniPaletteTests.renderSnapshot(
+            view: createSheet.preferredColorScheme(.dark),
+            appearance: NSAppearance(named: .darkAqua),
+            size: CGSize(width: 520, height: 560),
+            to: dir.appendingPathComponent("create-space-sheet-dark.png")
+        )
+
+        let space = try SpaceItem(
+            uriString: "at:space/did:plc:alice123/space.swan.drive/work-docs",
+            accountDID: "did:plc:alice123",
+            repoRev: "3l3vbfz2zsk22",
+            spaceRev: "3l3vbfz2zsk77"
+        )
+        let policySheet = SpacePolicyEditorSheet(
+            space: space,
+            currentPolicy: .memberList(
+                publicRead: true,
+                publicWrite: false,
+                allowedApps: ["https://catbird.blue/oauth-client-metadata.json"],
+                publishPolicy: true,
+                publishMembers: false
+            ),
+            account: account,
+            model: SpaceDetailModel()
+        )
+        try OmniPaletteTests.renderSnapshot(
+            view: policySheet.preferredColorScheme(.dark),
+            appearance: NSAppearance(named: .darkAqua),
+            size: CGSize(width: 540, height: 560),
+            to: dir.appendingPathComponent("space-policy-sheet-dark.png")
+        )
     }
 }

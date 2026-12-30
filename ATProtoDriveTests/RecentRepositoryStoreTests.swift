@@ -132,4 +132,89 @@ struct RecentRepositoryStoreTests {
         let newDiskEnvelope = try JSONDecoder().decode(RecentRepositoryEnvelope.self, from: newDiskData)
         #expect(newDiskEnvelope.entries.count == 1)
     }
+
+    @MainActor
+    @Test("recents preserve resolved handle on DID reopen, filter blank DIDs, and support remove/clear")
+    func recentRepositoryHandlePreservationAndRemoval() async {
+        let persistence = MemoryRecentRepositoryPersistence()
+        let store = RecentRepositoryStore(persistence: persistence, maximumCount: 5)
+        let did = ResolvedRepository.fixture.did
+        let secondDID = ResolvedRepository.secondFixture.did
+
+        // Blank DID entry is ignored cleanly
+        await store.remember(.init(
+            did: "   ",
+            handle: "blank.test",
+            pdsURL: ResolvedRepository.fixture.pdsURL,
+            lastOpenedAt: Date(timeIntervalSince1970: 50)
+        ))
+        #expect(store.entries.isEmpty)
+
+        // Initial open with resolved handle
+        await store.remember(.init(
+            did: did,
+            handle: "  alice.test  ",
+            pdsURL: ResolvedRepository.fixture.pdsURL,
+            lastOpenedAt: Date(timeIntervalSince1970: 100)
+        ))
+        #expect(store.entries.first?.handle == "alice.test")
+
+        // Reopen same repository by DID without handle must retain previously known handle
+        await store.remember(.init(
+            did: did,
+            handle: nil,
+            pdsURL: ResolvedRepository.fixture.pdsURL,
+            lastOpenedAt: Date(timeIntervalSince1970: 200)
+        ))
+        #expect(store.entries.count == 1)
+        #expect(store.entries.first?.handle == "alice.test")
+        #expect(store.entries.first?.lastOpenedAt == Date(timeIntervalSince1970: 200))
+
+        // Add a second entry, remove single entry, then clear
+        let second = OpenedRepositorySummary(
+            did: secondDID,
+            handle: "bob.test",
+            pdsURL: ResolvedRepository.secondFixture.pdsURL,
+            lastOpenedAt: Date(timeIntervalSince1970: 300)
+        )
+        await store.remember(second)
+        #expect(store.entries.count == 2)
+
+        await store.remove(id: second.id)
+        #expect(store.entries.map(\.did) == [did])
+
+        await store.clear()
+        #expect(store.entries.isEmpty)
+        #expect(store.failure == nil)
+    }
+
+    @Test("file persistence enforces private permissions and rejects oversized files")
+    func filePersistencePermissionsAndSizeCap() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fileURL = tempDir.appendingPathComponent("RecentRepositories-v1.json")
+        let persistence = FileRecentRepositoryPersistence(fileURL: fileURL)
+        let store = await RecentRepositoryStore(persistence: persistence, maximumCount: 5)
+        await store.remember(.init(
+            did: ResolvedRepository.fixture.did,
+            handle: "alice.test",
+            pdsURL: ResolvedRepository.fixture.pdsURL
+        ))
+
+        let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+        let permissions = (attributes[.posixPermissions] as? NSNumber)?.intValue
+        #expect(permissions == 0o600)
+
+        // Write an oversized file exceeding maximumFileBytes and confirm restore fails cleanly
+        let oversized = Data(repeating: 0x20, count: FileRecentRepositoryPersistence.maximumFileBytes + 64)
+        try oversized.write(to: fileURL)
+        let freshStore = await RecentRepositoryStore(persistence: persistence, maximumCount: 5)
+        await freshStore.restore()
+        let loadFailure = await freshStore.failure
+        #expect(loadFailure != nil)
+        let restoredEntries = await freshStore.entries
+        #expect(restoredEntries.isEmpty)
+    }
 }

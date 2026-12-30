@@ -11,6 +11,7 @@ import Petrel
 
 public enum AccountConnectionStatus: String, Hashable, Sendable {
     case connected
+    case connectedNoSpaces
     case reconnecting
     case needsAttention
     case disconnected
@@ -19,6 +20,8 @@ public enum AccountConnectionStatus: String, Hashable, Sendable {
         switch self {
         case .connected:
             return "Connected"
+        case .connectedNoSpaces:
+            return "Connected (No Spaces)"
         case .reconnecting:
             return "Reconnecting…"
         case .needsAttention:
@@ -32,6 +35,8 @@ public enum AccountConnectionStatus: String, Hashable, Sendable {
         switch self {
         case .connected:
             return "checkmark.circle.fill"
+        case .connectedNoSpaces:
+            return "info.circle.fill"
         case .reconnecting:
             return "arrow.triangle.2.circlepath.circle.fill"
         case .needsAttention:
@@ -332,6 +337,21 @@ public struct AccountDiagnosticsSnapshot: Hashable, Sendable {
         resolvedPDSURL != nil
     }
 
+    public var supportsSpaces: Bool {
+        hasValidPDSService && hasSpaceKEMKey && hasSpaceHostService
+    }
+
+    public var missingSpacesCapabilities: [String] {
+        var missing: [String] = []
+        if !hasSpaceKEMKey {
+            missing.append("#atproto_kem")
+        }
+        if !hasSpaceHostService {
+            missing.append("#atproto_space_host")
+        }
+        return missing
+    }
+
     public var authModeDisplayTitle: String {
         switch authMode {
         case .cab:
@@ -347,6 +367,51 @@ public struct AccountDiagnosticsSnapshot: Hashable, Sendable {
             return "Client Assertion Backend (DPoP-bound confidential OAuth client)"
         case .publicOAuth:
             return "Native public OAuth client (PAR, PKCE, and DPoP)"
+        }
+    }
+
+    public var scopeDiff: OAuthScopeDiff {
+        AccountStatusModel.diffScopes(requested: requestedScopes, granted: grantedScopes)
+    }
+
+    /// Plain-language summary of what this connected account currently supports.
+    public var readinessSummary: String {
+        switch status {
+        case .connected:
+            if scopeDiff.grantedScopesReported && scopeDiff.hasMissingGrants {
+                return "Connected, but some Drive permissions need a quick reconnect."
+            }
+            return "Ready for My Drive, Spaces, and public repositories."
+        case .connectedNoSpaces:
+            return "Public repositories work; My Drive and Spaces require a Spaces-capable server."
+        case .reconnecting:
+            return "Reconnecting your account via OAuth…"
+        case .needsAttention:
+            return "This account needs attention before syncing."
+        case .disconnected:
+            return "Not connected to ATProtoDrive."
+        }
+    }
+
+    /// Concise next-step guidance when user action is helpful, or `nil` when healthy.
+    public var actionableGuidance: String? {
+        switch status {
+        case .connected:
+            if scopeDiff.grantedScopesReported && scopeDiff.hasMissingGrants {
+                return "Choose Reconnect Account to grant the latest Drive and blob upload permissions."
+            }
+            return nil
+        case .connectedNoSpaces:
+            let missing = missingSpacesCapabilities.joined(separator: " and ")
+            return missing.isEmpty
+                ? "Your server does not advertise Spaces support yet."
+                : "Your DID document is missing \(missing). Public repository browsing remains available."
+        case .reconnecting:
+            return "Complete sign-in in your browser to restore access."
+        case .needsAttention:
+            return "Choose Reconnect Account or run a live server check to verify your DID document and PDS."
+        case .disconnected:
+            return "Connect this account to browse My Drive and permissioned Spaces."
         }
     }
 }
@@ -650,13 +715,7 @@ public final class AccountStatusModel {
         probingTargetsByDID[did] = active
 
         defer {
-            var remaining = probingTargetsByDID[did] ?? []
-            remaining.remove(target)
-            if remaining.isEmpty {
-                probingTargetsByDID.removeValue(forKey: did)
-            } else {
-                probingTargetsByDID[did] = remaining
-            }
+            clearProbingTarget(target, for: did)
         }
 
         if snapshotsByDID[did] == nil {
@@ -664,42 +723,7 @@ public final class AccountStatusModel {
         }
 
         let snapshot = snapshotsByDID[did]
-        let result: AccountDiagnosticProbeResult
-
-        switch target {
-        case .pds:
-            if let pdsURL = snapshot?.resolvedPDSURL {
-                result = await runHTTPProbe(
-                    target: .pds,
-                    baseURL: pdsURL
-                )
-            } else {
-                result = AccountDiagnosticProbeResult(
-                    target: .pds,
-                    outcome: .missing(detail: "Missing or invalid #atproto_pds endpoint in DID document"),
-                    latencyMilliseconds: 0,
-                    probedAt: now()
-                )
-            }
-
-        case .kem:
-            result = await runKEMProbe(for: did)
-
-        case .spaceHost:
-            if let spaceHostURL = snapshot?.spaceHostURL {
-                result = await runHTTPProbe(
-                    target: .spaceHost,
-                    baseURL: spaceHostURL
-                )
-            } else {
-                result = AccountDiagnosticProbeResult(
-                    target: .spaceHost,
-                    outcome: .missing(detail: "Not published (uses #atproto_pds)"),
-                    latencyMilliseconds: 0,
-                    probedAt: now()
-                )
-            }
-        }
+        let result = await executeProbe(target: target, did: did, snapshot: snapshot)
 
         var results = probeResultsByDID[did] ?? [:]
         results[target] = result
@@ -708,17 +732,137 @@ public final class AccountStatusModel {
     }
 
     public func probeAll(for account: AccountStore.Account) async {
-        if snapshotsByDID[account.id] == nil {
+        let did = account.id
+        let targets = AccountDiagnosticProbeTarget.allCases
+
+        var active = probingTargetsByDID[did] ?? []
+        active.formUnion(targets)
+        probingTargetsByDID[did] = active
+
+        defer {
+            for target in targets {
+                clearProbingTarget(target, for: did)
+            }
+        }
+
+        if snapshotsByDID[did] == nil {
             await load(account: account)
         }
-        for target in AccountDiagnosticProbeTarget.allCases {
-            _ = await probe(target: target, for: account)
+
+        let snapshot = snapshotsByDID[did]
+        let probeEndpoint = self.probeEndpoint
+        let fetchDocument = self.fetchDocument
+        let allowLocalhostDevelopment = self.allowLocalhostDevelopment
+        let now = self.now
+
+        await withTaskGroup(of: (AccountDiagnosticProbeTarget, AccountDiagnosticProbeResult).self) { group in
+            for target in targets {
+                group.addTask {
+                    let result = await Self.executeDetachedProbe(
+                        target: target,
+                        did: did,
+                        snapshot: snapshot,
+                        probeEndpoint: probeEndpoint,
+                        fetchDocument: fetchDocument,
+                        allowLocalhostDevelopment: allowLocalhostDevelopment,
+                        now: now
+                    )
+                    return (target, result)
+                }
+            }
+
+            for await (target, result) in group {
+                var results = probeResultsByDID[did] ?? [:]
+                results[target] = result
+                probeResultsByDID[did] = results
+                clearProbingTarget(target, for: did)
+            }
         }
     }
 
-    private func runHTTPProbe(
+    private func clearProbingTarget(_ target: AccountDiagnosticProbeTarget, for did: String) {
+        var remaining = probingTargetsByDID[did] ?? []
+        remaining.remove(target)
+        if remaining.isEmpty {
+            probingTargetsByDID.removeValue(forKey: did)
+        } else {
+            probingTargetsByDID[did] = remaining
+        }
+    }
+
+    private func executeProbe(
         target: AccountDiagnosticProbeTarget,
-        baseURL: URL
+        did: String,
+        snapshot: AccountDiagnosticsSnapshot?
+    ) async -> AccountDiagnosticProbeResult {
+        await Self.executeDetachedProbe(
+            target: target,
+            did: did,
+            snapshot: snapshot,
+            probeEndpoint: probeEndpoint,
+            fetchDocument: fetchDocument,
+            allowLocalhostDevelopment: allowLocalhostDevelopment,
+            now: now
+        )
+    }
+
+    nonisolated private static func executeDetachedProbe(
+        target: AccountDiagnosticProbeTarget,
+        did: String,
+        snapshot: AccountDiagnosticsSnapshot?,
+        probeEndpoint: EndpointProbeTransport,
+        fetchDocument: DIDDocumentFetch,
+        allowLocalhostDevelopment: Bool,
+        now: @Sendable () -> Date
+    ) async -> AccountDiagnosticProbeResult {
+        switch target {
+        case .pds:
+            if let pdsURL = snapshot?.resolvedPDSURL {
+                return await runHTTPProbe(
+                    target: .pds,
+                    baseURL: pdsURL,
+                    probeEndpoint: probeEndpoint,
+                    now: now
+                )
+            }
+            return AccountDiagnosticProbeResult(
+                target: .pds,
+                outcome: .missing(detail: "Missing or invalid #atproto_pds endpoint in DID document"),
+                latencyMilliseconds: 0,
+                probedAt: now()
+            )
+
+        case .kem:
+            return await runKEMProbe(
+                for: did,
+                fetchDocument: fetchDocument,
+                allowLocalhostDevelopment: allowLocalhostDevelopment,
+                now: now
+            )
+
+        case .spaceHost:
+            if let spaceHostURL = snapshot?.spaceHostURL {
+                return await runHTTPProbe(
+                    target: .spaceHost,
+                    baseURL: spaceHostURL,
+                    probeEndpoint: probeEndpoint,
+                    now: now
+                )
+            }
+            return AccountDiagnosticProbeResult(
+                target: .spaceHost,
+                outcome: .missing(detail: "Not published (uses #atproto_pds)"),
+                latencyMilliseconds: 0,
+                probedAt: now()
+            )
+        }
+    }
+
+    nonisolated private static func runHTTPProbe(
+        target: AccountDiagnosticProbeTarget,
+        baseURL: URL,
+        probeEndpoint: EndpointProbeTransport,
+        now: @Sendable () -> Date
     ) async -> AccountDiagnosticProbeResult {
         let probeURL = baseURL.appendingPathComponent("xrpc").appendingPathComponent("_health")
         let clock = ContinuousClock()
@@ -754,7 +898,12 @@ public final class AccountStatusModel {
         }
     }
 
-    private func runKEMProbe(for did: String) async -> AccountDiagnosticProbeResult {
+    nonisolated private static func runKEMProbe(
+        for did: String,
+        fetchDocument: DIDDocumentFetch,
+        allowLocalhostDevelopment: Bool,
+        now: @Sendable () -> Date
+    ) async -> AccountDiagnosticProbeResult {
         let clock = ContinuousClock()
         let start = clock.now
 
@@ -1029,11 +1178,18 @@ public final class AccountStatusModel {
             }
         } else if spaceHostMatches.count > 1 {
             notes.append("Multiple #atproto_space_host entries found; strict policy ignores ambiguous service entries.")
+        } else {
+            notes.append("No #atproto_space_host service published in DID document; My Drive and Spaces require a Spaces-capable host.")
         }
 
-        let status: AccountConnectionStatus = (pdsFailure || sessionMismatchNote != nil)
-            ? .needsAttention
-            : .connected
+        let status: AccountConnectionStatus
+        if pdsFailure || sessionMismatchNote != nil {
+            status = .needsAttention
+        } else if !hasSpaceKEMKey || !hasSpaceHostService {
+            status = .connectedNoSpaces
+        } else {
+            status = .connected
+        }
 
         let diagnosticNote = notes.isEmpty ? nil : notes.joined(separator: " ")
 
