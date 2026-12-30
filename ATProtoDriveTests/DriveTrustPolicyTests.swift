@@ -319,7 +319,10 @@ struct DriveTrustPolicyTests {
             storage: library.disk,
             library: library,
             queue: .inMemory(),
-            teamDrive: Self.makeTeamDriveMetadata()
+            teamDrive: Self.makeTeamDriveMetadata(),
+            locksRoot: dir.root.appendingPathComponent("Locks"),
+            syncStateRoot: dir.root.appendingPathComponent("SyncState"),
+            vaultKeyStore: InMemoryDriveVaultKeyStore()
         )
         defer { teamBrowser.clearPreview() }
         await teamBrowser.load(synchronize: false)
@@ -351,7 +354,10 @@ struct DriveTrustPolicyTests {
             storage: library.disk,
             library: library,
             queue: .inMemory(),
-            readOnly: true
+            readOnly: true,
+            locksRoot: dir.root.appendingPathComponent("Locks"),
+            syncStateRoot: dir.root.appendingPathComponent("SyncState"),
+            vaultKeyStore: InMemoryDriveVaultKeyStore()
         )
         defer { sharedCopyBrowser.clearPreview() }
         await sharedCopyBrowser.load(synchronize: false)
@@ -386,7 +392,10 @@ struct DriveTrustPolicyTests {
             storage: library.disk,
             library: library,
             queue: .inMemory(),
-            teamDrive: Self.makeTeamDriveMetadata()
+            teamDrive: Self.makeTeamDriveMetadata(),
+            locksRoot: dir.root.appendingPathComponent("Locks"),
+            syncStateRoot: dir.root.appendingPathComponent("SyncState"),
+            vaultKeyStore: InMemoryDriveVaultKeyStore()
         )
         defer { teamBrowser.clearPreview() }
         await teamBrowser.load(synchronize: false)
@@ -439,7 +448,10 @@ struct DriveTrustPolicyTests {
             storage: library.disk,
             library: library,
             queue: .inMemory(),
-            teamDrive: Self.makeTeamDriveMetadata()
+            teamDrive: Self.makeTeamDriveMetadata(),
+            locksRoot: dir.root.appendingPathComponent("Locks"),
+            syncStateRoot: dir.root.appendingPathComponent("SyncState"),
+            vaultKeyStore: InMemoryDriveVaultKeyStore()
         )
         await teamBrowser.load(synchronize: false)
         #expect(teamBrowser.trustOrigin == .teamSharedDrive)
@@ -480,7 +492,10 @@ struct DriveTrustPolicyTests {
             storage: library.disk,
             library: library,
             queue: .inMemory(),
-            readOnly: true
+            readOnly: true,
+            locksRoot: dir.root.appendingPathComponent("Locks"),
+            syncStateRoot: dir.root.appendingPathComponent("SyncState"),
+            vaultKeyStore: InMemoryDriveVaultKeyStore()
         )
         await sharedCopyBrowser.load(synchronize: false)
         #expect(sharedCopyBrowser.trustOrigin == .sharedCopy)
@@ -514,7 +529,14 @@ struct DriveTrustPolicyTests {
         let activeStep = try await DriveFiles.text("<html>remote active</html>", named: "Conflict.html", parent: nil, catalog: safeStep.catalog, storage: library.disk)
         let activeID = try #require(activeStep.selection.first)
 
-        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        let browser = DriveBrowser(
+            storage: library.disk,
+            library: library,
+            queue: .inMemory(),
+            locksRoot: dir.root.appendingPathComponent("Locks"),
+            syncStateRoot: dir.root.appendingPathComponent("SyncState"),
+            vaultKeyStore: InMemoryDriveVaultKeyStore()
+        )
         await browser.load(synchronize: false)
 
         let activeItem = try #require(browser.catalog.items[activeID])
