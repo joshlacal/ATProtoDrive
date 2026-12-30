@@ -270,12 +270,14 @@ actor DriveScheduledBackupMonitor {
 
         let previousOverdue = config.overdueLibraryIDs
         let previousUnbackedUp = config.unbackedUpLibraryIDs
+        let overdueSnapshot = overdueLibraryIDs
+        let unbackedUpSnapshot = unbackedUpLibraryIDs
         let aggregatedError = errors.isEmpty ? nil : errors.values.sorted().joined(separator: " ")
 
         _ = try? await configStore.updateScheduledBackupConfig {
             $0.lastCheckedAt = timestamp
-            $0.overdueLibraryIDs = overdueLibraryIDs
-            $0.unbackedUpLibraryIDs = unbackedUpLibraryIDs
+            $0.overdueLibraryIDs = overdueSnapshot
+            $0.unbackedUpLibraryIDs = unbackedUpSnapshot
             $0.lastError = aggregatedError
         }
 

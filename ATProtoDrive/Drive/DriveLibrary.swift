@@ -238,13 +238,23 @@ enum DriveTransferReplayer {
                    let version = item.versions.first(where: { $0.id == versionID }) {
                     var single = DriveCatalog()
                     try single.insert(DriveItem(parent: nil, name: item.name, kind: .file, date: version.date, versions: [version]))
-                    return try await DriveFiles.export(single, from: source, to: destination) { done, total in
+                    return try await DriveFiles.export(
+                        single,
+                        from: source,
+                        to: destination,
+                        progress: { done, total in
+                            report(.running, done, total)
+                        }
+                    )
+                }
+                return try await DriveFiles.export(
+                    catalog.projection(of: Set(itemIDs)),
+                    from: source,
+                    to: destination,
+                    progress: { done, total in
                         report(.running, done, total)
                     }
-                }
-                return try await DriveFiles.export(catalog.projection(of: Set(itemIDs)), from: source, to: destination) { done, total in
-                    report(.running, done, total)
-                }
+                )
             }
 
         case .driveOfflineSync(let accountDID, let teamSpaceURI, let enable, let preserve):
