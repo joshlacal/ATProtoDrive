@@ -3623,6 +3623,8 @@ extension DriveExperienceTests {
             queue: .inMemory(),
             readOnly: true,
             teamDrive: teamDrive,
+            locksRoot: directory.root.appendingPathComponent("Locks"),
+            syncStateRoot: directory.root.appendingPathComponent("SyncState"),
             vaultKeyStore: vaultStore
         )
 

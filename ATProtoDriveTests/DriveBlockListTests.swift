@@ -86,7 +86,14 @@ struct DriveBlockListTests {
         try draft.addVersion(changed, to: id)
         let source = DriveRecordingSource(comparison.1)
         let second = try await folder.disk.save(draft, replacing: first.catalog, from: source)
-        #expect(await source.asked.map(\.index) == [0, 1])
+        // The block runner schedules reads concurrently. Require every new block
+        // exactly once, and verify the stored order independently.
+        let requests = await source.asked.sorted { $0.index < $1.index }
+        #expect(requests.map(\.index) == [0, 1])
+        #expect(requests.map(\.key) == changed.blocks)
+        let stored = try #require(second.items[id]?.current)
+        let bytesRead = try await DriveFiles.read(stored, from: folder.disk, maximum: DriveFormat.blockSize + 10)
+        #expect(bytesRead == bytes(DriveFormat.blockSize + 10, seed: 9))
 
         var renamed = second
         try renamed.rename(id, to: "Renamed.bin")
