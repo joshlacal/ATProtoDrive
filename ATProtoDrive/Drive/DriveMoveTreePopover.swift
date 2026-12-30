@@ -93,10 +93,9 @@ enum DriveMoveTreeNavigator {
             return NavigationOutcome(expanded: expanded, highlightedID: highlightedID, handled: false)
         }
         let parentDepth = row.node.depth - 1
-        for candidateIndex in stride(from: index - 1, through: 0, by: -1) {
-            if rows[candidateIndex].node.depth == parentDepth {
-                return NavigationOutcome(expanded: expanded, highlightedID: rows[candidateIndex].id, handled: true)
-            }
+        for candidateIndex in stride(from: index - 1, through: 0, by: -1)
+        where rows[candidateIndex].node.depth == parentDepth {
+            return NavigationOutcome(expanded: expanded, highlightedID: rows[candidateIndex].id, handled: true)
         }
         return NavigationOutcome(expanded: expanded, highlightedID: highlightedID, handled: false)
     }
@@ -584,6 +583,7 @@ struct DriveMoveTreePopover: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(row.isExpanded ? "Collapse \(row.node.name)" : "Expand \(row.node.name)")
+                .accessibilityValue(row.isExpanded ? "Expanded" : "Collapsed")
             } else {
                 Spacer().frame(width: 14)
             }

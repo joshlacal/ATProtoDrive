@@ -5,6 +5,64 @@ import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Bounded, cancellation-aware async slot limiter used to cap concurrent PDS fetches
+/// and CPU-intensive ImageIO decodes without blocking cache actors.
+private actor PublicBlobThumbnailSlotLimiter {
+    private let limit: Int
+    private var active = 0
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+
+    init(limit: Int) {
+        self.limit = max(1, limit)
+    }
+
+    /// Acquires a slot, returning `true` if acquired or `false` if cancelled while waiting.
+    func acquire() async -> Bool {
+        if Task.isCancelled { return false }
+        if active < limit {
+            active += 1
+            return true
+        }
+
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
+                if active < limit {
+                    active += 1
+                    continuation.resume(returning: true)
+                    return
+                }
+                waiters.append((id: waiterID, continuation: continuation))
+            }
+        } onCancel: {
+            Task {
+                await self.cancelWaiter(id: waiterID)
+            }
+        }
+    }
+
+    /// Releases a held slot, handing it directly to the next queued waiter if present.
+    func release() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.continuation.resume(returning: true)
+            return
+        }
+        active = max(0, active - 1)
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let index = waiters.firstIndex(where: { $0.id == id }) {
+            let waiter = waiters.remove(at: index)
+            waiter.continuation.resume(returning: false)
+        }
+    }
+}
+
 /// Bounded, memory-only lazy thumbnail cache for public AT Protocol image blobs.
 ///
 /// Security & performance invariants:
@@ -12,26 +70,30 @@ import UniformTypeIdentifiers
 /// - Strictly blocks active/download-only formats (`BlobPayloadService.isActiveDownloadOnlyFormat`)
 ///   on both declared record metadata and the verified HTTP `Content-Type` header.
 /// - Verifies CIDv1 SHA-256 digests before decoding any image bytes.
-/// - Caps both in-memory cache size and concurrent PDS fetches so contact sheets scroll at 60fps.
+/// - Caps both in-memory cache size and concurrent PDS fetches/decodes so contact sheets scroll at 60fps.
 public actor PublicBlobThumbnailCache {
     public static let defaultMaximumBytes = 16 * 1024 * 1024
     public static let defaultMaximumSide = 320
     public static let defaultMaxConcurrentFetches = 4
+    static let defaultMaxConcurrentDecodes = max(2, min(ProcessInfo.processInfo.activeProcessorCount, 4))
+
+    typealias ThumbnailDecoder = @Sendable (Data, Int) -> CGImage?
+
+    private struct InFlightEntry {
+        let id: UUID
+        let task: Task<Void, Never>
+        var waiters: [UUID: CheckedContinuation<CGImage?, Never>] = [:]
+    }
 
     private let cache = NSCache<NSString, CGImage>()
     private let maximumBytes: Int
     private let maximumSide: Int
-    private let maxConcurrentFetches: Int
+    private let fetchLimiter: PublicBlobThumbnailSlotLimiter
+    private let decodeLimiter: PublicBlobThumbnailSlotLimiter
+    private let decode: ThumbnailDecoder
 
-    private struct FetchWaiter {
-        let id: UUID
-        let continuation: CheckedContinuation<Bool, Never>
-    }
-
-    private var activeFetches = 0
-    private var waiters: [FetchWaiter] = []
-    private var inFlight: [BlobLocator: Task<CGImage?, Never>] = [:]
-    private var inFlightWaiters: [BlobLocator: Set<UUID>] = [:]
+    private var inFlight: [BlobLocator: InFlightEntry] = [:]
+    private var generation: UInt64 = 0
 
     public init(
         maximumBytes: Int = PublicBlobThumbnailCache.defaultMaximumBytes,
@@ -42,13 +104,42 @@ public actor PublicBlobThumbnailCache {
     ) {
         self.maximumBytes = max(1, maximumBytes)
         self.maximumSide = max(32, maximumSide)
-        self.maxConcurrentFetches = max(1, maxConcurrentFetches)
+        self.fetchLimiter = PublicBlobThumbnailSlotLimiter(limit: maxConcurrentFetches)
+        self.decodeLimiter = PublicBlobThumbnailSlotLimiter(limit: Self.defaultMaxConcurrentDecodes)
+        self.decode = Self.decodeThumbnail(from:maxPixelSize:)
+        cache.totalCostLimit = totalCostLimit
+        cache.countLimit = countLimit
+    }
+
+    init(
+        maximumBytes: Int = PublicBlobThumbnailCache.defaultMaximumBytes,
+        maximumSide: Int = PublicBlobThumbnailCache.defaultMaximumSide,
+        maxConcurrentFetches: Int = PublicBlobThumbnailCache.defaultMaxConcurrentFetches,
+        maxConcurrentDecodes: Int = PublicBlobThumbnailCache.defaultMaxConcurrentDecodes,
+        totalCostLimit: Int = 24 * 1024 * 1024,
+        countLimit: Int = 160,
+        decoder: @escaping ThumbnailDecoder
+    ) {
+        self.maximumBytes = max(1, maximumBytes)
+        self.maximumSide = max(32, maximumSide)
+        self.fetchLimiter = PublicBlobThumbnailSlotLimiter(limit: maxConcurrentFetches)
+        self.decodeLimiter = PublicBlobThumbnailSlotLimiter(limit: maxConcurrentDecodes)
+        self.decode = decoder
         cache.totalCostLimit = totalCostLimit
         cache.countLimit = countLimit
     }
 
     public func clear() {
+        generation &+= 1
         cache.removeAllObjects()
+        let entries = Array(inFlight.values)
+        inFlight.removeAll()
+        for entry in entries {
+            entry.task.cancel()
+            for continuation in entry.waiters.values {
+                continuation.resume(returning: nil)
+            }
+        }
     }
 
     public func cachedThumbnail(for locator: BlobLocator) -> CGImage? {
@@ -77,130 +168,147 @@ public actor PublicBlobThumbnailCache {
         guard Self.supportsThumbnail(for: blob, maximumBytes: maximumBytes) else { return nil }
         guard !Task.isCancelled else { return nil }
 
-        let cacheKey = blob.locator.stableID
-        if let hit = cache.object(forKey: cacheKey as NSString) {
+        let locator = blob.locator
+        let cacheKey = locator.stableID as NSString
+        if let hit = cache.object(forKey: cacheKey) {
             return hit
         }
 
-        let locator = blob.locator
-        let task: Task<CGImage?, Never>
-        if let existing = inFlight[locator] {
-            task = existing
-        } else {
-            let maxBytes = maximumBytes
-            let maxSide = maximumSide
-            let created = Task<CGImage?, Never> {
-                guard await self.acquireFetchSlot() else { return nil }
-                defer { self.releaseFetchSlot() }
-
-                guard !Task.isCancelled else { return nil }
-                guard let verified = try? await payloadService.fetchVerifiedBlob(locator, maxBytes: maxBytes) else {
-                    return nil
-                }
-                guard !Task.isCancelled else { return nil }
-
-                if let verifiedMIME = verified.contentType {
-                    guard !BlobPayloadService.isActiveDownloadOnlyFormat(mimeType: verifiedMIME),
-                          BlobPayloadService.isInlinePreviewableImage(mimeType: verifiedMIME) else {
-                        return nil
-                    }
-                }
-
-                // Decode off-actor so ImageIO work never blocks cached thumbnail lookups.
-                let data = verified.data
-                let decoded = await Task.detached(priority: .utility) {
-                    Self.decodeThumbnail(from: data, maxPixelSize: maxSide)
-                }.value
-                guard let decoded, !Task.isCancelled else {
-                    return nil
-                }
-
-                self.storeThumbnail(decoded, forKey: cacheKey)
-                return decoded
-            }
-            inFlight[locator] = created
-            task = created
-        }
-
         let waiterID = UUID()
-        inFlightWaiters[locator, default: []].insert(waiterID)
-        defer {
-            removeInFlightWaiter(waiterID, for: locator, task: task, cancelIfEmpty: false)
-        }
-
-        let image = await withTaskCancellationHandler {
-            await task.value
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<CGImage?, Never>) in
+                if Task.isCancelled {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                if let hit = cache.object(forKey: cacheKey) {
+                    continuation.resume(returning: hit)
+                    return
+                }
+                if inFlight[locator] == nil {
+                    inFlight[locator] = startInFlight(for: blob, using: payloadService)
+                }
+                inFlight[locator]?.waiters[waiterID] = continuation
+            }
         } onCancel: {
             Task {
-                await self.removeInFlightWaiter(waiterID, for: locator, task: task, cancelIfEmpty: true)
+                await self.cancelWaiter(locator: locator, waiterID: waiterID)
             }
         }
-        return Task.isCancelled ? nil : image
     }
 
-    private func removeInFlightWaiter(
-        _ waiterID: UUID,
-        for locator: BlobLocator,
-        task: Task<CGImage?, Never>,
-        cancelIfEmpty: Bool
-    ) {
-        guard var active = inFlightWaiters[locator] else { return }
-        active.remove(waiterID)
-        if active.isEmpty {
-            inFlightWaiters.removeValue(forKey: locator)
-            if inFlight[locator] == task {
-                inFlight.removeValue(forKey: locator)
-                if cancelIfEmpty {
-                    task.cancel()
-                }
+    private func startInFlight(
+        for blob: BlobDescriptor,
+        using payloadService: BlobPayloadService
+    ) -> InFlightEntry {
+        let locator = blob.locator
+        let cacheKey = locator.stableID
+        let maxBytes = maximumBytes
+        let maxSide = maximumSide
+        let entryID = UUID()
+        let startGeneration = generation
+        let fetchLimiter = self.fetchLimiter
+        let decodeLimiter = self.decodeLimiter
+        let decode = self.decode
+
+        let workTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let image = await Self.fetchAndDecodeThumbnail(
+                locator: locator,
+                maxBytes: maxBytes,
+                maxSide: maxSide,
+                payloadService: payloadService,
+                fetchLimiter: fetchLimiter,
+                decodeLimiter: decodeLimiter,
+                decode: decode
+            )
+
+            await self?.completeInFlight(
+                locator: locator,
+                cacheKey: cacheKey,
+                entryID: entryID,
+                generation: startGeneration,
+                image: image
+            )
+        }
+
+        return InFlightEntry(id: entryID, task: workTask)
+    }
+
+    nonisolated private static func fetchAndDecodeThumbnail(
+        locator: BlobLocator,
+        maxBytes: Int,
+        maxSide: Int,
+        payloadService: BlobPayloadService,
+        fetchLimiter: PublicBlobThumbnailSlotLimiter,
+        decodeLimiter: PublicBlobThumbnailSlotLimiter,
+        decode: ThumbnailDecoder
+    ) async -> CGImage? {
+        guard await fetchLimiter.acquire() else { return nil }
+        let verified: VerifiedBlobPayload?
+        if Task.isCancelled {
+            await fetchLimiter.release()
+            return nil
+        }
+        verified = try? await payloadService.fetchVerifiedBlob(locator, maxBytes: maxBytes)
+        await fetchLimiter.release()
+
+        guard !Task.isCancelled, let verified else { return nil }
+
+        if let verifiedMIME = verified.contentType {
+            guard !BlobPayloadService.isActiveDownloadOnlyFormat(mimeType: verifiedMIME),
+                  BlobPayloadService.isInlinePreviewableImage(mimeType: verifiedMIME) else {
+                return nil
             }
+        }
+
+        guard await decodeLimiter.acquire() else { return nil }
+        let decoded: CGImage?
+        if Task.isCancelled {
+            await decodeLimiter.release()
+            return nil
+        }
+        decoded = decode(verified.data, maxSide)
+        await decodeLimiter.release()
+
+        guard !Task.isCancelled else { return nil }
+        return decoded
+    }
+
+    private func cancelWaiter(locator: BlobLocator, waiterID: UUID) {
+        guard var entry = inFlight[locator],
+              let continuation = entry.waiters.removeValue(forKey: waiterID) else {
+            return
+        }
+        continuation.resume(returning: nil)
+        if entry.waiters.isEmpty {
+            inFlight.removeValue(forKey: locator)
+            entry.task.cancel()
         } else {
-            inFlightWaiters[locator] = active
+            inFlight[locator] = entry
+        }
+    }
+
+    private func completeInFlight(
+        locator: BlobLocator,
+        cacheKey: String,
+        entryID: UUID,
+        generation: UInt64,
+        image: CGImage?
+    ) {
+        guard let entry = inFlight[locator], entry.id == entryID else {
+            return
+        }
+        inFlight.removeValue(forKey: locator)
+        if generation == self.generation, let image {
+            storeThumbnail(image, forKey: cacheKey)
+        }
+        for continuation in entry.waiters.values {
+            continuation.resume(returning: image)
         }
     }
 
     private func storeThumbnail(_ image: CGImage, forKey key: String) {
         cache.setObject(image, forKey: key as NSString, cost: image.bytesPerRow * image.height)
-    }
-
-    private func acquireFetchSlot() async -> Bool {
-        if Task.isCancelled { return false }
-        if activeFetches < maxConcurrentFetches {
-            activeFetches += 1
-            return true
-        }
-        let waiterID = UUID()
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                if Task.isCancelled {
-                    continuation.resume(returning: false)
-                } else if activeFetches < maxConcurrentFetches {
-                    activeFetches += 1
-                    continuation.resume(returning: true)
-                } else {
-                    waiters.append(FetchWaiter(id: waiterID, continuation: continuation))
-                }
-            }
-        } onCancel: {
-            Task {
-                await self.cancelWaiter(id: waiterID)
-            }
-        }
-    }
-
-    private func cancelWaiter(id: UUID) {
-        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
-        let waiter = waiters.remove(at: index)
-        waiter.continuation.resume(returning: false)
-    }
-
-    private func releaseFetchSlot() {
-        activeFetches = max(0, activeFetches - 1)
-        while !waiters.isEmpty && activeFetches < maxConcurrentFetches {
-            let next = waiters.removeFirst()
-            activeFetches += 1
-            next.continuation.resume(returning: true)
-        }
     }
 
     public static func decodeThumbnail(from data: Data, maxPixelSize: Int = defaultMaximumSide) -> CGImage? {
@@ -209,7 +317,8 @@ public actor PublicBlobThumbnailCache {
         let parameters = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-            kCGImageSourceCreateThumbnailWithTransform: true
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true
         ] as [CFString: Any] as CFDictionary
         guard let preview = CGImageSourceCreateThumbnailAtIndex(source, 0, parameters),
               max(preview.width, preview.height) <= maxPixelSize else {

@@ -1,6 +1,8 @@
 import CryptoKit
 import Foundation
+import os
 import Petrel
+import Testing
 import XCTest
 @testable import ATProtoDrive
 
@@ -16,8 +18,13 @@ final class DriveSharedFolderTests: XCTestCase {
         private(set) var records: [String: [String: [DriveV3Kind: [String: ATProtocolUnknown]]]] = [:]
         private(set) var blobs: [String: Data] = [:]
         private(set) var uploadedBlobCount = 0
+        private(set) var listRecordsCount = 0
+        private(set) var fetchedSharingKeyDIDs: [String] = []
+        private(set) var downloadedBlobCIDs: [String] = []
         var ownerDID: String
         var onApply: (@Sendable () async throws -> Void)?
+        var onFetchSharingKey: (@Sendable (String) async throws -> Void)?
+        var onDownloadBlob: (@Sendable (String) async throws -> Void)?
 
         init(ownerDID: String) {
             self.ownerDID = ownerDID
@@ -33,12 +40,28 @@ final class DriveSharedFolderTests: XCTestCase {
             onApply = action
         }
 
+        func setOnFetchSharingKey(_ action: (@Sendable (String) async throws -> Void)?) {
+            onFetchSharingKey = action
+        }
+
+        func setOnDownloadBlob(_ action: (@Sendable (String) async throws -> Void)?) {
+            onDownloadBlob = action
+        }
+
+        func resetListRecordsCount() {
+            listRecordsCount = 0
+        }
+
         func publishSharingKey(_ record: ATProtocolUnknown, for did: String) async throws {
             sharingKeys[did] = record
         }
 
         func fetchSharingKey(for did: String) async throws -> ATProtocolUnknown? {
-            sharingKeys[did]
+            fetchedSharingKeyDIDs.append(did)
+            if let hook = onFetchSharingKey {
+                try await hook(did)
+            }
+            return sharingKeys[did]
         }
 
         func createFolderSpace(skey: String) async throws -> SpaceRef {
@@ -61,6 +84,7 @@ final class DriveSharedFolderTests: XCTestCase {
         }
 
         func listRecords(in space: SpaceRef, repo: String, kind: DriveV3Kind) async throws -> [DriveV3Listed] {
+            listRecordsCount += 1
             let entries = records[space.uriString()]?[repo]?[kind] ?? [:]
             return entries.sorted { $0.key < $1.key }.map { DriveV3Listed(key: $0.key, record: $0.value) }
         }
@@ -82,6 +106,10 @@ final class DriveSharedFolderTests: XCTestCase {
         }
 
         func downloadBlob(cid: String, in space: SpaceRef, repo: String) async throws -> Data {
+            downloadedBlobCIDs.append(cid)
+            if let hook = onDownloadBlob {
+                try await hook(cid)
+            }
             guard let data = blobs[cid] else { throw DriveError.invalidBlock }
             return data
         }
@@ -610,5 +638,944 @@ final class DriveSharedFolderTests: XCTestCase {
                 XCTAssertEqual(error as? DriveError, .invalidData)
             }
         }
+    }
+
+    // MARK: - Client Pooling, PDS Hoisting, Bounded Concurrency & Head-Only Key Check (#135)
+
+    private actor ConcurrencyProbe {
+        private let barrierCount: Int
+        private var inFlight = 0
+        private(set) var maxInFlight = 0
+        private(set) var totalEntered = 0
+        private var barrierOpened = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        init(barrierCount: Int) {
+            self.barrierCount = max(1, barrierCount)
+        }
+
+        func enter() async {
+            totalEntered += 1
+            inFlight += 1
+            if inFlight > maxInFlight {
+                maxInFlight = inFlight
+            }
+            if !barrierOpened {
+                if inFlight >= barrierCount {
+                    barrierOpened = true
+                    let pending = waiters
+                    waiters.removeAll()
+                    for waiter in pending {
+                        waiter.resume()
+                    }
+                } else {
+                    await withCheckedContinuation { continuation in
+                        if barrierOpened {
+                            continuation.resume()
+                        } else {
+                            waiters.append(continuation)
+                        }
+                    }
+                }
+            }
+        }
+
+        func leave() {
+            inFlight = max(0, inFlight - 1)
+        }
+    }
+
+    private actor CancellationBarrier {
+        private let expectedParked: Int
+        private var parked = 0
+        private var readyWaiters: [CheckedContinuation<Void, Never>] = []
+
+        init(expectedParked: Int) {
+            self.expectedParked = expectedParked
+        }
+
+        func markParked() {
+            parked += 1
+            if parked >= expectedParked {
+                let pending = readyWaiters
+                readyWaiters.removeAll()
+                for waiter in pending {
+                    waiter.resume()
+                }
+            }
+        }
+
+        func waitUntilAllParked() async {
+            if parked >= expectedParked { return }
+            await withCheckedContinuation { continuation in
+                if parked >= expectedParked {
+                    continuation.resume()
+                } else {
+                    readyWaiters.append(continuation)
+                }
+            }
+        }
+    }
+
+    private func makeTestAccount(did: String) async throws -> AccountStore.Account {
+        let baseURL = try XCTUnwrap(URL(string: "https://account.example.com"))
+        let client = await ATProtoClient(baseURL: baseURL)
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client))
+        let credentials = SpaceCredentialManager(client: client, resolver: resolver)
+        return AccountStore.Account(
+            id: did,
+            handle: "owner.test",
+            client: client,
+            credentials: credentials,
+            authMode: .cab
+        )
+    }
+
+    func testDriveSharedPetrelHostFetchSharingKeyReusesPooledClient() async throws {
+        let ownerDID = "did:plc:ownerpool\(UUID().uuidString.prefix(8).lowercased())"
+        let bobDID = "did:plc:bobpool\(UUID().uuidString.prefix(8).lowercased())"
+        let carolDID = "did:plc:carolpool\(UUID().uuidString.prefix(8).lowercased())"
+        let account = try await makeTestAccount(did: ownerDID)
+
+        let bobIdentity = try DriveV3Keys.generate(space: "s-bob").sharingIdentity()
+        let bobRecord = bobIdentity.publicKey.toRecord()
+        let pdsVariantA = try XCTUnwrap(URL(string: "https://PDS.SHARED.EXAMPLE.COM:443/"))
+        let pdsVariantB = try XCTUnwrap(URL(string: "https://pds.shared.example.com"))
+
+        let createdClientCount = OSAllocatedUnfairLock(initialState: 0)
+        let pool = PublicATProtoClientPool(maxOrigins: 4) { baseURL in
+            createdClientCount.withLock { $0 += 1 }
+            return await ATProtoClient(baseURL: baseURL)
+        }
+
+        let observedClientIDs = OSAllocatedUnfairLock(initialState: [ObjectIdentifier]())
+        let observedAuthModes = OSAllocatedUnfairLock(initialState: [Bool]())
+        let transport = DriveSharedPetrelHost.Transport(
+            checkAccount: {},
+            resolvePDSURL: { did in
+                if did == bobDID {
+                    return pdsVariantA
+                }
+                return pdsVariantB
+            },
+            getSharingKeyRecord: { client, _ in
+                let isAnonymous = await client.authMode == .none
+                observedClientIDs.withLock { $0.append(ObjectIdentifier(client)) }
+                observedAuthModes.withLock { $0.append(isAnonymous) }
+                let uri = try ATProtocolURI(uriString: "at://\(bobDID)/\(DriveSharingPublicKey.collection)/\(DriveSharingPublicKey.recordKey)")
+                let output = ComAtprotoRepoGetRecord.Output(uri: uri, cid: nil, value: bobRecord)
+                return (200, output)
+            },
+            getForeignSpaceBytes: { _, _, _ in
+                throw DriveError.unsupportedServer
+            }
+        )
+
+        let host = DriveSharedPetrelHost(
+            account: account,
+            publicClientPool: pool,
+            transport: transport
+        )
+
+        let first = try await host.fetchSharingKey(for: bobDID)
+        let second = try await host.fetchSharingKey(for: carolDID)
+        let third = try await host.fetchSharingKey(for: bobDID)
+
+        XCTAssertNotNil(first)
+        XCTAssertNotNil(second)
+        XCTAssertNotNil(third)
+        XCTAssertEqual(createdClientCount.withLock { $0 }, 1)
+        let cachedOrigins = await pool.cachedOriginCount
+        XCTAssertEqual(cachedOrigins, 1)
+
+        let ids = observedClientIDs.withLock { $0 }
+        XCTAssertEqual(ids.count, 3)
+        XCTAssertEqual(Set(ids).count, 1)
+        XCTAssertEqual(observedAuthModes.withLock { $0 }, [true, true, true])
+    }
+
+    func testDriveSharedPetrelHostListRecordsResolvesForeignPDSOnceAcrossPages() async throws {
+        let localDID = "did:plc:localreader\(UUID().uuidString.prefix(8).lowercased())"
+        let ownerDID = "did:plc:foreignowner\(UUID().uuidString.prefix(8).lowercased())"
+        let account = try await makeTestAccount(did: localDID)
+        let space = try SpaceRef(uriString: "at:space/\(ownerDID)/\(DriveSharedFolder.spaceType)/multi-page")
+        let foreignPDS = try XCTUnwrap(URL(string: "https://foreign-pds.example.com"))
+
+        let cid = try CIDString(cidString: CID.fromBlob(Data([1, 2, 3])).string)
+        let collection = try NSID(nsidString: DriveV3Kind.folderKey.collection)
+        let page1 = ComAtprotoSpaceListRecords.Output(
+            cursor: "cursor-2",
+            records: [
+                ComAtprotoSpaceListRecords.Record(
+                    collection: collection,
+                    rkey: try RecordKey(keyString: "1"),
+                    cid: cid,
+                    value: ATProtocolUnknown(data: .object(["v": .integer(1)]))
+                ),
+            ]
+        )
+        let page2 = ComAtprotoSpaceListRecords.Output(
+            cursor: "cursor-3",
+            records: [
+                ComAtprotoSpaceListRecords.Record(
+                    collection: collection,
+                    rkey: try RecordKey(keyString: "2"),
+                    cid: cid,
+                    value: ATProtocolUnknown(data: .object(["v": .integer(2)]))
+                ),
+            ]
+        )
+        let page3 = ComAtprotoSpaceListRecords.Output(
+            cursor: nil,
+            records: [
+                ComAtprotoSpaceListRecords.Record(
+                    collection: collection,
+                    rkey: try RecordKey(keyString: "3"),
+                    cid: cid,
+                    value: ATProtocolUnknown(data: .object(["v": .integer(3)]))
+                ),
+            ]
+        )
+        let page1Bytes = try JSONEncoder().encode(page1)
+        let page2Bytes = try JSONEncoder().encode(page2)
+        let page3Bytes = try JSONEncoder().encode(page3)
+
+        let resolveCount = OSAllocatedUnfairLock(initialState: 0)
+        let requestedCursors = OSAllocatedUnfairLock(initialState: [String?]())
+        let transport = DriveSharedPetrelHost.Transport(
+            checkAccount: {},
+            resolvePDSURL: { did in
+                XCTAssertEqual(did, ownerDID)
+                resolveCount.withLock { $0 += 1 }
+                return foreignPDS
+            },
+            getSharingKeyRecord: { _, _ in
+                throw DriveError.unsupportedServer
+            },
+            getForeignSpaceBytes: { url, _, audience in
+                XCTAssertEqual(audience, ownerDID)
+                let cursor = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                    .queryItems?
+                    .first(where: { $0.name == "cursor" })?
+                    .value
+                requestedCursors.withLock { $0.append(cursor) }
+                switch cursor {
+                case nil:
+                    return (page1Bytes, 200)
+                case "cursor-2":
+                    return (page2Bytes, 200)
+                case "cursor-3":
+                    return (page3Bytes, 200)
+                default:
+                    return (Data(), 400)
+                }
+            }
+        )
+
+        let host = DriveSharedPetrelHost(account: account, transport: transport)
+        let listed = try await host.listRecords(in: space, repo: ownerDID, kind: .folderKey)
+
+        XCTAssertEqual(resolveCount.withLock { $0 }, 1)
+        XCTAssertEqual(requestedCursors.withLock { $0 }, [nil, "cursor-2", "cursor-3"])
+        XCTAssertEqual(listed.map(\.key), ["1", "2", "3"])
+    }
+
+    func testCreateSharedFolderFetchesSharingKeysConcurrentlyInOrderAndRespectsPinChanges() async throws {
+        let ownerDID = "did:plc:alicecreate\(UUID().uuidString.prefix(8).lowercased())"
+        let host = FakeSharedSpaceHost(ownerDID: ownerDID)
+        let service = DriveSharedFolderService(host: host)
+
+        let ownerKeys = DriveV3Keys.generate(space: "at:space/\(ownerDID)/blue.catbird.drive.library/main")
+        _ = try await service.enableSharing(for: ownerDID, driveKeys: ownerKeys)
+
+        let recipientDIDs = (0..<6).map { "did:plc:recip\($0)\(UUID().uuidString.prefix(6).lowercased())" }
+        for did in recipientDIDs {
+            let keys = DriveV3Keys.generate(space: "at:space/\(did)/blue.catbird.drive.library/main")
+            _ = try await service.enableSharing(for: did, driveKeys: keys)
+        }
+
+        let probe = ConcurrencyProbe(barrierCount: DriveBlockRunner.defaultMaxConcurrency)
+        await host.setOnFetchSharingKey { _ in
+            await probe.enter()
+            await probe.leave()
+        }
+
+        var pinStore = DrivePinStore()
+        // Include owner DID, whitespace padding, and a duplicate recipient DID to verify normalization & deduplication.
+        let recipients: [(did: String, handle: String?, role: DriveSharedRole)] = [
+            (ownerDID, "owner.test", .admin),
+            ("  \(recipientDIDs[0])  ", "r0.test", .edit),
+            (recipientDIDs[1], "r1.test", .view),
+            (" \(recipientDIDs[1]) ", "r1-dup.test", .edit),
+            (recipientDIDs[2], "r2.test", .admin),
+            (recipientDIDs[3], "r3.test", .view),
+            (recipientDIDs[4], "r4.test", .edit),
+            (recipientDIDs[5], "r5.test", .view),
+        ]
+
+        let created = try await service.createSharedFolder(
+            ownerDID: ownerDID,
+            ownerHandle: "owner.test",
+            driveKeys: ownerKeys,
+            recipients: recipients,
+            pinStore: &pinStore
+        )
+
+        let maxConcurrent = await probe.maxInFlight
+        XCTAssertGreaterThan(maxConcurrent, 1)
+        XCTAssertLessThanOrEqual(maxConcurrent, DriveBlockRunner.defaultMaxConcurrency)
+        XCTAssertEqual(maxConcurrent, DriveBlockRunner.defaultMaxConcurrency)
+
+        let fetchedDIDs = await host.fetchedSharingKeyDIDs
+        XCTAssertEqual(fetchedDIDs.count, recipientDIDs.count)
+        XCTAssertEqual(Set(fetchedDIDs), Set(recipientDIDs))
+
+        // Member ordering is deterministic and preserves caller order; non-owner .admin is coerced to .edit.
+        XCTAssertEqual(created.memberList.members.map(\.did), [ownerDID] + recipientDIDs)
+        XCTAssertEqual(created.memberList.members[3].role, .edit)
+
+        // Pin-change rejection is evaluated sequentially in recipient order.
+        await host.setOnFetchSharingKey(nil)
+        let rotatedKeys = DriveV3Keys.generate(space: "at:space/\(recipientDIDs[2])/blue.catbird.drive.library/rotated")
+        _ = try await service.enableSharing(for: recipientDIDs[2], driveKeys: rotatedKeys)
+
+        do {
+            _ = try await service.createSharedFolder(
+                ownerDID: ownerDID,
+                ownerHandle: "owner.test",
+                driveKeys: ownerKeys,
+                recipients: recipientDIDs.map { ($0, nil, .view) },
+                pinStore: &pinStore
+            )
+            XCTFail("Expected sharingKeyChanged error")
+        } catch let error as DriveError {
+            XCTAssertEqual(error, .sharingKeyChanged(did: recipientDIDs[2]))
+        }
+
+        // Missing sharing key error is also reported in recipient order.
+        let missingA = "did:plc:missinga\(UUID().uuidString.prefix(6).lowercased())"
+        let missingB = "did:plc:missingb\(UUID().uuidString.prefix(6).lowercased())"
+        do {
+            _ = try await service.createSharedFolder(
+                ownerDID: ownerDID,
+                ownerHandle: "owner.test",
+                driveKeys: ownerKeys,
+                recipients: [(missingA, nil, .view), (missingB, nil, .view)],
+                pinStore: &pinStore
+            )
+            XCTFail("Expected recipientSharingNotEnabled error")
+        } catch let error as DriveError {
+            XCTAssertEqual(error, .recipientSharingNotEnabled(did: missingA))
+        }
+    }
+
+    func testRemoveMemberCopiesUniqueBlobsConcurrentlyWithinBoundAndCancelsOnFailure() async throws {
+        let ownerDID = "did:plc:aliceremove\(UUID().uuidString.prefix(8).lowercased())"
+        let bobDID = "did:plc:bobremove\(UUID().uuidString.prefix(8).lowercased())"
+        let carolDID = "did:plc:carolremove\(UUID().uuidString.prefix(8).lowercased())"
+        let host = FakeSharedSpaceHost(ownerDID: ownerDID)
+        let service = DriveSharedFolderService(host: host)
+
+        let aliceKeys = DriveV3Keys.generate(space: "at:space/\(ownerDID)/blue.catbird.drive.library/main")
+        let bobKeys = DriveV3Keys.generate(space: "at:space/\(bobDID)/blue.catbird.drive.library/main")
+        let carolKeys = DriveV3Keys.generate(space: "at:space/\(carolDID)/blue.catbird.drive.library/main")
+        let aliceID = try await service.enableSharing(for: ownerDID, driveKeys: aliceKeys)
+        _ = try await service.enableSharing(for: bobDID, driveKeys: bobKeys)
+        let carolID = try await service.enableSharing(for: carolDID, driveKeys: carolKeys)
+
+        var pinStore = DrivePinStore()
+        let created = try await service.createSharedFolder(
+            ownerDID: ownerDID,
+            ownerHandle: "alice.test",
+            driveKeys: aliceKeys,
+            recipients: [(bobDID, "bob.test", .edit), (carolDID, "carol.test", .view)],
+            pinStore: &pinStore
+        )
+
+        // Seed 6 unique blobs for Bob + 1 blob already owned by Alice.
+        let ownerExistingBlob = await host.seedBlob(Data(repeating: 0xAA, count: 64))
+        let ownerExistingCID = try XCTUnwrap(ownerExistingBlob.ref?.cid.string)
+
+        var bobItems: [DriveV3Item] = []
+        var bobContents: [UUID: [DriveV3Content]] = [:]
+        var expectedUniqueCIDs: [String] = []
+        for idx in 0..<6 {
+            let blob = await host.seedBlob(Data(repeating: UInt8(idx + 1), count: 96))
+            let cid = try XCTUnwrap(blob.ref?.cid.string)
+            expectedUniqueCIDs.append(cid)
+            let versionID = UUID()
+            var parts = [DriveV3Content.Part(key: Data(repeating: UInt8(idx + 10), count: 32), blocks: 1, blob: blob)]
+            if idx == 0 {
+                parts.append(DriveV3Content.Part(key: Data(repeating: 0x77, count: 32), blocks: 1, blob: ownerExistingBlob))
+            }
+            let blockCount = parts.reduce(0) { $0 + $1.blocks }
+            bobContents[versionID] = [
+                DriveV3Content(version: versionID, hashes: Data(repeating: UInt8(idx + 20), count: blockCount * 32), body: .parts(parts)),
+            ]
+            bobItems.append(DriveV3Item(
+                id: UUID(),
+                parent: nil,
+                name: "File\(idx).bin",
+                kind: .file,
+                created: Date(),
+                modified: Date(),
+                starred: false,
+                trashedAt: nil,
+                versions: [DriveV3Version(id: versionID, date: Date(), size: 96, content: [])]
+            ))
+        }
+
+        let probe = ConcurrencyProbe(barrierCount: DriveBlockRunner.defaultMaxConcurrency)
+        await host.setOnDownloadBlob { _ in
+            await probe.enter()
+            await probe.leave()
+        }
+
+        let removal = try await service.removeMember(
+            did: bobDID,
+            from: created.space,
+            ownerDID: ownerDID,
+            ownerIdentity: aliceID,
+            currentKeyVersion: 1,
+            currentFolderKey: created.folderKey,
+            currentMemberList: created.memberList,
+            recipientKeys: [ownerDID: aliceID.publicKey, carolDID: carolID.publicKey],
+            removedEditorLastHead: 7,
+            removedEditorItems: bobItems,
+            removedEditorContents: bobContents,
+            ownerExistingBlobCIDs: [ownerExistingCID]
+        )
+
+        let maxConcurrent = await probe.maxInFlight
+        XCTAssertGreaterThan(maxConcurrent, 1)
+        XCTAssertLessThanOrEqual(maxConcurrent, DriveBlockRunner.defaultMaxConcurrency)
+        XCTAssertEqual(maxConcurrent, DriveBlockRunner.defaultMaxConcurrency)
+        XCTAssertEqual(removal.copiedBlobCIDs, expectedUniqueCIDs)
+        XCTAssertEqual(removal.rewrittenItems.map(\.name), bobItems.map(\.name))
+
+        // Failure case: when one blob transfer fails, remaining in-flight tasks are cancelled immediately.
+        let failingCID = expectedUniqueCIDs[0]
+        let cancellationBarrier = CancellationBarrier(expectedParked: DriveBlockRunner.defaultMaxConcurrency - 1)
+        let cancelledCount = OSAllocatedUnfairLock(initialState: 0)
+        await host.setOnDownloadBlob { cid in
+            if cid == failingCID {
+                await cancellationBarrier.waitUntilAllParked()
+                throw DriveError.offline
+            }
+            await cancellationBarrier.markParked()
+            try await withTaskCancellationHandler {
+                try await Task.sleep(for: .seconds(30))
+            } onCancel: {
+                cancelledCount.withLock { $0 += 1 }
+            }
+        }
+
+        do {
+            _ = try await service.removeMember(
+                did: bobDID,
+                from: created.space,
+                ownerDID: ownerDID,
+                ownerIdentity: aliceID,
+                currentKeyVersion: 1,
+                currentFolderKey: created.folderKey,
+                currentMemberList: created.memberList,
+                recipientKeys: [ownerDID: aliceID.publicKey, carolDID: carolID.publicKey],
+                removedEditorLastHead: 7,
+                removedEditorItems: bobItems,
+                removedEditorContents: bobContents,
+                ownerExistingBlobCIDs: [ownerExistingCID]
+            )
+            XCTFail("Expected DriveError.offline from failing blob download")
+        } catch let error as DriveError {
+            XCTAssertEqual(error, .offline)
+        }
+
+        XCTAssertEqual(cancelledCount.withLock { $0 }, DriveBlockRunner.defaultMaxConcurrency - 1)
+    }
+
+    func testCommitWithKeyCheckOpensOnceUncontendedSkipsHistoricalChainAndReusesRotatedKey() async throws {
+        let ownerDID = "did:plc:alicehead\(UUID().uuidString.prefix(8).lowercased())"
+        let bobDID = "did:plc:bobhead\(UUID().uuidString.prefix(8).lowercased())"
+        let host = FakeSharedSpaceHost(ownerDID: ownerDID)
+
+        let openedVersions = OSAllocatedUnfairLock(initialState: [Int]())
+        let service = DriveSharedFolderService(host: host) { record, recipientDID, identity, ownerPublicKey, spaceURI in
+            openedVersions.withLock { $0.append(record.keyVersion) }
+            return try record.open(
+                for: recipientDID,
+                identity: identity,
+                ownerPublicKey: ownerPublicKey,
+                spaceURI: spaceURI
+            )
+        }
+
+        let aliceKeys = DriveV3Keys.generate(space: "at:space/\(ownerDID)/blue.catbird.drive.library/main")
+        let bobKeys = DriveV3Keys.generate(space: "at:space/\(bobDID)/blue.catbird.drive.library/main")
+        let aliceID = try await service.enableSharing(for: ownerDID, driveKeys: aliceKeys)
+        let bobID = try await service.enableSharing(for: bobDID, driveKeys: bobKeys)
+
+        var pinStore = DrivePinStore()
+        let created = try await service.createSharedFolder(
+            ownerDID: ownerDID,
+            ownerHandle: "alice.test",
+            driveKeys: aliceKeys,
+            recipients: [(bobDID, "bob.test", .edit)],
+            pinStore: &pinStore
+        )
+
+        let key2 = try DriveFolderKeyRecord.generateFolderKey()
+        let key2Record = try DriveFolderKeyRecord.create(
+            spaceURI: created.space.uriString(),
+            keyVersion: 2,
+            folderKey: key2,
+            previousKey: created.folderKey,
+            memberList: created.memberList,
+            recipientKeys: [ownerDID: aliceID.publicKey, bobDID: bobID.publicKey],
+            ownerDID: ownerDID,
+            ownerIdentity: aliceID
+        )
+        let sealedKey2 = try key2Record.toRecord()
+
+        // Part A: Uncontended write at v2 with a corrupted historical v1 signature.
+        // Walking the chain via unwrapKeyChain must fail, while commitWithKeyCheck must succeed with 1 open(...) call.
+        let tamperedKey1 = DriveFolderKeyRecord(
+            keyVersion: created.folderKeyRecord.keyVersion,
+            ownerDID: created.folderKeyRecord.ownerDID,
+            wrappedKeys: created.folderKeyRecord.wrappedKeys,
+            sealedPreviousKey: created.folderKeyRecord.sealedPreviousKey,
+            sealedMemberList: created.folderKeyRecord.sealedMemberList,
+            signature: Data(repeating: 0x00, count: 64)
+        )
+        XCTAssertThrowsError(try DriveFolderKeyRecord.unwrapKeyChain(
+            records: [1: tamperedKey1, 2: key2Record],
+            for: bobDID,
+            identity: bobID,
+            ownerPublicKey: aliceID.publicKey,
+            spaceURI: created.space.uriString()
+        ))
+
+        let sealedTamperedKey1 = try tamperedKey1.toRecord()
+        try await host.applyWrites(
+            [
+                .update(.folderKey, key: sealedTamperedKey1.key, sealedTamperedKey1.record),
+                .create(.folderKey, key: sealedKey2.key, sealedKey2.record),
+            ],
+            in: created.space,
+            repo: ownerDID
+        )
+
+        await host.resetListRecordsCount()
+        openedVersions.withLock { $0.removeAll() }
+
+        let itemA = DriveV3Item(
+            id: UUID(),
+            parent: nil,
+            name: "Uncontended.md",
+            kind: .file,
+            created: Date(),
+            modified: Date(),
+            starred: false,
+            trashedAt: nil,
+            versions: []
+        )
+        let uncontended = try await service.commitWithKeyCheck(
+            items: [itemA],
+            in: created.space,
+            authorDID: bobDID,
+            authorIdentity: bobID,
+            ownerDID: ownerDID,
+            ownerPublicKey: aliceID.publicKey
+        )
+        XCTAssertEqual(uncontended.committedKeyVersion, 2)
+        XCTAssertFalse(uncontended.resealedAfterRotation)
+        XCTAssertEqual(openedVersions.withLock { $0 }, [2])
+        let uncontendedListCount = await host.listRecordsCount
+        XCTAssertEqual(uncontendedListCount, 2)
+
+        // Part B: Concurrent rotation (v2 -> v3) between applyWrites and the post-commit check.
+        // Must open v2 once, detect v3, open v3 once and reuse it on retry without a 3rd open or 4th listRecords.
+        let key3 = try DriveFolderKeyRecord.generateFolderKey()
+        let key3Record = try DriveFolderKeyRecord.create(
+            spaceURI: created.space.uriString(),
+            keyVersion: 3,
+            folderKey: key3,
+            previousKey: key2,
+            memberList: created.memberList,
+            recipientKeys: [ownerDID: aliceID.publicKey, bobDID: bobID.publicKey],
+            ownerDID: ownerDID,
+            ownerIdentity: aliceID
+        )
+        let sealedKey3 = try key3Record.toRecord()
+        await host.setOnApply {
+            try await host.applyWrites(
+                [.create(.folderKey, key: sealedKey3.key, sealedKey3.record)],
+                in: created.space,
+                repo: ownerDID
+            )
+        }
+
+        await host.resetListRecordsCount()
+        openedVersions.withLock { $0.removeAll() }
+
+        let itemB = DriveV3Item(
+            id: UUID(),
+            parent: nil,
+            name: "Rotated.md",
+            kind: .file,
+            created: Date(),
+            modified: Date(),
+            starred: false,
+            trashedAt: nil,
+            versions: []
+        )
+        let rotated = try await service.commitWithKeyCheck(
+            items: [itemB],
+            in: created.space,
+            authorDID: bobDID,
+            authorIdentity: bobID,
+            ownerDID: ownerDID,
+            ownerPublicKey: aliceID.publicKey
+        )
+        XCTAssertEqual(rotated.committedKeyVersion, 3)
+        XCTAssertTrue(rotated.resealedAfterRotation)
+        XCTAssertEqual(openedVersions.withLock { $0 }, [2, 3])
+        let rotatedListCount = await host.listRecordsCount
+        XCTAssertEqual(rotatedListCount, 3)
+    }
+}
+
+// MARK: - Share Management, Clickable Deep Links & Autocomplete Tests (#111)
+
+private actor ShareManagementTestMembers {
+    typealias Member = ComAtprotoMemberspaceDefs.Member
+    var grants: [Member] = []
+    var putCallCount = 0
+
+    func replace(with members: [Member]) {
+        grants = members
+    }
+
+    func upsert(_ incoming: [Member]) {
+        putCallCount += 1
+        var byDID = Dictionary(grants.map { ($0.did.description, $0) }, uniquingKeysWith: { _, latest in latest })
+        for member in incoming {
+            byDID[member.did.description] = member
+        }
+        grants = byDID.values.sorted { $0.did.description < $1.did.description }
+    }
+
+    func list(_ input: ComAtprotoMemberspaceListMembers.Parameters) -> ComAtprotoMemberspaceListMembers.Output {
+        let sorted = grants.sorted { $0.did.description < $1.did.description }
+        if input.cursor == nil, sorted.count > 1 {
+            return .init(cursor: "page2", members: Array(sorted.prefix(1)))
+        }
+        return .init(cursor: nil, members: Array(sorted.dropFirst(input.cursor == nil ? 0 : 1)))
+    }
+}
+
+@Suite("Share Management, Deep Links, and Autocomplete")
+struct DriveShareManagementTests {
+    static let owner = "did:plc:abcdefghijklmnopqrstuvwx"
+    static let alice = "did:plc:bcdefghijklmnopqrstuvwxy"
+    static let bob = "did:plc:cdefghijklmnopqrstuvwxyz"
+    static let carol = "did:plc:defghijklmnopqrstuvwxyza"
+
+    @Test("DriveShareSummary derives readable titles, counts, and timestamps from catalog contents")
+    func shareSummaryMetadata() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+
+        let empty = DriveShareSummary(catalog: DriveCatalog(), fallbackKey: "abcdef123456")
+        #expect(empty.title == "Copy · abcdef12")
+        #expect(empty.itemCount == 0)
+        #expect(empty.itemCountLabel == "0 items")
+        #expect(empty.createdAt == nil)
+
+        let one = try await DriveFiles.text("hello", named: "Quarterly Plan.txt", parent: nil, catalog: DriveCatalog(), storage: folder.disk)
+        let oneSummary = DriveShareSummary(catalog: one.catalog, fallbackKey: "abcdef123456")
+        #expect(oneSummary.title == "Quarterly Plan.txt")
+        #expect(oneSummary.itemCount == 1)
+        #expect(oneSummary.itemCountLabel == "1 item")
+        #expect(oneSummary.createdAt != nil)
+
+        let two = try await DriveFiles.text("notes", named: "Budget.txt", parent: nil, catalog: one.catalog, storage: folder.disk)
+        let twoSummary = DriveShareSummary(catalog: two.catalog, fallbackKey: "abcdef123456")
+        #expect(twoSummary.title == "Budget.txt, Quarterly Plan.txt")
+        #expect(twoSummary.itemCount == 2)
+        #expect(twoSummary.itemCountLabel == "2 items")
+
+        let three = try await DriveFiles.text("slides", named: "Deck.txt", parent: nil, catalog: two.catalog, storage: folder.disk)
+        let threeSummary = DriveShareSummary(catalog: three.catalog, fallbackKey: "abcdef123456")
+        #expect(threeSummary.title == "Budget.txt + 2 more")
+        #expect(threeSummary.itemCount == 3)
+        #expect(threeSummary.metadataLine.contains("3 items"))
+
+        var trashedCatalog = three.catalog
+        try trashedCatalog.trash(three.selection)
+        let afterTrash = DriveShareSummary(catalog: trashedCatalog, fallbackKey: "abcdef123456")
+        #expect(afterTrash.itemCount == 2)
+        #expect(afterTrash.title == "Budget.txt, Quarterly Plan.txt")
+    }
+
+    @Test("addReaders grants read-only access with full paginated readback verification")
+    func addReadersPaginatedReadbackAndLostReply() async throws {
+        let server = ShareManagementTestMembers()
+        let aliceDID = try DID(didString: Self.alice)
+        await server.replace(with: [.init(did: aliceDID, read: true, write: false)])
+
+        let ref = try SpaceRef(spaceDID: Self.owner, spaceType: SpaceDriveStorage.shareType, skey: "existing-share")
+        let access = try DriveShareAccess(
+            ref: ref,
+            owner: Self.owner,
+            validate: {},
+            list: { await server.list($0) },
+            remove: { _ in Issue.record("Unexpected removal") }
+        )
+
+        let additions = try await DriveReaders.resolve("\(Self.bob), \(Self.carol)", owner: Self.owner) { _ in Self.bob }
+        let updated = try await access.addReaders(additions) { input in
+            #expect(input.space == ref)
+            #expect(input.members.allSatisfy { $0.read && !$0.write })
+            await server.upsert(input.members)
+            throw URLError(.networkConnectionLost)
+        }
+        #expect(Set(updated.map(\.did)) == Set([Self.alice, Self.bob, Self.carol]))
+        #expect(updated.allSatisfy { $0.read && !$0.write })
+    }
+
+    @Test("addReaders rejects policy failure, owner mismatch, and unconfirmed or escalated readback")
+    func addReadersRejectsUnsafeStates() async throws {
+        let server = ShareManagementTestMembers()
+        let aliceDID = try DID(didString: Self.alice)
+        let bobDID = try DID(didString: Self.bob)
+        await server.replace(with: [.init(did: aliceDID, read: true, write: false)])
+
+        let ref = try SpaceRef(spaceDID: Self.owner, spaceType: SpaceDriveStorage.shareType, skey: "policy-check")
+
+        let invalidPolicyAccess = try DriveShareAccess(
+            ref: ref,
+            owner: Self.owner,
+            validate: { throw DriveError.wrongPolicy },
+            list: { await server.list($0) },
+            remove: { _ in Issue.record("Unexpected removal") }
+        )
+        let bobReader = try await DriveReaders.resolve(Self.bob, owner: Self.owner) { _ in Self.bob }
+        await #expect(throws: DriveError.wrongPolicy) {
+            try await invalidPolicyAccess.addReaders(bobReader) { _ in
+                Issue.record("Must not write when policy check fails")
+            }
+        }
+
+        let wrongOwner = try await DriveReaders.resolve(Self.bob, owner: Self.alice) { _ in Self.bob }
+        let validAccess = try DriveShareAccess(
+            ref: ref,
+            owner: Self.owner,
+            validate: {},
+            list: { await server.list($0) },
+            remove: { _ in Issue.record("Unexpected removal") }
+        )
+        await #expect(throws: DriveError.accountChanged) {
+            try await validAccess.addReaders(wrongOwner) { _ in
+                Issue.record("Must not write on owner mismatch")
+            }
+        }
+
+        let badReadbacks: [[ShareManagementTestMembers.Member]] = [
+            [.init(did: aliceDID, read: true, write: false)],
+            [.init(did: aliceDID, read: true, write: false), .init(did: bobDID, read: true, write: true)],
+            [.init(did: bobDID, read: true, write: false)],
+        ]
+        for readback in badReadbacks {
+            await server.replace(with: [.init(did: aliceDID, read: true, write: false)])
+            await #expect(throws: DriveError.unconfirmedShare) {
+                try await validAccess.addReaders(bobReader) { _ in
+                    await server.replace(with: readback)
+                }
+            }
+        }
+    }
+
+    @Test("deleteShare permits owned share copies and refuses personal, team, folder, and foreign spaces pre-network")
+    func deleteShareGuardsProtectedAndForeignSpaces() async throws {
+        let deleted = OSAllocatedUnfairLock(initialState: [String]())
+        let forbiddenRefs = [
+            try SpaceRef(spaceDID: Self.owner, spaceType: SpaceDriveStorage.personalType, skey: "self"),
+            try SpaceRef(spaceDID: Self.owner, spaceType: DriveV3GroupHost.teamDriveSpaceType, skey: "team-1"),
+            try SpaceRef(spaceDID: Self.owner, spaceType: DriveSharedFolder.spaceType, skey: "folder-1"),
+            try SpaceRef(spaceDID: Self.alice, spaceType: SpaceDriveStorage.shareType, skey: "foreign-share"),
+        ]
+
+        for ref in forbiddenRefs {
+            await #expect(throws: DriveError.readOnly) {
+                try await DriveShareAccess.deleteShare(ref: ref, owner: Self.owner) { input in
+                    deleted.withLock { $0.append(input.space.uriString()) }
+                    return 200
+                }
+            }
+        }
+        #expect(deleted.withLock { $0.isEmpty })
+
+        let ownedShare = try SpaceRef(spaceDID: Self.owner, spaceType: SpaceDriveStorage.shareType, skey: "copy-123")
+        try await DriveShareAccess.deleteShare(ref: ownedShare, owner: Self.owner) { input in
+            deleted.withLock { $0.append(input.space.uriString()) }
+            return 200
+        }
+        #expect(deleted.withLock { $0 } == [ownedShare.uriString()])
+    }
+
+    @Test("resolveDetailed reports specific per-entry issues while retaining valid entries and builds DriveReaders when clean")
+    func resolveDetailedPerEntryIssuesAndValidConstruction() async throws {
+        let input = "@alice.test, \(Self.owner), \(Self.bob), bob.test, @, did:invalid, missing.test, \(Self.carol)"
+        let resolution = try await DriveReaders.resolveDetailed(
+            input,
+            owner: Self.owner,
+            existingDIDs: [Self.carol]
+        ) { handle in
+            switch handle {
+            case "alice.test": return Self.alice
+            case "bob.test": return Self.bob
+            default: throw URLError(.cannotFindHost)
+            }
+        }
+
+        #expect(!resolution.isValid)
+        #expect(resolution.readers == nil)
+        #expect(resolution.batchIssue == nil)
+        #expect(resolution.resolved.map(\.did) == [Self.alice, Self.bob])
+
+        let reasons = resolution.issues.map(\.reason)
+        #expect(reasons.contains(.ownAccount))
+        #expect(reasons.contains(.duplicate(firstEntered: Self.bob)))
+        #expect(reasons.contains(.invalidIdentifier))
+        #expect(reasons.contains(.alreadyHasAccess))
+        #expect(resolution.issues.contains(where: {
+            if case .lookupFailed = $0.reason { return true }
+            return false
+        }))
+
+        // Clean batch constructs a validated DriveReaders preserving exact entered order.
+        let validResolution = try await DriveReaders.resolveDetailed(
+            "@alice.test, \(Self.bob)",
+            owner: Self.owner
+        ) { handle in
+            handle == "alice.test" ? Self.alice : Self.carol
+        }
+        #expect(validResolution.isValid)
+        let builtReaders = try #require(validResolution.readers)
+        #expect(builtReaders.owner == Self.owner)
+        #expect(builtReaders.people.map(\.entered) == ["@alice.test", Self.bob])
+        #expect(builtReaders.people.map(\.did) == [Self.alice, Self.bob])
+
+        let empty = try await DriveReaders.resolveDetailed(" , ", owner: Self.owner) { _ in Self.alice }
+        #expect(empty.batchIssue != nil)
+        #expect(!empty.isValid)
+
+        let tooMany = try await DriveReaders.resolveDetailed(
+            Array(repeating: Self.alice, count: 101).joined(separator: ","),
+            owner: Self.owner
+        ) { _ in Self.alice }
+        #expect(tooMany.batchIssue != nil)
+        #expect(!tooMany.isValid)
+    }
+
+    @Test("DriveShareLink builds and parses share links while rejecting OAuth and non-share spaces")
+    func shareDeepLinkRoundTripAndValidation() throws {
+        let shareRef = try SpaceRef(spaceDID: Self.owner, spaceType: SpaceDriveStorage.shareType, skey: "share-abc")
+        let url = try #require(DriveShareLink.url(for: shareRef))
+        #expect(url.scheme == "blue.catbird.atprotodrive")
+        #expect(url.host == "share")
+        #expect(DriveShareLink.parse(url) == shareRef)
+        #expect(DriveShareLink.parseAddressOrLink(url.absoluteString) == shareRef)
+        #expect(DriveShareLink.parseAddressOrLink(shareRef.uriString()) == shareRef)
+
+        // Alternate app scheme and path form support
+        let altSchemeURL = try #require(URL(string: "atprotodrive://share?uri=\(shareRef.uriString())"))
+        #expect(DriveShareLink.parse(altSchemeURL) == shareRef)
+        let pathURL = try #require(URL(string: "blue.catbird.atprotodrive://share/\(Self.owner)/share-abc"))
+        #expect(DriveShareLink.parse(pathURL) == shareRef)
+
+        // Non-share space must not produce or parse as a share link
+        let personalRef = try SpaceRef(spaceDID: Self.owner, spaceType: SpaceDriveStorage.personalType, skey: "self")
+        #expect(DriveShareLink.url(for: personalRef) == nil)
+        let badSpaceURL = try #require(URL(string: "blue.catbird.atprotodrive://share?uri=\(personalRef.uriString())"))
+        #expect(DriveShareLink.parse(badSpaceURL) == nil)
+        #expect(DriveShareLink.parseAddressOrLink(personalRef.uriString()) == nil)
+
+        // OAuth callback must never be intercepted as a share link
+        let oauthCallback = try #require(URL(string: "blue.catbird.atprotodrive:/callback?code=123&state=abc"))
+        #expect(DriveShareLink.parse(oauthCallback) == nil)
+
+        // Wrong scheme must be rejected
+        let wrongScheme = try #require(URL(string: "https://example.com/share?uri=\(shareRef.uriString())"))
+        #expect(DriveShareLink.parse(wrongScheme) == nil)
+    }
+
+    @Test("DriveHandleResolver resolves and caches handles per DID")
+    func handleResolverCaching() async {
+        actor Counter {
+            var calls = 0
+            func bump() { calls += 1 }
+        }
+        let counter = Counter()
+        let resolver = DriveHandleResolver { did in
+            await counter.bump()
+            return did == Self.alice ? "@alice.bsky.social" : nil
+        }
+
+        let first = await resolver.resolveHandle(for: Self.alice)
+        let second = await resolver.resolveHandle(for: Self.alice)
+        #expect(first == "alice.bsky.social")
+        #expect(second == "alice.bsky.social")
+        #expect(await counter.calls == 1)
+
+        let invalid = await resolver.resolveHandle(for: "not-a-did")
+        #expect(invalid == nil)
+        #expect(await counter.calls == 1)
+
+        let batch = await resolver.resolveHandles(for: [Self.alice, Self.bob])
+        #expect(batch == [Self.alice: "alice.bsky.social"])
+    }
+
+    @Test("Recent contacts and recipient autocomplete merge, deduplicate, and replace the active token")
+    func recipientAutocompleteAndRecentContacts() async throws {
+        let suiteName = "DriveShareManagementTests.recent.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        DriveRecentContactsStore.record(
+            [
+                DriveShareContact(did: Self.alice, handle: "alice.test", displayName: "Alice", lastUsedAt: Date()),
+                DriveShareContact(did: Self.owner, handle: "owner.test", displayName: "Owner", lastUsedAt: Date()),
+            ],
+            for: Self.owner,
+            userDefaults: defaults
+        )
+
+        // Owner should never be stored as a recent recipient
+        let stored = DriveRecentContactsStore.load(for: Self.owner, userDefaults: defaults)
+        #expect(stored.map(\.did) == [Self.alice])
+
+        let suggestions = await DriveRecipientAutocomplete.suggest(
+            for: "carol.test, al",
+            accountDID: Self.owner,
+            excludedDIDs: [Self.carol],
+            userDefaults: defaults,
+            remoteSearch: { query, _ in
+                #expect(query == "al")
+                return [
+                    DriveRecipientSuggestion(did: Self.alice, handle: "alice.test", displayName: "Alice", source: .network),
+                    DriveRecipientSuggestion(did: Self.bob, handle: "albert.test", displayName: "Albert", source: .network),
+                    DriveRecipientSuggestion(did: Self.carol, handle: "carol.test", displayName: "Carol", source: .network),
+                ]
+            }
+        )
+
+        // Recent Alice comes first (deduplicated against network), Bob follows, excluded Carol is omitted
+        #expect(suggestions.map(\.did) == [Self.alice, Self.bob])
+        #expect(suggestions.first?.source == .recent)
+        #expect(suggestions.last?.source == .network)
+
+        let applied = DriveRecipientAutocomplete.applying(suggestions[0], to: "carol.test, al")
+        #expect(applied == "carol.test, alice.test, ")
     }
 }

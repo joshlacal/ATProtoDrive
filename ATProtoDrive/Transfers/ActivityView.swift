@@ -76,10 +76,28 @@ enum ActivitySortOrder: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// Counts in the picker reflect the query. The queue summary always covers every transfer.
+public enum ActivityAccountScope: Hashable, Sendable {
+    case allAccounts
+    case localOnly
+    case account(String)
+
+    public func matches(_ job: TransferJobRecord) -> Bool {
+        switch self {
+        case .allAccounts:
+            return true
+        case .localOnly:
+            return job.requiredAccountDIDs.isEmpty
+        case .account(let did):
+            return job.requiredAccountDIDs.contains(did)
+        }
+    }
+}
+
+/// Counts in the picker reflect the account scope and search query.
 struct ActivityResults {
     let jobs: [TransferJobRecord]
     let query: String
+    let accountScope: ActivityAccountScope
     let counts: [ActivityFilter: Int]
     let active: Int
     let attention: Int
@@ -90,6 +108,7 @@ struct ActivityResults {
         _ jobs: [TransferJobRecord],
         search: String,
         filter: ActivityFilter,
+        accountScope: ActivityAccountScope = .allAccounts,
         sortOrder: ActivitySortOrder = .queueOrder
     ) {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -101,6 +120,7 @@ struct ActivityResults {
         var relaunchInterrupted = 0
 
         for job in jobs {
+            guard accountScope.matches(job) else { continue }
             let status = ActivityFilter(state: job.state)
             if status == .active { active += 1 }
             if status == .attention { attention += 1 }
@@ -123,6 +143,7 @@ struct ActivityResults {
         }
 
         self.query = query
+        self.accountScope = accountScope
         self.jobs = sortOrder.sort(visible)
         self.counts = counts
         self.active = active
@@ -175,7 +196,14 @@ extension TransferJobRecord {
         switch kind {
         case .blobDownload: return "Select the files again and choose a destination to restart the download."
         case .blobPreview: return "Open the file again to load its preview."
-        case .backupExport: return "Open Backups and choose the operation again."
+        case .backupExport:
+            let isRepositorySnapshot = title.localizedStandardContains("Repo")
+                || title.localizedStandardContains("Space")
+                || subtitle?.hasPrefix("at:space/") == true
+            if isRepositorySnapshot {
+                return "Open Backups & Recovery → Repository Snapshots and choose the operation again."
+            }
+            return "Open Backups & Recovery → Encrypted Archives and choose the operation again."
         case .recordAttachment: return "Open the record and select the attachment again."
         case .custom: return "Start the transfer again from its original location."
         }
@@ -186,8 +214,10 @@ public struct ActivityView: View {
     @Environment(AccountStore.self) private var accountStore: AccountStore?
     @Environment(TransferQueue.self) private var environmentQueue: TransferQueue?
     private let explicitQueue: TransferQueue?
+    private let externalAccountScope: Binding<ActivityAccountScope>?
 
     @State private var selectedFilter: ActivityFilter = .all
+    @State private var localAccountScope: ActivityAccountScope
     @State private var sortOrder: ActivitySortOrder = .queueOrder
     @State private var find = ActivityFind()
     @State private var search = ""
@@ -196,8 +226,22 @@ public struct ActivityView: View {
     @State private var transientNoticeTask: Task<Void, Never>?
     @FocusState private var searching: Bool
 
-    public init(transferQueue: TransferQueue? = nil) {
+    public init(
+        transferQueue: TransferQueue? = nil,
+        initialAccountScope: ActivityAccountScope = .allAccounts,
+        accountScope: Binding<ActivityAccountScope>? = nil
+    ) {
         self.explicitQueue = transferQueue
+        self.externalAccountScope = accountScope
+        self._localAccountScope = State(initialValue: accountScope?.wrappedValue ?? initialAccountScope)
+    }
+
+    private var accountScopeBinding: Binding<ActivityAccountScope> {
+        externalAccountScope ?? $localAccountScope
+    }
+
+    private var selectedAccountScope: ActivityAccountScope {
+        accountScopeBinding.wrappedValue
     }
 
     private var queue: TransferQueue? {
@@ -230,6 +274,7 @@ public struct ActivityView: View {
             queue.jobs,
             search: search,
             filter: selectedFilter,
+            accountScope: selectedAccountScope,
             sortOrder: sortOrder
         )
         let connected = accountStore.map { Set($0.accounts.map(\.id)) }
@@ -295,6 +340,7 @@ public struct ActivityView: View {
                         let canResume = queue.canResume(jobID: job.id)
                         ActivityJobRow(
                             job: job,
+                            accountLabel: accountLabel(for: job),
                             telemetry: queue.telemetry(for: job.id),
                             isPublishing: queue.isPublishing(jobID: job.id),
                             allowsReorder: sortOrder == .queueOrder,
@@ -349,15 +395,44 @@ public struct ActivityView: View {
 
     @ViewBuilder
     private func emptyFilterState(results: ActivityResults) -> some View {
-        if results.query.isEmpty && selectedFilter == .attention {
+        if results.query.isEmpty && selectedAccountScope != .allAccounts && results.counts[.all] == 0 {
+            ContentUnavailableView {
+                Label("No Matching Transfers", systemImage: "line.3.horizontal.decrease.circle")
+            } description: {
+                Text("There are no transfers for \(accountScopeDisplayName(selectedAccountScope)).")
+            } actions: {
+                HStack(spacing: 8) {
+                    Button("Show All Accounts") {
+                        accountScopeBinding.wrappedValue = .allAccounts
+                    }
+                    .buttonStyle(.borderedProminent)
+                    if selectedFilter != .all {
+                        Button("Show All Transfers") {
+                            selectedFilter = .all
+                            accountScopeBinding.wrappedValue = .allAccounts
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if results.query.isEmpty && selectedFilter == .attention {
             ContentUnavailableView {
                 Label("Everything Looks Good", systemImage: "checkmark.circle")
                     .foregroundStyle(DriveTheme.encryptedGreen)
             } description: {
                 Text("No failed or interrupted transfers need attention.")
             } actions: {
-                Button("Show All Transfers") { selectedFilter = .all }
-                    .buttonStyle(.bordered)
+                HStack(spacing: 8) {
+                    if selectedAccountScope != .allAccounts {
+                        Button("Show All Accounts") {
+                            accountScopeBinding.wrappedValue = .allAccounts
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    Button("Show All Transfers") { selectedFilter = .all }
+                        .buttonStyle(.bordered)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if results.query.isEmpty && selectedFilter == .active {
@@ -366,8 +441,16 @@ public struct ActivityView: View {
             } description: {
                 Text("All queued transfers have finished.")
             } actions: {
-                Button("Show All Transfers") { selectedFilter = .all }
-                    .buttonStyle(.bordered)
+                HStack(spacing: 8) {
+                    if selectedAccountScope != .allAccounts {
+                        Button("Show All Accounts") {
+                            accountScopeBinding.wrappedValue = .allAccounts
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    Button("Show All Transfers") { selectedFilter = .all }
+                        .buttonStyle(.bordered)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
@@ -377,12 +460,18 @@ public struct ActivityView: View {
                 if results.query.isEmpty {
                     Text("There are no transfers in “\(selectedFilter.rawValue)”.")
                 } else if results.counts[.all] == 0 {
-                    Text("Try a different filename, transfer type, phase, or error message.")
+                    Text("Try a different filename, transfer type, account scope, phase, or error message.")
                 } else {
                     Text("Other statuses have results for “\(results.query)”.")
                 }
             } actions: {
                 HStack(spacing: 8) {
+                    if selectedAccountScope != .allAccounts {
+                        Button("Show All Accounts") {
+                            accountScopeBinding.wrappedValue = .allAccounts
+                        }
+                        .buttonStyle(.bordered)
+                    }
                     if selectedFilter != .all && results.counts[.all] != 0 {
                         Button("Show All Statuses") { selectedFilter = .all }
                             .buttonStyle(.borderedProminent)
@@ -394,6 +483,7 @@ public struct ActivityView: View {
                     if selectedFilter != .all && results.counts[.all] == 0 {
                         Button("Show All Transfers") {
                             selectedFilter = .all
+                            accountScopeBinding.wrappedValue = .allAccounts
                             search = ""
                         }
                         .buttonStyle(.bordered)
@@ -413,6 +503,8 @@ public struct ActivityView: View {
                 filterPillStrip(results)
                 statusPicker(results).pickerStyle(.menu).fixedSize()
             }
+
+            accountScopePicker
 
             Spacer(minLength: 8)
 
@@ -483,14 +575,70 @@ public struct ActivityView: View {
         .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
         .padding(.vertical, 10)
         .background(.bar)
-        .focusedSceneValue(\.browserFocusSearchAction, find.action)
-        .onChange(of: find.request) { searching = true }
+        .focusedSceneValue(\.browserFocusSearchAction, !confirmingClear ? find.action : nil)
+        .onChange(of: find.request) { _, _ in
+            guard !confirmingClear else { return }
+            searching = true
+        }
         .confirmationDialog("Clear finished transfer history?", isPresented: $confirmingClear) {
             Button("Clear All Finished", role: .destructive) { queue.clearFinished() }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("This removes all finished transfers, including failed, interrupted, and cancelled ones. You’ll lose their retry options. Files stay on disk.")
         }
+    }
+
+    private var accountScopePicker: some View {
+        let accounts = accountStore?.accounts ?? []
+        let selectedMissingDID: String? = {
+            guard case .account(let did) = selectedAccountScope,
+                  !accounts.contains(where: { $0.id == did }) else { return nil }
+            return did
+        }()
+
+        return Picker("Account", selection: accountScopeBinding) {
+            Text("All Accounts").tag(ActivityAccountScope.allAccounts)
+            Text("Local Only").tag(ActivityAccountScope.localOnly)
+            if !accounts.isEmpty || selectedMissingDID != nil {
+                Divider()
+                ForEach(accounts, id: \.id) { account in
+                    Text(account.handle.isEmpty ? account.id : "@\(account.handle)")
+                        .tag(ActivityAccountScope.account(account.id))
+                }
+                if let missingDID = selectedMissingDID {
+                    Text(missingDID).tag(ActivityAccountScope.account(missingDID))
+                }
+            }
+        }
+        .pickerStyle(.menu)
+        .labelsHidden()
+        .frame(maxWidth: 180)
+        .help("Filter transfers by account")
+        .accessibilityIdentifier("activity.accountScope")
+    }
+
+    private func accountScopeDisplayName(_ scope: ActivityAccountScope) -> String {
+        switch scope {
+        case .allAccounts:
+            return "All Accounts"
+        case .localOnly:
+            return "Local Only"
+        case .account(let did):
+            if let account = accountStore?.account(for: did), !account.handle.isEmpty {
+                return "@\(account.handle)"
+            }
+            return did
+        }
+    }
+
+    private func accountLabel(for job: TransferJobRecord) -> String {
+        guard !job.requiredAccountDIDs.isEmpty else { return "Local" }
+        return job.requiredAccountDIDs.sorted().map { did in
+            if let account = accountStore?.account(for: did), !account.handle.isEmpty {
+                return "@\(account.handle)"
+            }
+            return did
+        }.joined(separator: ", ")
     }
 
     private func filterPillStrip(_ results: ActivityResults) -> some View {
@@ -562,10 +710,17 @@ public struct ActivityView: View {
         let rateLabel = rate > 0
             ? TransferTelemetry(bytesPerSecond: rate).formattedThroughput
             : nil
+        let scopedTotal = selectedAccountScope == .allAccounts
+            ? queue.jobs.count
+            : queue.jobs.filter { selectedAccountScope.matches($0) }.count
 
         return HStack(spacing: 10) {
             HStack(spacing: 6) {
-                Text("\(queue.jobs.count) \(queue.jobs.count == 1 ? "transfer" : "transfers")")
+                if selectedAccountScope == .allAccounts {
+                    Text("\(queue.jobs.count) \(queue.jobs.count == 1 ? "transfer" : "transfers")")
+                } else {
+                    Text("\(scopedTotal) \(scopedTotal == 1 ? "transfer" : "transfers") in \(accountScopeDisplayName(selectedAccountScope))")
+                }
                 if results.active > 0 {
                     Text("·").foregroundStyle(.tertiary)
                     Text("\(results.active) active")
@@ -635,6 +790,7 @@ public struct ActivityView: View {
                     .labelStyle(.iconOnly)
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
+                    .accessibilityLabel("Clear search")
             }
         }
         .padding(.vertical, 5)
@@ -684,6 +840,7 @@ public struct ActivityView: View {
 
 private struct ActivityJobRow: View {
     let job: TransferJobRecord
+    let accountLabel: String
     let telemetry: TransferTelemetry?
     let isPublishing: Bool
     let allowsReorder: Bool
@@ -731,6 +888,10 @@ private struct ActivityJobRow: View {
 
                         HStack(spacing: 6) {
                             Text(job.kind.displayLabel)
+                            Text("·").foregroundStyle(.tertiary)
+                            Text(accountLabel)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                             if let subtitle = job.subtitle, !subtitle.isEmpty {
                                 Text("·").foregroundStyle(.tertiary)
                                 Text(subtitle)
