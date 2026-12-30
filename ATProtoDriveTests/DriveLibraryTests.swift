@@ -15,9 +15,18 @@ struct DriveTestDirectory {
 
     func cleanUp() { try? FileManager.default.removeItem(at: root) }
 
+    // The private root already excludes this entire tree from backup. Setting the
+    // same resource value on each source folder can update its ctime mid-import.
+    func createInputDirectory(_ url: URL) throws {
+        try FileManager.default.createDirectory(
+            at: url, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: PrivateFileStorage.directoryPermissions]
+        )
+    }
+
     func file(_ name: String, bytes: Data) throws -> URL {
         let url = root.appendingPathComponent(name)
-        try DiskDriveStorage.makePrivateDirectory(url.deletingLastPathComponent())
+        try createInputDirectory(url.deletingLastPathComponent())
         try bytes.write(to: url)
         return url
     }
@@ -103,7 +112,7 @@ struct DriveLibraryTests {
         let payload = Data(repeating: 0xe1, count: DriveFormat.blockSize * 2 + 31)
         _ = try folder.file("Project/Images/Cover.bin", bytes: payload)
         _ = try folder.file("Project/Empty.txt", bytes: Data())
-        try DiskDriveStorage.makePrivateDirectory(folder.root.appendingPathComponent("Project/Empty Folder"))
+        try folder.createInputDirectory(folder.root.appendingPathComponent("Project/Empty Folder"))
         let imported = try await DriveFiles.importItems([folder.root.appendingPathComponent("Project")],
                                                         into: nil, catalog: DriveCatalog(), storage: disk)
         let catalog = try await folder.disk.load()

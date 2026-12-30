@@ -380,6 +380,8 @@ struct TeamDriveTests {
 
     @Test("SpaceVaultLockRegistry.shared.lockSpace invalidates cached keys and opened parts on live TeamDriveStorage")
     func backgroundSyncLockSpaceInvalidatesLiveTeamDriveStorage() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
         let uniqueURI = "at:space/\(Self.groupDID)/\(DriveV3GroupHost.teamDriveSpaceType)/sync-lock-\(UUID().uuidString.lowercased())"
         let space = try SpaceRef(uriString: uniqueURI)
         let calls = TeamDriveTestCalls(policy: Self.makeGroupPolicy(publicRead: false))
@@ -390,7 +392,8 @@ struct TeamDriveTests {
             groupDID: Self.groupDID,
             calls: calls,
             vaultStore: vaultStore,
-            marks: InMemoryDriveV3MarkStore()
+            marks: InMemoryDriveV3MarkStore(),
+            journal: try DriveV3Journal(file: directory.root.appendingPathComponent("uploads.json"))
         )
         let recoveryCode = try DriveSpaceCipher.generateRecoveryCode()
         var catalog = try await storage.initializeVault(recoveryCode: recoveryCode)
