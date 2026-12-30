@@ -1382,6 +1382,7 @@ public struct ServerAndAccountView: View {
             }
             .buttonStyle(.borderless)
             .help(isCopied ? "Copied" : helpText)
+            .accessibilityLabel(isCopied ? "Copied" : helpText)
         }
     }
 

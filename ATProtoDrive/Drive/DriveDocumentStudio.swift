@@ -1653,6 +1653,8 @@ private struct DriveJSONVisibleRowView: View {
                         .frame(width: 14, height: 16)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(row.isExpanded ? "Collapse \(row.node.key ?? "node")" : "Expand \(row.node.key ?? "node")")
+                .accessibilityValue(row.isExpanded ? "Expanded" : "Collapsed")
             } else {
                 Spacer().frame(width: 14)
             }
