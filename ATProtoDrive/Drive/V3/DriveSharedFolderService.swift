@@ -424,9 +424,9 @@ struct DriveSharedFolderService: Sendable {
         maxRetries: Int = 2
     ) async throws -> DriveSharedWriteResult {
         let spaceURI = space.uriString()
-        let initialRecord = try await fetchLatestFolderKeyRecord(in: space, ownerDID: ownerDID)
+        var currentRecord = try await fetchLatestFolderKeyRecord(in: space, ownerDID: ownerDID)
         let initialOpened = try openFolderKey(
-            initialRecord,
+            currentRecord,
             authorDID,
             authorIdentity,
             ownerPublicKey,
@@ -446,6 +446,9 @@ struct DriveSharedFolderService: Sendable {
             // Re-check after commit to catch a removal that raced this write without re-unwrapping when unchanged.
             let afterRecord = try await fetchLatestFolderKeyRecord(in: space, ownerDID: ownerDID)
             if afterRecord.keyVersion == currentVersion {
+                guard afterRecord == currentRecord else {
+                    throw DriveError.invalidData
+                }
                 return DriveSharedWriteResult(
                     committedKeyVersion: currentVersion,
                     resealedAfterRotation: resealed,
@@ -465,6 +468,7 @@ struct DriveSharedFolderService: Sendable {
                 ownerPublicKey,
                 spaceURI
             )
+            currentRecord = afterRecord
             currentVersion = nextOpened.keyVersion
             currentKey = nextOpened.folderKey
             resealed = true

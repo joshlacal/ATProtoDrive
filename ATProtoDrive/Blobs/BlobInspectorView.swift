@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
@@ -134,6 +135,7 @@ public struct BlobInspectorView: View {
     @Environment(TransferQueue.self) private var transferQueue: TransferQueue?
 
     @State private var previewID: UUID?
+    @State private var previewTask: Task<Void, Never>?
     private var isLoadingPreview: Bool {
         guard let previewID else { return false }
         return session == nil || session?.publicFilePreview.pendingInspector == previewID
@@ -574,11 +576,13 @@ public struct BlobInspectorView: View {
         errorMessage = nil
         statusMessage = nil
 
-        Task {
+        previewTask?.cancel()
+        previewTask = Task {
             defer {
                 session?.finishInspectorCheck(check, in: inventory)
                 if inspectionID == request, previewID == id {
                     previewID = nil
+                    previewTask = nil
                 }
             }
             do {
@@ -590,18 +594,14 @@ public struct BlobInspectorView: View {
                 let effectiveMIME = result.contentType ?? mimeType
                 let loadedImage: NSImage?
                 if BlobPayloadService.isInlinePreviewableImage(mimeType: effectiveMIME) {
-                    let previewURL = result.fileURL
-                    let decodedCGImage = await Task.detached(priority: .userInitiated) { () -> CGImage? in
-                        guard let data = try? Data(contentsOf: previewURL) else { return nil }
-                        return PublicBlobThumbnailCache.decodeThumbnail(from: data, maxPixelSize: 1200)
-                    }.value
-                    loadedImage = decodedCGImage.map {
+                    let decoded = await Self.decodeInlinePreviewImage(from: result.fileURL)
+                    guard inspectionID == request, previewID == id, isLoadingPreview else { return }
+                    loadedImage = decoded.map {
                         NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height))
                     }
                 } else {
                     loadedImage = nil
                 }
-                guard inspectionID == request, previewID == id, isLoadingPreview else { return }
                 if let session, let inventory {
                     guard session.publicFilePreview.finish(
                         id, file: result.fileURL, in: session, store: inventory, inline: loadedImage != nil
@@ -628,6 +628,56 @@ public struct BlobInspectorView: View {
                 }
             }
         }
+    }
+
+    nonisolated static let inlinePreviewMaxPixelSize = 1024
+
+    nonisolated static func decodeInlinePreviewImage(
+        from fileURL: URL,
+        maxPixelSize: Int = inlinePreviewMaxPixelSize,
+        thumbnailDecoder: @escaping @Sendable (URL, Int) -> CGImage? = BlobInspectorView.createBoundedThumbnail(from:maxPixelSize:)
+    ) async -> CGImage? {
+        guard maxPixelSize > 0, !Task.isCancelled else { return nil }
+        let decodeTask = Task.detached(priority: .userInitiated) { () -> CGImage? in
+            guard !Task.isCancelled else { return nil }
+            guard let thumbnail = thumbnailDecoder(fileURL, maxPixelSize) else {
+                return nil
+            }
+            guard !Task.isCancelled,
+                  thumbnail.width > 0,
+                  thumbnail.height > 0,
+                  max(thumbnail.width, thumbnail.height) <= maxPixelSize else {
+                return nil
+            }
+            return thumbnail
+        }
+        return await withTaskCancellationHandler {
+            await decodeTask.value
+        } onCancel: {
+            decodeTask.cancel()
+        }
+    }
+
+    nonisolated static func createBoundedThumbnail(
+        from fileURL: URL,
+        maxPixelSize: Int
+    ) -> CGImage? {
+        guard maxPixelSize > 0 else { return nil }
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, options) else { return nil }
+        let parameters = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true
+        ] as [CFString: Any] as CFDictionary
+        guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, parameters),
+              thumbnail.width > 0,
+              thumbnail.height > 0,
+              max(thumbnail.width, thumbnail.height) <= maxPixelSize else {
+            return nil
+        }
+        return thumbnail
     }
 
     private func downloadBlob() {
@@ -714,6 +764,8 @@ public struct BlobInspectorView: View {
 
     private func resetTransientState() {
         inspectionID = UUID()
+        previewTask?.cancel()
+        previewTask = nil
         if let previewID, session?.publicFilePreview.pendingInspector == previewID {
             session?.publicFilePreview.dismissInspector()
         }

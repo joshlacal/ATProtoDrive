@@ -639,7 +639,7 @@ final class DriveSharedFolderTests: XCTestCase {
         }
     }
 
-    // MARK: - Client Pooling, PDS Hoisting, Bounded Concurrency & Head-Only Key Check
+    // MARK: - Client Pooling, PDS Hoisting, Bounded Concurrency & Head-Only Key Check (#135)
 
     private actor ConcurrencyProbe {
         private let barrierCount: Int
@@ -1007,8 +1007,9 @@ final class DriveSharedFolderTests: XCTestCase {
             if idx == 0 {
                 parts.append(DriveV3Content.Part(key: Data(repeating: 0x77, count: 32), blocks: 1, blob: ownerExistingBlob))
             }
+            let blockCount = parts.reduce(0) { $0 + $1.blocks }
             bobContents[versionID] = [
-                DriveV3Content(version: versionID, hashes: Data(repeating: UInt8(idx + 20), count: 32), body: .parts(parts)),
+                DriveV3Content(version: versionID, hashes: Data(repeating: UInt8(idx + 20), count: blockCount * 32), body: .parts(parts)),
             ]
             bobItems.append(DriveV3Item(
                 id: UUID(),
