@@ -73,6 +73,9 @@ public struct RecordDocumentStudio: View {
     @State private var newFieldKey = ""
     @State private var newFieldType: NewFieldType = .text
     @State private var isRefreshingAfterConflict = false
+    @State private var copiedTarget: String?
+    @FocusState private var isNewFieldKeyFocused: Bool
+    @Environment(\.colorScheme) private var colorScheme
 
     private enum NewFieldType: String, CaseIterable, Identifiable {
         case text = "Text"
@@ -127,9 +130,17 @@ public struct RecordDocumentStudio: View {
             mainWorkspace
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(DriveTheme.workspaceCanvas)
         .onExitCommand {
-            session.requestClose(onClose: onClose)
+            if showingAddFieldRow {
+                showingAddFieldRow = false
+                newFieldKey = ""
+            } else {
+                session.requestClose(onClose: onClose)
+            }
+        }
+        .onDisappear {
+            session.cancelPendingDiff()
         }
         .fileImporter(
             isPresented: $showingBlobImporter,
@@ -208,17 +219,47 @@ public struct RecordDocumentStudio: View {
                     }
                 }
 
+                if session.isDirty {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(DriveTheme.conflictAmber)
+                            .frame(width: 6, height: 6)
+                        Text("Edited")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(DriveTheme.conflictAmber)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(DriveTheme.conflictAmber.opacity(0.12), in: Capsule())
+                }
+
                 Spacer(minLength: 12)
 
                 if let uri = session.recordURI, !uri.isEmpty {
-                    Text(uri)
-                        .font(.system(.caption2, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
-                        .help(uri)
+                    HStack(spacing: 5) {
+                        Text(uri)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                            .help(uri)
+                        Button {
+                            #if os(macOS)
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(uri, forType: .string)
+                            flashCopied("uri")
+                            #endif
+                        } label: {
+                            Image(systemName: copiedTarget == "uri" ? "checkmark" : "doc.on.doc")
+                                .font(.caption2)
+                                .foregroundStyle(copiedTarget == "uri" ? DriveTheme.encryptedGreen : Color.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(copiedTarget == "uri" ? "Copied AT URI" : "Copy AT URI")
+                        .accessibilityLabel(copiedTarget == "uri" ? "Copied AT URI" : "Copy AT URI")
+                    }
                 } else if backend.isPublicRepository {
                     Text("Public Repository")
                         .font(.caption)
@@ -275,9 +316,9 @@ public struct RecordDocumentStudio: View {
                 .help("Save record changes (⌘S)")
             }
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
         .padding(.vertical, 12)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(DriveTheme.workspaceCanvas)
     }
 
     // MARK: - New Record Identity Fields (Locked When Editing)
@@ -373,6 +414,8 @@ public struct RecordDocumentStudio: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .help("Dismiss Error")
+                .accessibilityLabel("Dismiss Error")
             }
         }
         .padding(.horizontal, 18)
@@ -466,7 +509,7 @@ public struct RecordDocumentStudio: View {
             .padding(18)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(DriveTheme.workspaceCanvas)
     }
 
     @ViewBuilder
@@ -593,7 +636,7 @@ public struct RecordDocumentStudio: View {
                         removeFieldButton(field.id)
                     }
                 }
-                HStack(spacing: 6) {
+                StudioTagFlowLayout(spacing: 6) {
                     ForEach(Array(values.enumerated()), id: \.offset) { index, tag in
                         HStack(spacing: 4) {
                             Text(tag)
@@ -611,12 +654,13 @@ public struct RecordDocumentStudio: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(session.isSubmitting)
+                            .accessibilityLabel("Remove \(tag)")
                         }
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
-                        .background(Color.secondary.opacity(0.16), in: RoundedRectangle(cornerRadius: 5))
+                        .background(Color.secondary.opacity(0.16), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 5)
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
                                 .strokeBorder(Color.secondary.opacity(0.24), lineWidth: 1)
                         )
                     }
@@ -630,7 +674,7 @@ public struct RecordDocumentStudio: View {
                     )
                     .textFieldStyle(.plain)
                     .font(.system(.caption, design: .monospaced))
-                    .frame(minWidth: 110)
+                    .frame(minWidth: 110, maxWidth: 180)
                     .onSubmit {
                         let candidate = (newTagInputs[field.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !candidate.isEmpty else { return }
@@ -648,10 +692,10 @@ public struct RecordDocumentStudio: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(nsColor: .textBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 8))
+                .background(DriveTheme.inputSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .strokeBorder(Color.secondary.opacity(0.28), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous)
+                        .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
                 )
             }
 
@@ -828,6 +872,10 @@ public struct RecordDocumentStudio: View {
                         .textFieldStyle(.roundedBorder)
                         .font(.system(.callout, design: .monospaced))
                         .autocorrectionDisabled()
+                        .focused($isNewFieldKeyFocused)
+                        .onSubmit {
+                            commitAddField()
+                        }
 
                     Picker("Type", selection: $newFieldType) {
                         ForEach(NewFieldType.allCases) { kind in
@@ -855,6 +903,7 @@ public struct RecordDocumentStudio: View {
             } else {
                 Button {
                     showingAddFieldRow = true
+                    isNewFieldKeyFocused = true
                 } label: {
                     Label("Add Field", systemImage: "plus")
                         .font(.callout)
@@ -876,6 +925,7 @@ public struct RecordDocumentStudio: View {
         }
         .buttonStyle(.plain)
         .help("Remove \(fieldID)")
+        .accessibilityLabel("Remove \(fieldID)")
         .disabled(session.isSubmitting)
     }
 
@@ -884,10 +934,35 @@ public struct RecordDocumentStudio: View {
     private var revisionDiffPane: some View {
         let diff = session.diff
         return VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 8) {
                 Text("Revision Diff")
-                    .font(.caption.weight(.medium))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
+
+                if diff.hasChanges {
+                    HStack(spacing: 5) {
+                        if diff.addedCount > 0 {
+                            Text("+\(diff.addedCount)")
+                                .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(colorScheme == .dark ? DriveTheme.encryptedGreen : Color(red: 0.08, green: 0.48, blue: 0.22))
+                        }
+                        if diff.removedCount > 0 {
+                            Text("-\(diff.removedCount)")
+                                .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(colorScheme == .dark ? DriveTheme.destructiveRed : Color(red: 0.76, green: 0.14, blue: 0.14))
+                        }
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(DriveTheme.subtleSurfaceFill, in: Capsule())
+                } else {
+                    Text("No changes")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+
                 Spacer()
                 if let shortCID = session.shortBaseCID {
                     Text("base: \(shortCID)")
@@ -902,13 +977,16 @@ public struct RecordDocumentStudio: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .background(.quaternary.opacity(0.25))
+            .background(DriveTheme.subtleSurfaceFill)
 
-            Divider()
+            Rectangle()
+                .fill(DriveTheme.hairlineDivider)
+                .frame(height: 1)
+                .accessibilityHidden(true)
 
             GeometryReader { proxy in
                 ScrollView([.vertical, .horizontal]) {
-                    VStack(alignment: .leading, spacing: 0) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(diff.lines) { line in
                             diffLineRow(line, minWidth: proxy.size.width)
                         }
@@ -916,7 +994,7 @@ public struct RecordDocumentStudio: View {
                     .padding(.vertical, 8)
                 }
             }
-            .background(Color(nsColor: .windowBackgroundColor))
+            .background(DriveTheme.workspaceCanvas)
         }
     }
 
@@ -931,12 +1009,12 @@ public struct RecordDocumentStudio: View {
             textColor = .secondary
             gutterSign = " "
         case .removed:
-            rowBackground = Color.red.opacity(0.14)
-            textColor = Color.red.opacity(0.92)
+            rowBackground = DriveTheme.destructiveRed.opacity(colorScheme == .dark ? 0.16 : 0.10)
+            textColor = colorScheme == .dark ? Color(red: 1.0, green: 0.56, blue: 0.52) : Color(red: 0.72, green: 0.10, blue: 0.10)
             gutterSign = "-"
         case .added:
-            rowBackground = Color.green.opacity(0.14)
-            textColor = Color.green.opacity(0.92)
+            rowBackground = DriveTheme.encryptedGreen.opacity(colorScheme == .dark ? 0.16 : 0.10)
+            textColor = colorScheme == .dark ? Color(red: 0.48, green: 0.90, blue: 0.58) : Color(red: 0.08, green: 0.48, blue: 0.22)
             gutterSign = "+"
         }
 
@@ -968,12 +1046,44 @@ public struct RecordDocumentStudio: View {
     // MARK: - Raw JSON Column
 
     private var rawJSONPane: some View {
-        VStack(spacing: 0) {
+        let lineCount = max(1, session.workingJSON.split(separator: "\n", omittingEmptySubsequences: false).count)
+        let byteCount = ByteCountFormatter.string(fromByteCount: Int64(session.workingJSON.utf8.count), countStyle: .file)
+        return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Text("Raw Record JSON")
-                    .font(.caption.weight(.medium))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
+
+                Label(
+                    session.validationError == nil ? "Valid JSON" : "Invalid JSON",
+                    systemImage: session.validationError == nil ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                )
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(session.validationError == nil ? DriveTheme.encryptedGreen : DriveTheme.destructiveRed)
+
+                Text("\(lineCount) \(lineCount == 1 ? "line" : "lines") · \(byteCount)")
+                    .font(.system(.caption2, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(.tertiary)
+
                 Spacer()
+
+                Button {
+                    #if os(macOS)
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(session.workingJSON, forType: .string)
+                    flashCopied("raw-json")
+                    #endif
+                } label: {
+                    Label(
+                        copiedTarget == "raw-json" ? "Copied" : "Copy JSON",
+                        systemImage: copiedTarget == "raw-json" ? "checkmark" : "doc.on.doc"
+                    )
+                    .foregroundStyle(copiedTarget == "raw-json" ? DriveTheme.encryptedGreen : .primary)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
                 Button {
                     session.formatRawJSON()
                 } label: {
@@ -983,11 +1093,14 @@ public struct RecordDocumentStudio: View {
                 .controlSize(.small)
                 .disabled(session.isSubmitting)
             }
-            .padding(.horizontal, 18)
+            .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
             .padding(.vertical, 8)
-            .background(.quaternary.opacity(0.2))
+            .background(DriveTheme.subtleSurfaceFill)
 
-            Divider()
+            Rectangle()
+                .fill(DriveTheme.hairlineDivider)
+                .frame(height: 1)
+                .accessibilityHidden(true)
 
             TextEditor(
                 text: Binding(
@@ -998,7 +1111,7 @@ public struct RecordDocumentStudio: View {
             .font(.system(.body, design: .monospaced))
             .scrollContentBackground(.hidden)
             .padding(14)
-            .background(Color(nsColor: .textBackgroundColor).opacity(0.45))
+            .background(DriveTheme.inputSurface.opacity(0.45))
             .disabled(session.isSubmitting)
         }
     }
@@ -1058,7 +1171,9 @@ public struct RecordDocumentStudio: View {
         }
 
         do {
-            let data = try Data(contentsOf: fileURL)
+            let data = try await Task.detached(priority: .userInitiated) {
+                try Data(contentsOf: fileURL)
+            }.value
             let mimeType = UTType(filenameExtension: fileURL.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
             let uploaded = try await RecordListModel.performUploadBlob(
                 data: data,
@@ -1086,6 +1201,7 @@ public struct RecordDocumentStudio: View {
         session.conflictMessage = nil
         session.apiError = nil
         session.revalidate()
+        await session.flushPendingDiff()
         guard session.canSave else { return }
 
         session.isSubmitting = true
@@ -1185,6 +1301,66 @@ public struct RecordDocumentStudio: View {
             } else {
                 session.apiError = error.localizedDescription
             }
+        }
+    }
+
+    private func flashCopied(_ target: String) {
+        copiedTarget = target
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            if copiedTarget == target {
+                copiedTarget = nil
+            }
+        }
+    }
+}
+
+private struct StudioTagFlowLayout: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var totalWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0 && currentX + size.width > maxWidth {
+                currentX = 0
+                currentY += rowHeight + spacing
+                rowHeight = 0
+            }
+            rowHeight = max(rowHeight, size.height)
+            currentX += size.width + spacing
+            totalWidth = max(totalWidth, currentX - spacing)
+        }
+
+        return CGSize(
+            width: min(maxWidth, totalWidth),
+            height: currentY + rowHeight
+        )
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
+                currentX = bounds.minX
+                currentY += rowHeight + spacing
+                rowHeight = 0
+            }
+            subview.place(
+                at: CGPoint(x: currentX, y: currentY),
+                proposal: ProposedViewSize(size)
+            )
+            rowHeight = max(rowHeight, size.height)
+            currentX += size.width + spacing
         }
     }
 }

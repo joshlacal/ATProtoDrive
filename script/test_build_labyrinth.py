@@ -328,7 +328,7 @@ def run_build(
     env = os.environ.copy()
     env.pop("CTL_AGENT", None)
     env["CARGO_HOME"] = str(bin_dir.parent / "empty_cargo_home")
-    env["PATH"] = "{}:{}".format(bin_dir, env.get("PATH", ""))
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
     env["REAL_CARGO"] = fixture["real_cargo"]
     env["SRCROOT"] = str(fixture["srcroot"])
     env["BUILT_PRODUCTS_DIR"] = str(built_dir)

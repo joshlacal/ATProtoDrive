@@ -3,6 +3,7 @@
 //  ATProtoDrive
 //
 
+import AppKit
 import SwiftUI
 import Petrel
 
@@ -40,6 +41,10 @@ public struct SpaceDetailView: View {
     @State private var showingDeleteSpaceConfirmation = false
     @State private var inlineMutationError: String?
     @State private var actionError: String?
+    @State private var copiedTarget: String?
+    @State private var memberFilterText: String = ""
+    @State private var hoveredMemberDID: String?
+    @State private var hoveredRepoDID: String?
 
     private var effectivePolicySummary: SpacePolicySummary? {
         pendingPolicyOverride ?? model.policySummary
@@ -150,6 +155,7 @@ public struct SpaceDetailView: View {
                     .padding(.horizontal, 20)
                     .padding(.vertical, 18)
                 }
+                .background(DriveTheme.workspaceCanvas)
             }
         }
         .id(space.id)
@@ -211,6 +217,7 @@ public struct SpaceDetailView: View {
             isPresented: $showingDeleteSpaceConfirmation
         ) {
             Button("Delete Space", role: .destructive) {
+                guard !space.isDriveBackingSpace else { return }
                 if let account {
                     Task {
                         do {
@@ -256,6 +263,7 @@ public struct SpaceDetailView: View {
             }
             .buttonStyle(.plain)
             .help("Dismiss Error")
+            .accessibilityLabel("Dismiss Error")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -268,6 +276,13 @@ public struct SpaceDetailView: View {
 
     // MARK: - Header Section
 
+    private var deleteSpaceMenuHandler: (@MainActor @Sendable () -> Void)? {
+        guard !space.isDriveBackingSpace else { return nil }
+        return {
+            showingDeleteSpaceConfirmation = true
+        }
+    }
+
     private var headerSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 10) {
@@ -275,9 +290,22 @@ public struct SpaceDetailView: View {
                     .font(.title2)
                     .foregroundStyle(space.isOwnAuthority ? Color.cyan.gradient : Color.indigo.gradient)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(space.skey)
-                        .font(.title2.bold())
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text(space.skey)
+                            .font(.title2.bold())
+                        if space.isDriveBackingSpace {
+                            Label("Protected Drive Space", systemImage: "lock.shield")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(DriveTheme.subtleSurfaceFill, in: Capsule())
+                        }
+                        if let policy = effectivePolicySummary {
+                            policyPostureBadge(policy)
+                        }
+                    }
                     Text("\(space.spaceType) · \(space.isOwnAuthority ? "Owned Space" : "Shared Space")")
                         .font(.callout)
                         .foregroundStyle(.secondary)
@@ -306,6 +334,7 @@ public struct SpaceDetailView: View {
                     .controlSize(.small)
                     .disabled(model.isLoading)
                     .help("Reload Space Details")
+                    .accessibilityLabel("Reload Space Details")
                 }
 
                 Menu {
@@ -320,9 +349,7 @@ public struct SpaceDetailView: View {
                     ContextMenuEntriesView(
                         items: RecordMenuDescriptors.spaceRowMenu(
                             for: space,
-                            onDelete: {
-                                showingDeleteSpaceConfirmation = true
-                            }
+                            onDelete: deleteSpaceMenuHandler
                         )
                     )
                 } label: {
@@ -331,6 +358,8 @@ public struct SpaceDetailView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
+                .help("Space Actions")
+                .accessibilityLabel("Space Actions")
             }
 
             HStack(spacing: 16) {
@@ -359,16 +388,64 @@ public struct SpaceDetailView: View {
             }
             .font(.caption)
 
-            Text(space.ref.uriString())
-                .font(.system(.caption2, design: .monospaced))
-                .foregroundStyle(.tertiary)
-                .textSelection(.enabled)
-                .lineLimit(1)
-                .truncationMode(.middle)
+            HStack(spacing: 6) {
+                Text(space.ref.uriString())
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                    .textSelection(.enabled)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Button {
+                    copyValue(space.ref.uriString(), target: "space-uri")
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: copiedTarget == "space-uri" ? "checkmark" : "doc.on.doc")
+                            .font(.caption2)
+                        if copiedTarget == "space-uri" {
+                            Text("Copied")
+                                .font(.caption2.weight(.medium))
+                        }
+                    }
+                    .foregroundStyle(copiedTarget == "space-uri" ? DriveTheme.encryptedGreen : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Copy Space URI")
+                .accessibilityLabel(copiedTarget == "space-uri" ? "Copied Space URI" : "Copy Space URI")
+            }
         }
         .contextMenu {
             ContextMenuEntriesView(items: RecordMenuDescriptors.spaceRowMenu(for: space))
         }
+    }
+
+    @ViewBuilder
+    private func policyPostureBadge(_ policy: SpacePolicySummary) -> some View {
+        let (label, symbol, tint): (String, String, Color) = switch policy {
+        case .personal:
+            ("Private", "lock.fill", .indigo)
+        case let .memberList(publicRead, publicWrite, _, _, _):
+            if publicRead && publicWrite {
+                ("Public Read & Write", "globe", DriveTheme.conflictAmber)
+            } else if publicRead {
+                ("Public Read", "eye", DriveTheme.conflictAmber)
+            } else if publicWrite {
+                ("Public Write", "pencil", DriveTheme.conflictAmber)
+            } else {
+                ("Member List", "person.2.fill", DriveTheme.systemAccent)
+            }
+        case .managed:
+            ("Managed", "app.badge.checkmark", DriveTheme.conflictAmber)
+        case let .group(publicRead, _, _):
+            (publicRead ? "Group · Public Read" : "Group", "person.3.fill", .indigo)
+        case .other(let name):
+            (name, "slider.horizontal.3", .secondary)
+        }
+        Label(label, systemImage: symbol)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(tint.opacity(0.14), in: Capsule())
     }
 
     // MARK: - Inline Policy Section
@@ -446,8 +523,27 @@ public struct SpaceDetailView: View {
 
             if canEditPolicyInline, let account {
                 editablePolicyBody(account: account)
+                    .padding(14)
+                    .background(
+                        DriveTheme.subtleSurfaceFill,
+                        in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous)
+                            .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                    )
             } else if let summary = effectivePolicySummary {
                 readOnlyPolicyBody(summary)
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        DriveTheme.subtleSurfaceFill,
+                        in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous)
+                            .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                    )
             }
         }
     }
@@ -690,6 +786,7 @@ public struct SpaceDetailView: View {
                             .buttonStyle(.plain)
                             .disabled(updatingPolicyControl != nil)
                             .help("Remove \(appURI)")
+                            .accessibilityLabel("Remove \(appURI)")
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
@@ -1034,8 +1131,13 @@ public struct SpaceDetailView: View {
     // MARK: - Members Section (Inline Permission Matrix)
 
     private func membersSection(_ members: [String]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
+        let trimmedFilter = memberFilterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visibleMembers = trimmedFilter.isEmpty
+            ? members
+            : members.filter { $0.localizedStandardContains(trimmedFilter) }
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
                 Text("Members")
                     .font(.headline)
                 Text("\(members.count)")
@@ -1043,6 +1145,32 @@ public struct SpaceDetailView: View {
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
                 Spacer()
+
+                if members.count > 5 {
+                    HStack(spacing: 5) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        TextField("Filter members…", text: $memberFilterText)
+                            .textFieldStyle(.plain)
+                            .font(.caption)
+                            .frame(width: 140)
+                        if !memberFilterText.isEmpty {
+                            Button {
+                                memberFilterText = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Clear member filter")
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(DriveTheme.elevatedControlFill, in: Capsule())
+                }
 
                 if space.isOwnAuthority, account != nil {
                     Button {
@@ -1060,16 +1188,22 @@ public struct SpaceDetailView: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 8)
+            } else if visibleMembers.isEmpty {
+                Text("No members match “\(memberFilterText)”.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 8)
             } else {
                 let entriesByDID = Dictionary(
                     uniqueKeysWithValues: (model.memberEntries ?? []).map { ($0.did, $0) }
                 )
                 VStack(spacing: 0) {
-                    ForEach(Array(members.enumerated()), id: \.element) { index, memberDID in
+                    ForEach(Array(visibleMembers.enumerated()), id: \.element) { index, memberDID in
                         let storedEntry = entriesByDID[memberDID] ?? SpaceMemberEntry(did: memberDID, read: true, write: true)
                         let effectiveEntry = pendingMemberOverrides[memberDID] ?? storedEntry
                         let isUpdating = updatingMemberDIDs.contains(memberDID)
                         let canToggle = space.isOwnAuthority && account != nil && !isUpdating
+                        let isHovered = hoveredMemberDID == memberDID
 
                         HStack(spacing: 10) {
                             Text(memberDID)
@@ -1078,6 +1212,19 @@ public struct SpaceDetailView: View {
                                 .textSelection(.enabled)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
+
+                            if isHovered || copiedTarget == "member-\(memberDID)" {
+                                Button {
+                                    copyValue(memberDID, target: "member-\(memberDID)")
+                                } label: {
+                                    Image(systemName: copiedTarget == "member-\(memberDID)" ? "checkmark" : "doc.on.doc")
+                                        .font(.caption2)
+                                        .foregroundStyle(copiedTarget == "member-\(memberDID)" ? DriveTheme.encryptedGreen : .secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Copy member DID")
+                                .accessibilityLabel(copiedTarget == "member-\(memberDID)" ? "Copied member DID" : "Copy member DID")
+                            }
 
                             Spacer(minLength: 12)
 
@@ -1131,13 +1278,36 @@ public struct SpaceDetailView: View {
                                 .buttonStyle(.plain)
                                 .disabled(isUpdating)
                                 .help("Remove Member")
+                                .accessibilityLabel("Remove \(memberDID)")
                             }
                         }
+                        .padding(.horizontal, 8)
                         .frame(minHeight: 40)
-                        .padding(.vertical, 4)
+                        .padding(.vertical, 3)
+                        .background(
+                            isHovered ? DriveTheme.hoverFill : .clear,
+                            in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous)
+                        )
+                        .onHover { hovering in
+                            hoveredMemberDID = hovering ? memberDID : (hoveredMemberDID == memberDID ? nil : hoveredMemberDID)
+                        }
+                        .contextMenu {
+                            Button("Copy DID", systemImage: "doc.on.doc") {
+                                copyValue(memberDID, target: "member-\(memberDID)")
+                            }
+                            if space.isOwnAuthority, account != nil {
+                                Divider()
+                                Button("Remove Member…", systemImage: "trash", role: .destructive) {
+                                    memberToRemove = memberDID
+                                }
+                            }
+                        }
 
-                        if index < members.count - 1 {
-                            Divider()
+                        if index < visibleMembers.count - 1 {
+                            Rectangle()
+                                .fill(DriveTheme.hairlineDivider)
+                                .frame(height: 1)
+                                .accessibilityHidden(true)
                         }
                     }
                 }
@@ -1288,12 +1458,38 @@ public struct SpaceDetailView: View {
                                     .foregroundStyle(.tertiary)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("Open \(repo.did)")
                         }
+                        .padding(.horizontal, 8)
                         .frame(minHeight: 46)
                         .padding(.vertical, 4)
+                        .background(
+                            hoveredRepoDID == repo.did ? DriveTheme.hoverFill : .clear,
+                            in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous)
+                        )
+                        .onHover { hovering in
+                            hoveredRepoDID = hovering ? repo.did : (hoveredRepoDID == repo.did ? nil : hoveredRepoDID)
+                        }
+                        .contextMenu {
+                            Button("Open Records", systemImage: "folder") {
+                                selectedRepo = repo
+                            }
+                            Divider()
+                            Button("Copy Writer DID", systemImage: "doc.on.doc") {
+                                copyValue(repo.did, target: "repo-\(repo.did)")
+                            }
+                            if !repo.rev.isEmpty {
+                                Button("Copy Revision", systemImage: "clock.arrow.circlepath") {
+                                    copyValue(repo.rev, target: "rev-\(repo.did)")
+                                }
+                            }
+                        }
 
                         if index < model.repos.count - 1 {
-                            Divider()
+                            Rectangle()
+                                .fill(DriveTheme.hairlineDivider)
+                                .frame(height: 1)
+                                .accessibilityHidden(true)
                         }
                     }
                 }
@@ -1371,6 +1567,18 @@ public struct SpaceDetailView: View {
             return xrpc.errorDescription ?? xrpc.error
         }
         return error.localizedDescription
+    }
+
+    private func copyValue(_ value: String, target: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+        copiedTarget = target
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            if copiedTarget == target {
+                copiedTarget = nil
+            }
+        }
     }
 }
 

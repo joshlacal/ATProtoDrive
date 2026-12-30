@@ -3,6 +3,7 @@
 //  ATProtoDrive
 //
 
+import AppKit
 import SwiftUI
 import Petrel
 
@@ -19,6 +20,9 @@ public struct RecordTableView: View {
     @State private var studioSession: RecordStudioSession?
     @State private var recordToDelete: RecordRow?
     @State private var actionError: String?
+    @State private var filterText: String = ""
+    @FocusState private var isFilterFocused: Bool
+    @State private var searchFocusTrigger = BrowserSearchFocusTrigger()
     public init(
         space: SpaceItem,
         repo: RepoEntry,
@@ -35,9 +39,23 @@ public struct RecordTableView: View {
         self.onBack = onBack
     }
 
+    nonisolated public static func filterRows(_ rows: [RecordRow], query: String) -> [RecordRow] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return rows }
+        return rows.filter { row in
+            row.collection.localizedStandardContains(trimmed)
+                || row.rkey.localizedStandardContains(trimmed)
+                || row.cid.localizedStandardContains(trimmed)
+        }
+    }
+
+    private var filteredRows: [RecordRow] {
+        Self.filterRows(model.rows, query: filterText)
+    }
+
     private var selectedRecord: RecordRow? {
         guard let selectedRecordID = selectedRecordID else { return nil }
-        return model.rows.first(where: { $0.id == selectedRecordID })
+        return filteredRows.first(where: { $0.id == selectedRecordID })
     }
 
     private var isOwnRepo: Bool {
@@ -97,16 +115,21 @@ public struct RecordTableView: View {
             } else {
                 VStack(spacing: 0) {
                     recordHeaderBar
-                    Divider()
+                    Rectangle()
+                        .fill(DriveTheme.hairlineDivider)
+                        .frame(height: 1)
+                        .accessibilityHidden(true)
 
                     // Main Records Table (single pane; inspector is hosted by MainWindowView)
                     VStack(spacing: 0) {
                         if model.isLoading && model.rows.isEmpty {
                             ProgressView("Loading records…")
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .background(DriveTheme.workspaceCanvas)
                         } else if let errorState = model.errorState {
                             errorView(errorState)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .background(DriveTheme.workspaceCanvas)
                         } else if model.rows.isEmpty {
                             ContentUnavailableView {
                                 Label("No Records", systemImage: "tablecells")
@@ -123,17 +146,37 @@ public struct RecordTableView: View {
                                 }
                             }
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(DriveTheme.workspaceCanvas)
+                        } else if filteredRows.isEmpty {
+                            ContentUnavailableView {
+                                Label("No Matching Records", systemImage: "magnifyingglass")
+                            } description: {
+                                Text("No records match \"\(filterText.trimmingCharacters(in: .whitespacesAndNewlines))\".")
+                            } actions: {
+                                Button("Clear Filter") {
+                                    filterText = ""
+                                    isFilterFocused = true
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(DriveTheme.workspaceCanvas)
                         } else {
-                            Table(model.rows, selection: $selectedRecordID, sortOrder: $model.sortOrder) {
+                            Table(filteredRows, selection: $selectedRecordID, sortOrder: $model.sortOrder) {
                                 TableColumn("Collection", value: \.collection) { row in
                                     Text(row.collection)
                                         .font(.system(.body, design: .monospaced))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .frame(minHeight: 34)
                                 }
                                 .width(min: 150, ideal: 220)
 
                                 TableColumn("Record Key", value: \.rkey) { row in
                                     Text(row.rkey)
                                         .font(.system(.body, design: .monospaced))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
                                 }
                                 .width(min: 120, ideal: 160)
 
@@ -143,6 +186,7 @@ public struct RecordTableView: View {
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                         .truncationMode(.middle)
+                                        .help(row.cid)
                                 }
                                 .width(min: 180, ideal: 260)
                             }
@@ -159,9 +203,19 @@ public struct RecordTableView: View {
                                     }
                                 }
                             }
+
+                            spaceRecordsStatusBar
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .focusedSceneValue(
+                    \.browserFocusSearchAction,
+                    (recordToDelete != nil || actionError != nil) ? nil : searchFocusTrigger.action
+                )
+                .onChange(of: searchFocusTrigger.request) { _, _ in
+                    guard studioSession == nil, recordToDelete == nil, actionError == nil else { return }
+                    isFilterFocused = true
                 }
             }
         }
@@ -178,6 +232,9 @@ public struct RecordTableView: View {
         .onChange(of: model.rows) { _, _ in
             syncInspectorSelection()
         }
+        .onChange(of: filterText) { _, _ in
+            syncInspectorSelection()
+        }
         .onDisappear {
             if let studioSession {
                 session?.unregisterActiveStudio(studioSession)
@@ -191,7 +248,7 @@ public struct RecordTableView: View {
             }
         }
         .onKeyPress(.return) {
-            guard studioSession == nil, isOwnRepo, account != nil, let selectedRecord else {
+            guard !isFilterFocused, studioSession == nil, isOwnRepo, account != nil, let selectedRecord else {
                 return .ignored
             }
             activateStudioSession(.forEditing(record: selectedRecord))
@@ -261,13 +318,51 @@ public struct RecordTableView: View {
 
             Spacer()
 
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+
+                TextField("Filter records…", text: $filterText)
+                    .textFieldStyle(.plain)
+                    .font(.callout)
+                    .focused($isFilterFocused)
+                    .onExitCommand {
+                        filterText = ""
+                        isFilterFocused = false
+                    }
+
+                if !filterText.isEmpty {
+                    Button {
+                        filterText = ""
+                    } label: {
+                        Label("Clear Filter", systemImage: "xmark.circle.fill")
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.vertical, 4)
+            .padding(.horizontal, 9)
+            .frame(minWidth: 120, idealWidth: 196, maxWidth: 240)
+            .background(DriveTheme.elevatedControlFill, in: .capsule)
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        isFilterFocused ? DriveTheme.systemAccent : DriveTheme.hairlineDivider.opacity(0.6),
+                        lineWidth: isFilterFocused ? 2 : 1
+                    )
+            )
+
             if isOwnRepo {
                 Button {
                     activateStudioSession(.forCreating())
                 } label: {
-                    Label("New", systemImage: "plus")
+                    Label("New Record", systemImage: "plus")
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .disabled(account == nil)
                 .help("Create record in your repository")
@@ -303,17 +398,54 @@ public struct RecordTableView: View {
                         await model.load(space: space, repo: repo, account: account)
                     }
                 } label: {
-                    Image(systemName: "arrow.clockwise")
+                    Label("Reload Records", systemImage: "arrow.clockwise")
                 }
+                .labelStyle(.iconOnly)
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(model.isLoading)
                 .help("Reload Records")
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.bar)
+        .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
+        .padding(.vertical, 10)
+        .background(DriveTheme.workspaceCanvas)
+    }
+
+    private var spaceRecordsStatusBar: some View {
+        let isFiltered = !filterText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return VStack(spacing: 0) {
+            Rectangle()
+                .fill(DriveTheme.hairlineDivider)
+                .frame(height: 1)
+                .accessibilityHidden(true)
+            HStack(spacing: 10) {
+                Text(
+                    isFiltered
+                        ? "\(filteredRows.count) of \(model.rows.count) shown"
+                        : (model.rows.count == 1 ? "1 record" : "\(model.rows.count) records")
+                )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                if selectedRecord != nil {
+                    Text("· 1 selected")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                Spacer(minLength: 0)
+                if let commit = model.commit {
+                    Text("rev \(commit.rev)")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                        .monospacedDigit()
+                }
+            }
+            .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
+            .padding(.vertical, 8)
+            .background(DriveTheme.workspaceCanvas)
+        }
     }
 
     @ViewBuilder

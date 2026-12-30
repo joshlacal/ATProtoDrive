@@ -2236,18 +2236,23 @@ public struct BackupService: Sendable {
     }
 
     @discardableResult
-    private static func writePlannedRecords(
+    static func writePlannedRecords(
         _ plan: [ExportRecordPathPlan],
-        into rootDirectory: URL
+        into rootDirectory: URL,
+        createDirectory: (URL) throws -> Void = { url in
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        }
     ) throws -> Int64 {
-        let fm = FileManager.default
         var totalBytes: Int64 = 0
+        var createdCollectionDirectories: Set<String> = []
         for item in plan {
             let collectionDir = rootDirectory.appendingPathComponent(
                 item.collectionDirectoryName,
                 isDirectory: true
             )
-            try fm.createDirectory(at: collectionDir, withIntermediateDirectories: true)
+            if createdCollectionDirectories.insert(item.collectionDirectoryName).inserted {
+                try createDirectory(collectionDir)
+            }
             let recordURL = collectionDir.appendingPathComponent(item.fileName, isDirectory: false)
             let jsonData = Data(item.record.prettyJSON.utf8)
             try jsonData.write(to: recordURL, options: .withoutOverwriting)
@@ -2420,12 +2425,14 @@ public struct BackupService: Sendable {
     public func exportSelectedRecords(
         _ records: [BackupRecordEntry],
         from sourcePackageURL: URL,
-        to destinationURL: URL
+        to destinationURL: URL,
+        precomputedBlobsByCID: [String: [BackupReferencedBlob]] = [:]
     ) throws -> BackupSelectiveExportSummary {
         try exportSelectedRecords(
             records,
             from: sourcePackageURL,
             to: destinationURL,
+            precomputedBlobsByCID: precomputedBlobsByCID,
             moveStagedItem: { source, destination in
                 try FileManager.default.moveItem(at: source, to: destination)
             }
@@ -2437,6 +2444,10 @@ public struct BackupService: Sendable {
         _ records: [BackupRecordEntry],
         from sourcePackageURL: URL,
         to destinationURL: URL,
+        precomputedBlobsByCID: [String: [BackupReferencedBlob]] = [:],
+        createCollectionDirectory: (URL) throws -> Void = { url in
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        },
         moveStagedItem: (URL, URL) throws -> Void
     ) throws -> BackupSelectiveExportSummary {
         try Self.validateRealDirectory(sourcePackageURL)
@@ -2474,14 +2485,28 @@ public struct BackupService: Sendable {
 
         do {
             let exportPlan = Self.makeCollisionSafeExportPlan(for: records)
-            var totalBytes = try Self.writePlannedRecords(exportPlan, into: stagingURL)
+            var totalBytes = try Self.writePlannedRecords(
+                exportPlan,
+                into: stagingURL,
+                createDirectory: createCollectionDirectory
+            )
             var exportedSummaries: [SelectiveExportManifest.ExportedRecordSummary] = []
             exportedSummaries.reserveCapacity(exportPlan.count)
             var blobEntries: [ExportedBlobReferenceEntry] = []
+            var extractedBlobsByCID = precomputedBlobsByCID
 
             for item in exportPlan {
                 let record = item.record
-                let blobs = BackupBlobReferenceExtractor.extract(from: record.prettyJSON)
+                let blobs: [BackupReferencedBlob]
+                if !record.cid.isEmpty, let cached = extractedBlobsByCID[record.cid] {
+                    blobs = cached
+                } else {
+                    let extracted = BackupBlobReferenceExtractor.extract(from: record.prettyJSON)
+                    if !record.cid.isEmpty {
+                        extractedBlobsByCID[record.cid] = extracted
+                    }
+                    blobs = extracted
+                }
                 for blob in blobs {
                     blobEntries.append(ExportedBlobReferenceEntry(
                         recordID: record.id,
@@ -2677,5 +2702,3 @@ public struct BackupService: Sendable {
         }
     }
 }
-
-
