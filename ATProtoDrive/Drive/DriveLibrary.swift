@@ -193,7 +193,7 @@ enum DriveTransferReplayer {
             )
             return single
         }
-        return catalog.projection(of: Set(itemIDs))
+        return try catalog.projection(of: Set(itemIDs))
     }
 
     static func operation(
