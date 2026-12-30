@@ -327,7 +327,7 @@ extension DriveRoundTrip {
             known: DriveV3StateFile(url: teamFolder.appending(path: "owner-state.json"), space: teamRef.uriString())
         )
         let recoveryCode = try DriveSpaceCipher.generateRecoveryCode()
-        try await ownerDrive.initializeEncryption(recoveryCode: recoveryCode)
+        _ = try await ownerDrive.initializeVault(recoveryCode: recoveryCode)
 
         let payload = Data("Encrypted Team Drive payload over Swan".utf8)
         let draftURL = root.appending(path: "TeamSpec.txt")

@@ -133,11 +133,11 @@ public struct DriveV3TeamDriveBridge: Sendable {
 
     /// Lists Atmosphere Groups the signed-in account belongs to via `PetrelGroups.GroupHostClient`.
     public func listActorGroups(
-        public actor: String,
+        actor: String,
         host: GroupHostConfiguration,
         proxyMode: GroupHostProxyMode = .pdsProxy
     ) async throws -> ActorGroupsResponse {
-        public let groupClient = client.groupHost(host, proxyMode: proxyMode)
+        let groupClient = client.groupHost(host, proxyMode: proxyMode)
         return try await groupClient.getActorGroups(actor: try ATIdentifier(string: actor))
     }
 
