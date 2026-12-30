@@ -1308,13 +1308,16 @@ struct BlobPayloadServiceTests {
         defer { try? FileManager.default.removeItem(at: root) }
 
         // 2 MiB + 137 bytes -> spans 32 full 64 KiB chunks plus a partial trailing chunk.
-        let block = Data((0 ..< 4_096).map { UInt8(($0 &* 31) & 0xFF) })
-        var payload = Data()
-        payload.reserveCapacity(2 * 1024 * 1024 + 137)
-        for _ in 0 ..< 512 {
-            payload.append(block)
-        }
-        payload.append(contentsOf: (0 ..< 137).map { UInt8($0) })
+        let payload: Data = {
+            let block = Data((0 ..< 4_096).map { UInt8(($0 &* 31) & 0xFF) })
+            var data = Data()
+            data.reserveCapacity(2 * 1024 * 1024 + 137)
+            for _ in 0 ..< 512 {
+                data.append(block)
+            }
+            data.append(contentsOf: (0 ..< 137).map { UInt8($0) })
+            return data
+        }()
         let cid = CID.fromBlob(payload).string
         let expectedHex = Self.sha256Hex(payload)
         let locator = BlobLocator.fixturePublic(cid: cid)

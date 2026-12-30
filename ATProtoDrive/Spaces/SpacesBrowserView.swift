@@ -3,6 +3,7 @@
 //  ATProtoDrive
 //
 
+import AppKit
 import Foundation
 import Petrel
 import SwiftUI
@@ -21,6 +22,8 @@ public struct SpacesBrowserView: View {
     @State private var showingCreateSpace = false
     @State private var spaceToDelete: SpaceItem?
     @State private var actionError: String?
+    @State private var hoveredSpaceID: SpaceItem.ID?
+    @State private var copiedSpaceURI: String?
 
     public init(
         accountDID: String,
@@ -50,7 +53,10 @@ public struct SpacesBrowserView: View {
                     selectedRepo: selectedRepo
                 )
 
-                Divider()
+                Rectangle()
+                    .fill(DriveTheme.hairlineDivider)
+                    .frame(height: 1)
+                    .accessibilityHidden(true)
 
                 if let selectedSpace {
                     if let activeRepo = selectedRepo {
@@ -85,8 +91,14 @@ public struct SpacesBrowserView: View {
                 }
             }
             .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(NSColor.windowBackgroundColor))
+            .background(DriveTheme.workspaceCanvas)
             .navigationTitle(selectedSpace?.skey ?? "Spaces")
+            .focusedSceneValue(\.browserFocusSearchAction, selectedSpace == nil ? session?.driveFindAction : nil)
+            .onChange(of: session?.driveFindToken) { _, _ in
+                if selectedSpace == nil {
+                    isSearchFocused = true
+                }
+            }
             .task(id: "\(account.id)-\(refreshToken)") {
                 await model.load(account: account)
                 reconcileSelection(in: model.spaces)
@@ -257,10 +269,13 @@ public struct SpacesBrowserView: View {
                     .padding(.vertical, 6)
                     .padding(.horizontal, 9)
                     .frame(minWidth: 100, idealWidth: 212, maxWidth: 260)
-                    .background(.quaternary.opacity(0.65), in: .capsule)
+                    .background(DriveTheme.elevatedControlFill, in: .capsule)
                     .overlay(
                         Capsule()
-                            .strokeBorder(isSearchFocused ? Color.accentColor : .clear, lineWidth: 2)
+                            .strokeBorder(
+                                isSearchFocused ? DriveTheme.systemAccent : DriveTheme.hairlineDivider.opacity(0.6),
+                                lineWidth: isSearchFocused ? 2 : 1
+                            )
                     )
                 }
             }
@@ -350,49 +365,25 @@ public struct SpacesBrowserView: View {
         VStack(spacing: 0) {
             // Inline error banner when spaces already exist
             if let error = model.error, !model.spaces.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    Text(error)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                    Spacer()
-                    Button("Retry") {
-                        Task { await model.load(account: account) }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                InlineErrorBanner(message: error, actionTitle: "Retry") {
+                    Task { await model.load(account: account) }
                 }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 8)
-                .background(Color.orange.opacity(0.08))
-                Divider()
             }
 
             if model.isLoading && model.spaces.isEmpty {
-                VStack(spacing: 8) {
-                    ProgressView()
-                    Text("Loading spaces…")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                ProgressView("Loading spaces…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let error = model.error, model.spaces.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.title2)
-                        .foregroundStyle(.red)
+                ContentUnavailableView {
+                    Label("Couldn’t Load Spaces", systemImage: "exclamationmark.triangle")
+                } description: {
                     Text(error)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                    Button("Retry") {
+                } actions: {
+                    Button("Try Again") {
                         Task { await model.load(account: account) }
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.borderedProminent)
                 }
-                .padding()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if model.spaces.isEmpty {
                 ContentUnavailableView {
@@ -413,23 +404,62 @@ public struct SpacesBrowserView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if filteredSpaces.isEmpty {
-                ContentUnavailableView.search(text: searchText)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                ContentUnavailableView {
+                    Label("No Matching Spaces", systemImage: "magnifyingglass")
+                } description: {
+                    Text("No spaces match “\(searchText)”.")
+                } actions: {
+                    Button("Clear Filter") {
+                        searchText = ""
+                        isSearchFocused = true
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(filteredSpaces) { space in
-                            Button {
-                                selectedSpaceID = space.id
-                                selectedRepo = nil
-                                session?.inspectedSpaceRecord = nil
-                            } label: {
-                                SpaceListRow(space: space)
-                                    .padding(.horizontal, 18)
-                                    .frame(minHeight: 48)
-                                    .contentShape(Rectangle())
+                            let isHovered = hoveredSpaceID == space.id
+                            let uri = space.ref.uriString()
+                            HStack(spacing: 8) {
+                                Button {
+                                    selectedSpaceID = space.id
+                                    selectedRepo = nil
+                                    session?.inspectedSpaceRecord = nil
+                                } label: {
+                                    SpaceListRow(space: space)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                if isHovered || copiedSpaceURI == uri {
+                                    Button {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(uri, forType: .string)
+                                        copiedSpaceURI = uri
+                                        Task {
+                                            try? await Task.sleep(for: .seconds(1.5))
+                                            if copiedSpaceURI == uri {
+                                                copiedSpaceURI = nil
+                                            }
+                                        }
+                                    } label: {
+                                        Image(systemName: copiedSpaceURI == uri ? "checkmark" : "link")
+                                            .font(.caption)
+                                            .foregroundStyle(copiedSpaceURI == uri ? DriveTheme.encryptedGreen : .secondary)
+                                            .frame(width: 24, height: 24)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(copiedSpaceURI == uri ? "Copied Space URI" : "Copy Space URI")
+                                }
                             }
-                            .buttonStyle(.plain)
+                            .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
+                            .frame(minHeight: 50)
+                            .background(isHovered ? DriveTheme.hoverFill : .clear)
+                            .onHover { hovering in
+                                hoveredSpaceID = hovering ? space.id : (hoveredSpaceID == space.id ? nil : hoveredSpaceID)
+                            }
                             .contextMenu {
                                 ContextMenuEntriesView(
                                     items: RecordMenuDescriptors.spaceRowMenu(
@@ -454,12 +484,65 @@ public struct SpacesBrowserView: View {
                                 }
                             }
 
-                            Divider()
-                                .padding(.leading, 18)
+                            Rectangle()
+                                .fill(DriveTheme.hairlineDivider)
+                                .frame(height: 1)
+                                .padding(.leading, DriveTheme.Spacing.toolbarHorizontal)
+                                .accessibilityHidden(true)
                         }
                     }
                 }
+
+                spacesStatusBar(total: model.spaces, filteredCount: filteredSpaces.count)
             }
+        }
+    }
+
+    private func spacesStatusBar(total: [SpaceItem], filteredCount: Int) -> some View {
+        let ownedCount = total.filter(\.isOwnAuthority).count
+        let sharedCount = total.count - ownedCount
+        let isFiltered = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return VStack(spacing: 0) {
+            Rectangle()
+                .fill(DriveTheme.hairlineDivider)
+                .frame(height: 1)
+                .accessibilityHidden(true)
+            HStack(spacing: 10) {
+                Text(
+                    isFiltered
+                        ? "\(filteredCount) of \(total.count) shown"
+                        : (total.count == 1 ? "1 space" : "\(total.count) spaces")
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+
+                if !isFiltered && (ownedCount > 0 || sharedCount > 0) {
+                    Rectangle()
+                        .fill(DriveTheme.hairlineDivider)
+                        .frame(width: 1, height: 14)
+                        .accessibilityHidden(true)
+                    Text("\(ownedCount) owned · \(sharedCount) shared")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                        .monospacedDigit()
+                }
+
+                if copiedSpaceURI != nil {
+                    Rectangle()
+                        .fill(DriveTheme.hairlineDivider)
+                        .frame(width: 1, height: 14)
+                        .accessibilityHidden(true)
+                    Label("Space URI Copied", systemImage: "checkmark")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(DriveTheme.encryptedGreen)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
+            .padding(.vertical, 8)
+            .background(DriveTheme.workspaceCanvas)
         }
     }
 }
@@ -471,7 +554,7 @@ private struct SpaceListRow: View {
         HStack(spacing: 12) {
             Image(systemName: space.isOwnAuthority ? "folder.fill" : "folder.fill.badge.person.crop")
                 .font(.title3)
-                .foregroundStyle(space.isOwnAuthority ? Color.cyan.gradient : Color.indigo.gradient)
+                .foregroundStyle(space.isOwnAuthority ? DriveTheme.folderCyanGradient : DriveTheme.vaultIndigoGradient)
                 .frame(width: 24)
 
             VStack(alignment: .leading, spacing: 2) {
@@ -480,17 +563,41 @@ private struct SpaceListRow: View {
                         .font(.body.weight(.medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    if !space.isOwnAuthority {
-                        Text("Shared")
-                            .font(.caption)
+                        .truncationMode(.middle)
+                    if space.isOwnAuthority {
+                        Text("Owned")
+                            .font(.caption2.weight(.medium))
                             .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(DriveTheme.subtleSurfaceFill, in: Capsule())
+                    } else {
+                        Text("Shared")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.indigo)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.indigo.opacity(0.14), in: Capsule())
                     }
                 }
 
-                Text(space.spaceType)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(space.spaceType)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if !space.isOwnAuthority {
+                        Text("·")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                        Text(space.authorityDID)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
             }
 
             Spacer(minLength: 12)
@@ -520,6 +627,7 @@ public struct OpenSpaceDestinationView: View {
     @State private var uriString: String = ""
     @State private var isSubmitting: Bool = false
     @State private var errorMessage: String?
+    @FocusState private var isURIFocused: Bool
 
     public init(
         onOpened: @escaping (_ accountDID: String, _ space: SpaceItem) -> Void,
@@ -536,6 +644,17 @@ public struct OpenSpaceDestinationView: View {
         return accountStore.activeAccount ?? accountStore.accounts.first
     }
 
+    private var parsedReference: SpaceURIReference? {
+        guard case .spaceURI(let ref) = ATProtoIdentifierClassification.classify(uriString) else { return nil }
+        return ref
+    }
+
+    private var inlineURIWarning: String? {
+        let trimmed = uriString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, parsedReference == nil else { return nil }
+        return "Expected format: at:space/{authorityDID}/{spaceType}/{skey}"
+    }
+
     public var body: some View {
         Group {
             if accountStore.accounts.isEmpty {
@@ -550,18 +669,20 @@ public struct OpenSpaceDestinationView: View {
             } else {
                 VStack(spacing: 20) {
                     VStack(spacing: 6) {
-                        Image(systemName: "square.and.arrow.down")
-                            .font(.largeTitle)
-                            .foregroundStyle(.secondary)
+                        Image(systemName: "square.stack.3d.up.fill")
+                            .font(.system(size: 36))
+                            .foregroundStyle(DriveTheme.vaultIndigoGradient)
                         Text("Open Space by URI")
                             .font(.title2.bold())
                         Text("Enter a permissioned Space URI to verify access and browse its writers and records.")
-                            .font(.subheadline)
+                            .font(.callout)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                     }
 
-                    Divider()
+                    Rectangle()
+                        .fill(DriveTheme.hairlineDivider)
+                        .frame(height: 1)
                         .frame(maxWidth: 540)
 
                     Form {
@@ -582,21 +703,61 @@ public struct OpenSpaceDestinationView: View {
                             prompt: Text("at:space/did:plc:.../space.swan.drive/self")
                         )
                         .textFieldStyle(.roundedBorder)
+                        .font(.system(.body, design: .monospaced))
                         .autocorrectionDisabled()
+                        .focused($isURIFocused)
+                        .onChange(of: uriString) { _, _ in
+                            errorMessage = nil
+                        }
                         .onSubmit {
+                            guard !isSubmitting, activeAccount != nil, parsedReference != nil else { return }
                             Task { await submit() }
                         }
                     }
                     .formStyle(.columns)
                     .frame(maxWidth: 540)
 
-                    Divider()
+                    if let ref = parsedReference {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(DriveTheme.encryptedGreen)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(ref.spaceType) / \(ref.skey)")
+                                    .font(.system(.caption, design: .monospaced).weight(.medium))
+                                Text(ref.authorityDID)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 0)
+                            if ref.isLegacyConverted {
+                                Text("Legacy URI converted")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(DriveTheme.conflictAmber)
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: 540)
+                        .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous)
+                                .strokeBorder(DriveTheme.encryptedGreen.opacity(0.3), lineWidth: 1)
+                        )
+                    } else if let inlineURIWarning {
+                        Label(inlineURIWarning, systemImage: "info.circle")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: 540, alignment: .leading)
+                    }
+
+                    Rectangle()
+                        .fill(DriveTheme.hairlineDivider)
+                        .frame(height: 1)
                         .frame(maxWidth: 540)
 
                     if let errorMessage {
                         Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                             .font(.caption)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(DriveTheme.destructiveRed)
                             .multilineTextAlignment(.center)
                             .frame(maxWidth: 520)
                     }
@@ -610,15 +771,17 @@ public struct OpenSpaceDestinationView: View {
                             Task { await submit() }
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(isSubmitting || activeAccount == nil || uriString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(isSubmitting || activeAccount == nil || parsedReference == nil)
                     }
                 }
                 .padding(32)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(DriveTheme.workspaceCanvas)
                 .onAppear {
                     if selectedAccountDID.isEmpty, let initial = activeAccount {
                         selectedAccountDID = initial.id
                     }
+                    isURIFocused = true
                 }
             }
         }
@@ -626,14 +789,16 @@ public struct OpenSpaceDestinationView: View {
     }
 
     private func submit() async {
-        guard let account = activeAccount else { return }
+        guard !isSubmitting, let account = activeAccount else { return }
+        let trimmed = uriString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
         isSubmitting = true
         errorMessage = nil
         defer { isSubmitting = false }
 
         do {
             let model = accountStore.spaceModel(for: account.id)
-            let opened = try await model.openSpace(uriString: uriString, account: account)
+            let opened = try await model.openSpace(uriString: trimmed, account: account)
             uriString = ""
             onOpened(account.id, opened)
         } catch {

@@ -1,16 +1,464 @@
 import AppKit
+import Observation
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct DriveDrag: Codable, Transferable {
+struct DriveDropState: Equatable, Sendable {
+    let readOnly: Bool
+    let section: DriveSection
+    let searchTerm: String
+    let loaded: Bool
+    let isBusy: Bool
+
+    var canAddToCurrentCanvas: Bool {
+        !readOnly && section == .files && searchTerm.isEmpty && loaded && !isBusy
+    }
+
+    var canMutateActiveItems: Bool {
+        !readOnly && section != .trash && loaded && !isBusy
+    }
+
+    var canDragOut: Bool {
+        section != .trash && loaded
+    }
+}
+
+enum DriveDropPolicy {
+    static func canDragOut(_ state: DriveDropState) -> Bool {
+        state.canDragOut
+    }
+
+    static func canAcceptInternalDrop(_ state: DriveDropState, isFolder: Bool) -> Bool {
+        isFolder && state.canMutateActiveItems
+    }
+
+    static func canHighlightFolderURLDrop(_ state: DriveDropState, isFolder: Bool) -> Bool {
+        isFolder && state.canMutateActiveItems
+    }
+
+    static func canAcceptFolderURLDrop(_ state: DriveDropState, isFolder: Bool) -> Bool {
+        isFolder && state.canMutateActiveItems
+    }
+
+    static func canAcceptRowURLDrop(_ state: DriveDropState, isFolder: Bool) -> Bool {
+        isFolder ? state.canMutateActiveItems : state.canAddToCurrentCanvas
+    }
+
+    static func canAcceptCanvasURLDrop(_ state: DriveDropState) -> Bool {
+        state.canAddToCurrentCanvas
+    }
+
+    static func canDropOnBreadcrumb(_ state: DriveDropState, targetFolder: UUID?, currentFolder: UUID?) -> Bool {
+        guard state.canMutateActiveItems, state.section == .files else { return false }
+        return targetFolder != nil || currentFolder != nil || !state.searchTerm.isEmpty
+    }
+
+    static func canMoveItems(_ ids: Set<UUID>, into destination: UUID?, in catalog: DriveCatalog) -> Bool {
+        guard !ids.isEmpty else { return false }
+        if let destination {
+            guard let folder = catalog.items[destination], folder.isFolder, !catalog.isTrashed(folder) else {
+                return false
+            }
+            if ids.contains(destination) || catalog.ancestors(of: folder).contains(where: { ids.contains($0.id) }) {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+struct DriveDragSession: Sendable {
+    let windowID: UUID
+    let libraryKey: String?
+    let driveIdentity: String
+    let ids: Set<UUID>
+    let snapshot: DriveCatalog
+    let storage: any DriveReadable
+    let sourceAccounts: Set<String>
+    let createdAt: Date
+    let expiresAt: Date
+    let onError: (@Sendable (any Error) -> Void)?
+}
+
+final class DriveDragCoordinator: @unchecked Sendable {
+    static let shared = DriveDragCoordinator()
+    static let defaultSessionTTL: TimeInterval = 900
+
+    private let lock = NSLock()
+    private var sessions: [UUID: DriveDragSession] = [:]
+    private let maxSessionCount: Int
+    private let sessionTTL: TimeInterval
+    private let makeSleepTask: @Sendable (Duration, UInt64, DriveDragCoordinator) -> Task<Void, Never>
+    private let now: @Sendable () -> Date
+    private var expirationTask: Task<Void, Never>?
+    private var scheduledExpirationDate: Date?
+    private var expirationGeneration: UInt64 = 0
+
+    init<C: Clock>(
+        maxSessionCount: Int = 16,
+        sessionTTL: TimeInterval = DriveDragCoordinator.defaultSessionTTL,
+        clock: C,
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) where C.Duration == Duration {
+        self.maxSessionCount = maxSessionCount
+        self.sessionTTL = sessionTTL
+        self.makeSleepTask = { delay, generation, coordinator in
+            let deadline = clock.now.advanced(by: delay)
+            return Task.detached(priority: .utility) { [weak coordinator] in
+                do {
+                    try await clock.sleep(until: deadline, tolerance: nil)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                coordinator?.expireSessions(generation: generation)
+            }
+        }
+        self.now = now
+    }
+
+    convenience init(
+        maxSessionCount: Int = 16,
+        sessionTTL: TimeInterval = DriveDragCoordinator.defaultSessionTTL,
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.init(
+            maxSessionCount: maxSessionCount,
+            sessionTTL: sessionTTL,
+            clock: ContinuousClock(),
+            now: now
+        )
+    }
+
+    deinit {
+        expirationTask?.cancel()
+    }
+
+    var activeSessionCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return sessions.count
+    }
+
+    func register(
+        windowID: UUID,
+        libraryKey: String?,
+        driveIdentity: String,
+        ids: Set<UUID>,
+        snapshot: DriveCatalog,
+        storage: any DriveReadable,
+        sourceAccounts: Set<String> = [],
+        now: Date? = nil,
+        onError: (@Sendable (any Error) -> Void)? = nil
+    ) -> DriveDrag {
+        let currentTime = now ?? self.now()
+        let token = UUID()
+        let session = DriveDragSession(
+            windowID: windowID,
+            libraryKey: libraryKey,
+            driveIdentity: driveIdentity,
+            ids: ids,
+            snapshot: snapshot,
+            storage: storage,
+            sourceAccounts: sourceAccounts,
+            createdAt: currentTime,
+            expiresAt: currentTime.addingTimeInterval(sessionTTL),
+            onError: onError
+        )
+        let taskToCancel: Task<Void, Never>? = {
+            lock.lock()
+            defer { lock.unlock() }
+            pruneExpiredLocked(now: currentTime)
+            enforceCapacityLocked(reserving: 1)
+            if session.expiresAt > currentTime {
+                sessions[token] = session
+            }
+            return rescheduleExpirationLocked(now: currentTime)
+        }()
+        taskToCancel?.cancel()
+        return DriveDrag(
+            windowID: windowID,
+            libraryKey: libraryKey,
+            driveIdentity: driveIdentity,
+            ids: ids,
+            token: token
+        )
+    }
+
+    @MainActor
+    func makeDrag(from model: DriveBrowser, itemID: UUID) -> DriveDrag {
+        let ids: Set<UUID> = model.selection.contains(itemID) ? model.selection : [itemID]
+        return register(
+            windowID: model.windowID,
+            libraryKey: model.libraryKey,
+            driveIdentity: model.driveIdentity,
+            ids: ids,
+            snapshot: model.catalog,
+            storage: model.storage,
+            sourceAccounts: model.accounts,
+            onError: { [weak model] error in
+                Task { @MainActor in
+                    model?.recordError(DriveBrowser.describe(error), in: .workspace)
+                }
+            }
+        )
+    }
+
+    func session(for token: UUID) -> DriveDragSession? {
+        let result: (session: DriveDragSession?, taskToCancel: Task<Void, Never>?) = {
+            lock.lock()
+            defer { lock.unlock() }
+            let currentTime = now()
+            pruneExpiredLocked(now: currentTime)
+            let taskToCancel = rescheduleExpirationLocked(now: currentTime)
+            return (sessions[token], taskToCancel)
+        }()
+        result.taskToCancel?.cancel()
+        return result.session
+    }
+
+    func removeSession(for token: UUID) {
+        let taskToCancel: Task<Void, Never>? = {
+            lock.lock()
+            defer { lock.unlock() }
+            let currentTime = now()
+            let removed = sessions.removeValue(forKey: token) != nil
+            let countBeforePrune = sessions.count
+            pruneExpiredLocked(now: currentTime)
+            guard removed || sessions.count != countBeforePrune else { return nil }
+            return rescheduleExpirationLocked(now: currentTime)
+        }()
+        taskToCancel?.cancel()
+    }
+
+    @MainActor
+    func resolveInternalDrop(
+        _ payload: DriveDrag,
+        into targetFolder: UUID?,
+        on destination: DriveBrowser,
+        starCopied: Bool = false
+    ) -> Bool {
+        guard destination.canMutateActiveItems, !payload.ids.isEmpty else { return false }
+        if let targetFolder {
+            guard let folder = destination.catalog.items[targetFolder],
+                  folder.isFolder,
+                  !destination.catalog.isTrashed(folder) else {
+                return false
+            }
+        }
+        if payload.driveIdentity == destination.driveIdentity {
+            guard DriveDropPolicy.canMoveItems(payload.ids, into: targetFolder, in: destination.catalog) else {
+                return false
+            }
+            destination.moveItems(payload.ids, into: targetFolder)
+            removeSession(for: payload.token)
+            return true
+        }
+        guard let session = session(for: payload.token) else { return false }
+        destination.copyItems(
+            payload.ids,
+            from: session.snapshot,
+            source: session.storage,
+            sourceAccounts: session.sourceAccounts,
+            into: targetFolder,
+            starCopied: starCopied
+        )
+        removeSession(for: payload.token)
+        return true
+    }
+
+    private func pruneExpiredLocked(now: Date) {
+        sessions = sessions.filter { $0.value.expiresAt > now }
+    }
+
+    private func enforceCapacityLocked(reserving slots: Int) {
+        let limit = max(0, maxSessionCount - slots)
+        guard sessions.count > limit else { return }
+        let overflow = sessions.count - limit
+        let oldestKeys = sessions
+            .sorted { $0.value.createdAt < $1.value.createdAt }
+            .prefix(overflow)
+            .map(\.key)
+        for key in oldestKeys {
+            sessions.removeValue(forKey: key)
+        }
+    }
+
+    private func rescheduleExpirationLocked(now: Date) -> Task<Void, Never>? {
+        guard let nextExpiry = sessions.values.map(\.expiresAt).min() else {
+            let previous = expirationTask
+            expirationTask = nil
+            scheduledExpirationDate = nil
+            expirationGeneration &+= 1
+            return previous
+        }
+        if expirationTask != nil, scheduledExpirationDate == nextExpiry {
+            return nil
+        }
+        let previous = expirationTask
+        expirationGeneration &+= 1
+        let generation = expirationGeneration
+        scheduledExpirationDate = nextExpiry
+        let delay = max(0, nextExpiry.timeIntervalSince(now))
+        expirationTask = makeSleepTask(.seconds(delay), generation, self)
+        return previous
+    }
+
+    private func expireSessions(generation: UInt64) {
+        let taskToCancel: Task<Void, Never>? = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard generation == expirationGeneration else { return nil }
+            let currentTime = now()
+            expirationTask = nil
+            scheduledExpirationDate = nil
+            pruneExpiredLocked(now: currentTime)
+            return rescheduleExpirationLocked(now: currentTime)
+        }()
+        taskToCancel?.cancel()
+    }
+}
+
+enum DriveDragExporter {
+    static var defaultExportRootDirectory: URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("ATProtoDrive", isDirectory: true)
+            .appendingPathComponent("DriveDragExports", isDirectory: true)
+    }
+
+    static func export(
+        drag: DriveDrag,
+        coordinator: DriveDragCoordinator = .shared,
+        rootDirectory: URL = defaultExportRootDirectory,
+        cleanupDelay: Duration? = .seconds(60)
+    ) async throws -> URL {
+        guard let session = coordinator.session(for: drag.token) else {
+            throw DriveError.missing
+        }
+        defer {
+            coordinator.removeSession(for: drag.token)
+        }
+        do {
+            let (exportDirectory, exportedURL) = try await exportItems(
+                drag.ids,
+                from: session.snapshot,
+                storage: session.storage,
+                rootDirectory: rootDirectory
+            )
+            if let cleanupDelay {
+                scheduleCleanup(of: exportDirectory, after: cleanupDelay)
+            }
+            return exportedURL
+        } catch {
+            session.onError?(error)
+            throw error
+        }
+    }
+
+    static func exportItems(
+        _ ids: Set<UUID>,
+        from snapshot: DriveCatalog,
+        storage: any DriveReadable,
+        rootDirectory: URL = defaultExportRootDirectory,
+        maximumExpandedBytes: Int64 = DriveFormat.maximumExpandedBytes,
+        expansionBaselineBytes: Int64 = DriveFormat.expansionBaselineBytes,
+        maximumExpansionFactor: Int64 = DriveFormat.maximumExpansionFactor,
+        freeSpaceHeadroomBytes: Int64 = DriveFormat.exportFreeSpaceHeadroomBytes,
+        availableSpace: @Sendable (URL) throws -> Int64 = DriveFiles.availableVolumeCapacity(at:)
+    ) async throws -> (exportDirectory: URL, exportedURL: URL) {
+        guard !ids.isEmpty else { throw DriveError.noSelection }
+        let subset = try snapshot.projection(of: ids)
+        let manager = FileManager.default
+        try manager.createDirectory(
+            at: rootDirectory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: rootDirectory.path)
+        let exportDirectory = rootDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try manager.createDirectory(
+            at: exportDirectory,
+            withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700]
+        )
+        do {
+            let exportedURL = try await DriveFiles.export(
+                subset,
+                from: storage,
+                to: exportDirectory,
+                maximumExpandedBytes: maximumExpandedBytes,
+                expansionBaselineBytes: expansionBaselineBytes,
+                maximumExpansionFactor: maximumExpansionFactor,
+                freeSpaceHeadroomBytes: freeSpaceHeadroomBytes,
+                availableSpace: availableSpace
+            )
+            return (exportDirectory, exportedURL)
+        } catch {
+            try? manager.removeItem(at: exportDirectory)
+            throw error
+        }
+    }
+
+    static func scheduleCleanup(of exportDirectory: URL, after delay: Duration) {
+        Task.detached(priority: .utility) {
+            try? await Task.sleep(for: delay)
+            try? FileManager.default.removeItem(at: exportDirectory)
+        }
+    }
+
+    static func cleanupStaleExports(
+        in rootDirectory: URL = defaultExportRootDirectory,
+        olderThan age: TimeInterval = 0,
+        now: Date = Date()
+    ) {
+        let manager = FileManager.default
+        guard let entries = try? manager.contentsOfDirectory(
+            at: rootDirectory,
+            includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey],
+            options: []
+        ) else { return }
+        let cutoff = now.addingTimeInterval(-max(0, age))
+        for entry in entries {
+            if age > 0 {
+                let values = try? entry.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+                let timestamp = values?.contentModificationDate ?? values?.creationDate ?? .distantPast
+                guard timestamp <= cutoff else { continue }
+            }
+            try? manager.removeItem(at: entry)
+        }
+    }
+}
+
+struct DriveDrag: Codable, Transferable, Sendable {
     static let typeIdentifier = "blue.catbird.atprotodrive.move"
     static let pasteboardType = NSPasteboard.PasteboardType(typeIdentifier)
 
     let windowID: UUID
+    let libraryKey: String?
+    let driveIdentity: String
     let ids: Set<UUID>
+    let token: UUID
+
+    init(
+        windowID: UUID,
+        libraryKey: String? = nil,
+        driveIdentity: String = "",
+        ids: Set<UUID>,
+        token: UUID = UUID()
+    ) {
+        self.windowID = windowID
+        self.libraryKey = libraryKey
+        self.driveIdentity = driveIdentity
+        self.ids = ids
+        self.token = token
+    }
 
     static var transferRepresentation: some TransferRepresentation {
         CodableRepresentation(contentType: UTType(exportedAs: Self.typeIdentifier))
+        FileRepresentation(exportedContentType: .data) { drag in
+            let url = try await DriveDragExporter.export(drag: drag)
+            return SentTransferredFile(url)
+        }
     }
 }
 
@@ -252,6 +700,7 @@ private final class DriveDragMonitor {
 private final class DriveFilePromiseDragHostView: NSView, NSDraggingSource {
     var model: DriveBrowser?
     var item: DriveItem?
+    private var activeDragTokens: [ObjectIdentifier: UUID] = [:]
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         nil
@@ -269,9 +718,8 @@ private final class DriveFilePromiseDragHostView: NSView, NSDraggingSource {
     @MainActor
     var canBeginDrag: Bool {
         guard let model, let item else { return false }
-        return model.loaded
+        return DriveDropPolicy.canDragOut(model.dropState)
             && model.inlineRename == nil
-            && model.query.section != .trash
             && !model.hasModalOperation
             && !model.catalog.isTrashed(item)
     }
@@ -289,9 +737,21 @@ private final class DriveFilePromiseDragHostView: NSView, NSDraggingSource {
         guard !dragItems.isEmpty else { return false }
 
         let dragIDs = Set(dragItems.map(\.id))
-        let internalDragData: Data? = model.readOnly
-            ? nil
-            : try? JSONEncoder().encode(DriveDrag(windowID: model.windowID, ids: dragIDs))
+        let dragPayload = DriveDragCoordinator.shared.register(
+            windowID: model.windowID,
+            libraryKey: model.libraryKey,
+            driveIdentity: model.driveIdentity,
+            ids: dragIDs,
+            snapshot: model.catalog,
+            storage: model.storage,
+            sourceAccounts: model.accounts,
+            onError: { [weak model] error in
+                Task { @MainActor in
+                    model?.recordError(DriveBrowser.describe(error), in: .workspace)
+                }
+            }
+        )
+        let internalDragData = try? JSONEncoder().encode(dragPayload)
         let accountIDs: Set<String> = model.account.map { [$0.id] } ?? []
         let localOrigin = convert(event.locationInWindow, from: nil)
 
@@ -326,9 +786,13 @@ private final class DriveFilePromiseDragHostView: NSView, NSDraggingSource {
             draggingItem.setDraggingFrame(frame, contents: icon)
             draggingItems.append(draggingItem)
         }
-        guard !draggingItems.isEmpty else { return false }
+        guard !draggingItems.isEmpty else {
+            DriveDragCoordinator.shared.removeSession(for: dragPayload.token)
+            return false
+        }
 
         let session = beginDraggingSession(with: draggingItems, event: event, source: self)
+        activeDragTokens[ObjectIdentifier(session)] = dragPayload.token
         session.animatesToStartingPositionsOnCancelOrFail = true
         session.draggingFormation = draggingItems.count > 1 ? .pile : .none
         return true
@@ -345,6 +809,16 @@ private final class DriveFilePromiseDragHostView: NSView, NSDraggingSource {
             return .copy
         @unknown default:
             return .copy
+        }
+    }
+
+    func draggingSession(
+        _ session: NSDraggingSession,
+        endedAt screenPoint: NSPoint,
+        operation: NSDragOperation
+    ) {
+        if let token = activeDragTokens.removeValue(forKey: ObjectIdentifier(session)) {
+            DriveDragCoordinator.shared.removeSession(for: token)
         }
     }
 }
@@ -551,6 +1025,28 @@ enum DriveGridRange {
     }
 }
 
+/// Pure, cycle-safe validation for internal folder and breadcrumb drops.
+enum DriveDropValidation {
+    static func canMove(_ ids: Set<UUID>, into destination: UUID?, in catalog: DriveCatalog) -> Bool {
+        guard !ids.isEmpty else { return false }
+        if let destination {
+            guard let target = catalog.items[destination],
+                  target.isFolder,
+                  !catalog.isTrashed(target),
+                  !ids.contains(destination)
+            else { return false }
+            let ancestorIDs = Set(catalog.ancestors(of: target).map(\.id))
+            if !ancestorIDs.isDisjoint(with: ids) {
+                return false
+            }
+        }
+        return ids.contains { id in
+            guard let item = catalog.items[id], !catalog.isTrashed(item) else { return false }
+            return item.parent != destination
+        }
+    }
+}
+
 extension DriveBrowser {
     private var acceptsFileCommands: Bool {
         loaded && !hasModalOperation && dialog == nil && comparison == nil && activeLens == nil && preview == nil && inlineRename == nil
@@ -606,42 +1102,92 @@ extension DriveWorkspace {
     var itemsArea: some View {
         let items = model.visible
         let openSelection = searching ? nil : DriveOpenAction(model: model, session: session, open: open)
+        let isInteractiveCanvas = !(searching || model.inlineRename != nil || model.dialog != nil || model.comparison != nil
+            || model.activeLens != nil || model.preview != nil || session.isLocationPickerPresented)
         let fileCommands: DriveFileCommands?
-        if searching || model.inlineRename != nil || model.dialog != nil || model.comparison != nil
-            || model.activeLens != nil || model.preview != nil || session.isLocationPickerPresented {
+        let viewCommands: DriveViewCommands?
+        if !isInteractiveCanvas {
             fileCommands = nil
+            viewCommands = nil
         } else {
             let model = self.model
             let session = self.session
-            let duplicateAction: (@MainActor @Sendable () -> Void)?
-            if !model.readOnly && model.query.section != .trash && !model.selection.isEmpty && !model.hasModalOperation {
-                duplicateAction = { @MainActor @Sendable in model.duplicate() }
-            } else {
-                duplicateAction = nil
-            }
-            let getInfoAction: (@MainActor @Sendable () -> Void)?
-            if !model.selection.isEmpty {
-                getInfoAction = { @MainActor @Sendable in session.isInspectorPresented = true }
-            } else {
-                getInfoAction = nil
-            }
-            let copyAction: (@MainActor @Sendable () -> Void)?
-            if !model.readOnly && model.query.section != .trash && !model.selection.isEmpty {
-                copyAction = { @MainActor @Sendable in _ = model.copySelectionToPasteboard() }
-            } else {
-                copyAction = nil
-            }
-            let pasteAction: (@MainActor @Sendable () -> Void)?
-            if model.canAdd && model.canPasteFromPasteboard() {
-                pasteAction = { @MainActor @Sendable in _ = model.pasteFromPasteboard() }
-            } else {
-                pasteAction = nil
-            }
+            let selected = model.selected
+            let mounted = isMountedInFinder
+            let eligibility = DriveCommandEligibility.evaluate(
+                loaded: model.loaded,
+                readOnly: model.readOnly,
+                inTrash: model.query.section == .trash,
+                canAdd: model.canAdd,
+                canDelete: model.canDelete,
+                hasModalOperation: model.hasModalOperation,
+                selectionCount: model.selection.count,
+                singleItemIsFolder: selected?.isFolder ?? false,
+                singleItemIsArchive: selected?.fileExtension == DriveArchive.fileExtension,
+                canInlineRenameSingle: selected.map { model.canInlineRename($0) } ?? false,
+                isMountedInFinder: mounted,
+                canPasteFromPasteboard: model.canPasteFromPasteboard()
+            )
+
             fileCommands = DriveFileCommands(
-                duplicate: duplicateAction,
-                getInfo: getInfoAction,
-                copy: copyAction,
-                paste: pasteAction
+                newFolder: eligibility.canNewFolder ? { @MainActor @Sendable in model.dialog = .newFolder } : nil,
+                newFolderWithSelection: eligibility.canNewFolderWithSelection ? { @MainActor @Sendable in
+                    model.prepareGroup(model.selection)
+                } : nil,
+                newTextDocument: eligibility.canNewTextDocument ? { @MainActor @Sendable in
+                    model.requestNewTextDocument()
+                } : nil,
+                duplicate: eligibility.canDuplicate ? { @MainActor @Sendable in model.duplicate() } : nil,
+                getInfo: eligibility.canGetInfo ? { @MainActor @Sendable in
+                    session.isInspectorPresented.toggle()
+                } : nil,
+                rename: eligibility.canRename ? { @MainActor @Sendable in
+                    if let target = model.selected {
+                        model.beginInlineRename(target, surface: .canvas)
+                    }
+                } : nil,
+                quickLook: eligibility.canQuickLook ? { @MainActor @Sendable in
+                    if let target = model.selected {
+                        _ = model.requestQuickLook(target)
+                    }
+                } : nil,
+                openWithDefaultApp: eligibility.canOpenWithDefaultApp ? { @MainActor @Sendable in
+                    if let target = model.selected {
+                        openWithDefaultApp(target)
+                    }
+                } : nil,
+                revealInFinder: eligibility.canRevealInFinder ? { @MainActor @Sendable in
+                    revealInFinderOrSave(model.selection)
+                } : nil,
+                revealInFinderTitle: eligibility.revealInFinderTitle,
+                copyPath: eligibility.canCopyPath ? { @MainActor @Sendable in
+                    copyPath(for: model.selection)
+                } : nil,
+                copyLink: eligibility.canCopyLink ? { @MainActor @Sendable in
+                    copyDeepLink(for: model.selection)
+                } : nil,
+                moveToTrash: eligibility.canMoveToTrash ? { @MainActor @Sendable in
+                    if model.query.section == .trash {
+                        model.deletion = .items(model.selection)
+                    } else {
+                        model.trashOrRestore()
+                    }
+                } : nil,
+                moveToTrashTitle: eligibility.moveToTrashTitle,
+                copy: eligibility.canCopy ? { @MainActor @Sendable in
+                    _ = model.copySelectionToPasteboard()
+                } : nil,
+                paste: eligibility.canPaste ? { @MainActor @Sendable in
+                    _ = model.pasteFromPasteboard()
+                } : nil
+            )
+            viewCommands = DriveViewCommands(
+                isGrid: grid,
+                showList: { @MainActor @Sendable in grid = false },
+                showGrid: { @MainActor @Sendable in grid = true },
+                openGoToFolder: model.loaded && !model.hasModalOperation ? { @MainActor @Sendable in
+                    model.dialog = .goToFolder
+                } : nil
             )
         }
         return Group {
@@ -660,7 +1206,7 @@ extension DriveWorkspace {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(.rect)
         .overlay {
-            if dropTarget && model.canAdd {
+            if dropTarget && DriveDropPolicy.canAcceptCanvasURLDrop(model.dropState) {
                 RoundedRectangle(cornerRadius: 12)
                     .fill(.tint.opacity(0.09))
                     .strokeBorder(.tint, style: StrokeStyle(lineWidth: 2, dash: [8]))
@@ -668,12 +1214,16 @@ extension DriveWorkspace {
             }
         }
         .dropDestination(for: URL.self) { urls, _ in
-            guard model.canAdd, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
+            guard DriveDropPolicy.canAcceptCanvasURLDrop(model.dropState),
+                  !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
             model.importFiles(urls)
             return true
-        } isTargeted: { dropTarget = $0 }
+        } isTargeted: { targeted in
+            dropTarget = targeted && DriveDropPolicy.canAcceptCanvasURLDrop(model.dropState)
+        }
         .focusedValue(\.driveOpen, openSelection)
         .focusedValue(\.driveFileCommands, fileCommands)
+        .focusedValue(\.driveViewCommands, viewCommands)
         .onDeleteCommand {
             guard !searching, model.inlineRename == nil, !model.readOnly, !model.selection.isEmpty else { return }
             guard model.query.section != .trash else {
@@ -686,6 +1236,11 @@ extension DriveWorkspace {
             guard !searching, model.inlineRename == nil, model.dialog == nil,
                   !(NSApp.keyWindow?.firstResponder is NSTextView),
                   let item = model.selected, !item.isFolder, model.query.section != .trash else { return .ignored }
+            if item.fileExtension == DriveArchive.fileExtension {
+                model.dialog = .openBackup(item)
+                return .handled
+            }
+            guard model.canQuickLook(item) else { return .ignored }
             return model.requestQuickLook(item) ? .handled : .ignored
         }
         .onKeyPress(.return) {
@@ -931,6 +1486,18 @@ extension DriveWorkspace {
                     Text(mutation + "…")
                         .lineLimit(1)
                 }
+                if case .loading(_, let completed, let total) = model.previewState {
+                    Divider().frame(height: 14)
+                    if let total, total > 0 {
+                        ProgressView(value: Double(min(completed, total)), total: Double(total))
+                            .frame(width: 72)
+                    } else {
+                        ProgressView().controlSize(.mini)
+                    }
+                    Text("Preparing preview…")
+                        .lineLimit(1)
+                    Button("Cancel") { model.cancelPreview() }.buttonStyle(.link)
+                }
                 Spacer()
                 if model.account != nil && !model.readOnly {
                     Button {
@@ -1135,16 +1702,17 @@ private struct DriveDropTargetModifier: ViewModifier {
     @State private var isInternalTargeted = false
     @State private var isURLTargeted = false
 
-    private var canDrop: Bool {
-        !model.readOnly && model.query.section != .trash
+    private var dropState: DriveDropState {
+        model.dropState
     }
 
     private var canDragOut: Bool {
-        model.query.section != .trash
+        DriveDropPolicy.canDragOut(dropState)
     }
 
     private var isFolderDropHighlighted: Bool {
-        canDrop && item.isFolder && (isInternalTargeted || isURLTargeted)
+        (isInternalTargeted && DriveDropPolicy.canAcceptInternalDrop(dropState, isFolder: item.isFolder))
+            || (isURLTargeted && DriveDropPolicy.canHighlightFolderURLDrop(dropState, isFolder: item.isFolder))
     }
 
     func body(content: Content) -> some View {
@@ -1153,7 +1721,10 @@ private struct DriveDropTargetModifier: ViewModifier {
                 DriveFilePromiseDragBridge(model: model, item: item)
             }
         }
-        if !canDrop {
+        // Only attach folder drop destinations to folders so Finder file drops over
+        // regular file rows bubble cleanly to the canvas drop overlay instead of
+        // swallowing `isTargeted` with no visual feedback.
+        if !item.isFolder {
             draggableContent
         } else {
             draggableContent
@@ -1169,19 +1740,19 @@ private struct DriveDropTargetModifier: ViewModifier {
                     }
                 }
                 .dropDestination(for: URL.self) { urls, _ in
-                    guard model.canAdd, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
-                    model.importFiles(urls, into: item.isFolder ? item.id : nil)
+                    guard !urls.isEmpty, urls.allSatisfy(\.isFileURL),
+                          DriveDropPolicy.canAcceptFolderURLDrop(dropState, isFolder: true) else { return false }
+                    model.importFiles(urls, intoFolder: item.id, allowFromAnySection: true)
                     return true
                 } isTargeted: { targeted in
-                    isURLTargeted = targeted && item.isFolder && model.canAdd
+                    isURLTargeted = targeted && DriveDropPolicy.canHighlightFolderURLDrop(dropState, isFolder: true)
                 }
                 .dropDestination(for: DriveDrag.self) { payloads, _ in
-                    guard item.isFolder, model.canMutateActiveItems, let payload = payloads.first,
-                          payload.windowID == model.windowID, !payload.ids.contains(item.id) else { return false }
-                    model.moveItems(payload.ids, into: item.id)
-                    return true
+                    guard DriveDropPolicy.canAcceptInternalDrop(dropState, isFolder: true),
+                          let payload = payloads.first else { return false }
+                    return DriveDragCoordinator.shared.resolveInternalDrop(payload, into: item.id, on: model)
                 } isTargeted: { targeted in
-                    isInternalTargeted = targeted && item.isFolder && model.canMutateActiveItems
+                    isInternalTargeted = targeted && DriveDropPolicy.canAcceptInternalDrop(dropState, isFolder: true)
                 }
         }
     }
@@ -1249,6 +1820,69 @@ private struct DriveTableNameCell: View {
     }
 }
 
+/// Bridges local `DriveThumbnail` with opt-in remote thumbnails (`model.fetchRemoteThumbnails`)
+/// so remote drives never download file payloads unless the user explicitly enables previews.
+struct DriveAdaptiveThumbnail: View {
+    let model: DriveBrowser
+    let item: DriveItem
+    let size: CGFloat
+    @State private var rendered: CGImage?
+    @State private var renderedVersionID: UUID?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    private struct RemoteRequestID: Hashable {
+        let itemID: UUID
+        let versionID: UUID?
+        let enabled: Bool
+    }
+
+    var body: some View {
+        if !model.isRemoteOnlyStorage {
+            DriveThumbnail(model: model, item: item, size: size)
+        } else {
+            let enabled = model.allowsAutomaticThumbnails && DriveThumbnails.supports(item)
+            let version = enabled ? item.current : nil
+            let isMatchingThumbnail = rendered != nil && version != nil && renderedVersionID == version?.id
+            let cornerRadius = max(4, min(DriveTheme.Radius.control, size * 0.08))
+
+            Group {
+                if let rendered, isMatchingThumbnail {
+                    Image(decorative: rendered, scale: 2)
+                        .resizable()
+                        .scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: cornerRadius)
+                                .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
+                        )
+                        .frame(maxWidth: size * 1.65, maxHeight: size * 1.24)
+                        .accessibilityLabel(item.typeLabel)
+                        .transition(reduceMotion ? .identity : .opacity)
+                } else {
+                    DriveIcon(item: item, size: size)
+                }
+            }
+            .animation(DriveTheme.Motion.quick(reduceMotion: reduceMotion), value: renderedVersionID)
+            .task(id: RemoteRequestID(itemID: item.id, versionID: version?.id, enabled: enabled)) {
+                guard let version else {
+                    rendered = nil
+                    renderedVersionID = nil
+                    return
+                }
+                if renderedVersionID != version.id {
+                    rendered = nil
+                    renderedVersionID = nil
+                }
+                let thumbnail = try? await model.thumbnailImage(for: item)
+                guard !Task.isCancelled else { return }
+                rendered = thumbnail
+                renderedVersionID = thumbnail == nil ? nil : version.id
+            }
+        }
+    }
+}
+
 private struct DriveGridTileView<ContextMenuContent: View>: View {
     let model: DriveBrowser
     let item: DriveItem
@@ -1271,7 +1905,7 @@ private struct DriveGridTileView<ContextMenuContent: View>: View {
     var body: some View {
         VStack(spacing: 7) {
             ZStack(alignment: .topTrailing) {
-                DriveThumbnail(model: model, item: item, size: 62)
+                DriveAdaptiveThumbnail(model: model, item: item, size: 62)
                     .frame(maxWidth: .infinity)
                     .frame(height: 80)
                 DriveStarButton(
@@ -1329,6 +1963,93 @@ private struct DriveGridTileView<ContextMenuContent: View>: View {
     }
 }
 
+@MainActor
+final class DriveGridTileFrameStore {
+    private(set) var frames: [UUID: CGRect] = [:]
+
+    var isEmpty: Bool {
+        frames.isEmpty
+    }
+
+    func setFrame(_ frame: CGRect, for id: UUID) {
+        frames[id] = frame
+    }
+
+    func removeFrame(for id: UUID) {
+        frames.removeValue(forKey: id)
+    }
+
+    func removeAll() {
+        frames.removeAll()
+    }
+
+    func prune(keeping validIDs: Set<UUID>) {
+        guard !frames.isEmpty else { return }
+        frames = frames.filter { validIDs.contains($0.key) }
+    }
+
+    func intersectingIDs(in rect: CGRect, validIDs: Set<UUID>? = nil) -> Set<UUID> {
+        var intersecting = Set<UUID>()
+        for (id, frame) in frames where frame.intersects(rect) {
+            if let validIDs, !validIDs.contains(id) {
+                continue
+            }
+            intersecting.insert(id)
+        }
+        return intersecting
+    }
+}
+
+@MainActor @Observable
+final class DriveGridMarqueeState {
+    var rect: CGRect?
+    @ObservationIgnored var startPoint: CGPoint?
+    @ObservationIgnored var initialSelection: Set<UUID> = []
+    @ObservationIgnored var didChangeSelection = false
+
+    func beginIfNeeded(at startLocation: CGPoint, initialSelection: Set<UUID>) -> Bool {
+        guard startPoint == nil else { return false }
+        startPoint = startLocation
+        self.initialSelection = initialSelection
+        didChangeSelection = false
+        return true
+    }
+
+    func update(to location: CGPoint) -> CGRect {
+        let origin = startPoint ?? location
+        let normalized = DriveMarqueeSelection.rect(from: origin, to: location)
+        rect = normalized
+        return normalized
+    }
+
+    func reset() {
+        if rect != nil {
+            rect = nil
+        }
+        startPoint = nil
+        initialSelection = []
+        didChangeSelection = false
+    }
+}
+
+private struct DriveGridMarqueeOverlayView: View {
+    let marqueeState: DriveGridMarqueeState
+
+    var body: some View {
+        if let rect = marqueeState.rect {
+            Rectangle()
+                .fill(DriveTheme.marqueeFill)
+                .overlay(
+                    Rectangle()
+                        .strokeBorder(DriveTheme.systemAccent, lineWidth: 1)
+                )
+                .frame(width: rect.width, height: rect.height)
+                .offset(x: rect.minX, y: rect.minY)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
 private struct DriveGridCanvasView<ContextMenuContent: View>: View {
     let model: DriveBrowser
     let items: [DriveItem]
@@ -1344,15 +2065,8 @@ private struct DriveGridCanvasView<ContextMenuContent: View>: View {
     let scrollToSearchResult: (ScrollViewProxy) -> Void
     @ViewBuilder let contextActions: (Set<UUID>) -> ContextMenuContent
 
-    @State private var tileFrames: [UUID: CGRect] = [:]
-    @State private var marqueeStart: CGPoint?
-    @State private var marqueeCurrent: CGPoint?
-    @State private var marqueeInitialSelection: Set<UUID> = []
-
-    private var marqueeRect: CGRect? {
-        guard let start = marqueeStart, let current = marqueeCurrent else { return nil }
-        return DriveMarqueeSelection.rect(from: start, to: current)
-    }
+    @State private var frameStore = DriveGridTileFrameStore()
+    @State private var marqueeState = DriveGridMarqueeState()
 
     var body: some View {
         GeometryReader { bounds in
@@ -1398,68 +2112,64 @@ private struct DriveGridCanvasView<ContextMenuContent: View>: View {
                                 .onGeometryChange(for: CGRect.self) { proxy in
                                     proxy.frame(in: .named("driveGridCanvas"))
                                 } action: { frame in
-                                    tileFrames[item.id] = frame
+                                    frameStore.setFrame(frame, for: item.id)
+                                }
+                                .onDisappear {
+                                    frameStore.removeFrame(for: item.id)
                                 }
                                 .id(item.id)
                             }
                         }
                         .padding(16)
 
-                        if let rect = marqueeRect {
-                            Rectangle()
-                                .fill(DriveTheme.marqueeFill)
-                                .overlay(
-                                    Rectangle()
-                                        .strokeBorder(DriveTheme.systemAccent, lineWidth: 1)
-                                )
-                                .frame(width: rect.width, height: rect.height)
-                                .offset(x: rect.minX, y: rect.minY)
-                                .allowsHitTesting(false)
-                        }
+                        DriveGridMarqueeOverlayView(marqueeState: marqueeState)
                     }
                     .coordinateSpace(name: "driveGridCanvas")
                     .gesture(
                         DragGesture(minimumDistance: 4, coordinateSpace: .named("driveGridCanvas"))
                             .onChanged { value in
-                                guard model.inlineRename == nil else { return }
-                                if marqueeStart == nil {
-                                    marqueeStart = value.startLocation
-                                    marqueeInitialSelection = model.selection
+                                guard model.inlineRename == nil else {
+                                    marqueeState.reset()
+                                    return
+                                }
+                                if marqueeState.beginIfNeeded(at: value.startLocation, initialSelection: model.selection) {
                                     filesFocused.wrappedValue = true
                                 }
-                                marqueeCurrent = value.location
-                                let rect = DriveMarqueeSelection.rect(from: value.startLocation, to: value.location)
-                                var intersecting = Set<UUID>()
-                                for item in items {
-                                    if let frame = tileFrames[item.id], frame.intersects(rect) {
-                                        intersecting.insert(item.id)
-                                    }
-                                }
+                                let rect = marqueeState.update(to: value.location)
+                                let intersecting = frameStore.intersectingIDs(in: rect)
                                 let modifiers = NSEvent.modifierFlags
                                 let updated = DriveMarqueeSelection.updatedSelection(
-                                    initial: marqueeInitialSelection,
+                                    initial: marqueeState.initialSelection,
                                     intersecting: intersecting,
                                     command: modifiers.contains(.command),
                                     shift: modifiers.contains(.shift)
                                 )
                                 if model.selection != updated {
                                     model.selection = updated
-                                    selectionAnchor = DriveGridRange.anchor(selectionAnchor, selected: updated, in: items)
-                                    lastSelection = selectionAnchor
+                                    marqueeState.didChangeSelection = true
                                 }
                             }
                             .onEnded { _ in
-                                marqueeStart = nil
-                                marqueeCurrent = nil
-                                marqueeInitialSelection = []
+                                let shouldUpdateAnchor = marqueeState.didChangeSelection
+                                marqueeState.reset()
+                                guard shouldUpdateAnchor else { return }
+                                selectionAnchor = DriveGridRange.anchor(selectionAnchor, selected: model.selection, in: items)
+                                lastSelection = selectionAnchor
                             }
                     )
                 }
                 .onChange(of: model.query) {
-                    tileFrames.removeAll()
-                    marqueeStart = nil
-                    marqueeCurrent = nil
-                    marqueeInitialSelection = []
+                    frameStore.removeAll()
+                    marqueeState.reset()
+                }
+                .onChange(of: items) { _, updatedItems in
+                    guard !frameStore.isEmpty else { return }
+                    frameStore.prune(keeping: Set(updatedItems.map(\.id)))
+                }
+                .onChange(of: model.inlineRename) { _, rename in
+                    if rename != nil {
+                        marqueeState.reset()
+                    }
                 }
                 .onChange(of: revealID, initial: true) { _, id in
                     if let id {

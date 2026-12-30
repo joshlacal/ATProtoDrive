@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SwiftUI
 
@@ -532,6 +533,7 @@ public struct PublicRecordTable: View {
     @State private var isDeletingRecord: Bool = false
     @State private var deleteConflictMessage: String?
     @State private var deleteErrorMessage: String?
+    @State private var copiedNotice: String?
 
     public init(
         store: PublicRecordStore,
@@ -660,7 +662,8 @@ public struct PublicRecordTable: View {
             openPendingStudioRecordIfMatching()
         }
         .onKeyPress(.return) {
-            guard studioSession == nil,
+            guard !isSearchFocused,
+                  studioSession == nil,
                   writableAccount != nil,
                   let selected = singleSelectedRecord(in: snapshot) else {
                 return .ignored
@@ -943,6 +946,9 @@ public struct PublicRecordTable: View {
             Table(sorted, selection: selectionBinding(snapshot: snapshot), sortOrder: $sortOrder) {
                 TableColumn("Type", value: \.record.collection) { item in
                     Text(item.record.collection)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(minHeight: 34)
                         .onAppear {
                             // A filter can bring the last matching row into view on every keystroke.
                             if item.id == sorted.last?.id && page == .more && !isFiltering {
@@ -956,6 +962,8 @@ public struct PublicRecordTable: View {
                 TableColumn("Record Key", value: \.record.rkey) { item in
                     Text(item.record.rkey)
                         .font(.system(.body, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
                 TableColumn("URI", value: \.record.uri) { item in
                     Text(item.record.uri)
@@ -991,17 +999,27 @@ public struct PublicRecordTable: View {
                    let selectedID = selection.first,
                    let item = snapshot.itemsByID[selectedID] {
                     Button {
+                        session.replaceSelection(with: [item.reference])
+                        session.isInspectorPresented = true
+                    } label: {
+                        Label("Inspect", systemImage: "info.circle")
+                    }
+                    Divider()
+                    Button {
                         RecordCopyAction.copyRecordURI(item.record)
+                        flashCopied("Copied AT URI")
                     } label: {
                         Label("Copy at:// URI", systemImage: "link")
                     }
                     Button {
                         RecordCopyAction.copyRecordCID(item.record)
+                        flashCopied("Copied CID")
                     } label: {
                         Label("Copy CID", systemImage: "doc.on.doc")
                     }
                     Button {
                         RecordCopyAction.copyRecordJSON(item.record)
+                        flashCopied("Copied JSON")
                     } label: {
                         Label("Copy JSON", systemImage: "curlybraces")
                     }
@@ -1018,6 +1036,23 @@ public struct PublicRecordTable: View {
                             Label("Delete Record…", systemImage: "trash")
                         }
                     }
+                } else if selection.count > 1 {
+                    let selectedItems = selection.compactMap { snapshot.itemsByID[$0] }
+                    Button {
+                        let refs = Set(selectedItems.map(\.reference))
+                        session.replaceSelection(with: refs)
+                        session.isInspectorPresented = true
+                    } label: {
+                        Label("Inspect \(selectedItems.count) Records", systemImage: "info.circle")
+                    }
+                    Button {
+                        let uris = selectedItems.map(\.record.uri).sorted().joined(separator: "\n")
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(uris, forType: .string)
+                        flashCopied("Copied \(selectedItems.count) URIs")
+                    } label: {
+                        Label("Copy \(selectedItems.count) AT URIs", systemImage: "link")
+                    }
                 }
             } primaryAction: { selection in
                 guard writableAccount != nil,
@@ -1028,22 +1063,77 @@ public struct PublicRecordTable: View {
                 }
                 activateStudioSession(.forEditing(record: item.record))
             }
-            if isFiltering || (page != .end && page != .stale) {
-                Divider()
-                HStack(spacing: 10) {
-                    if isFiltering {
-                        Text("\(sorted.count) of \(store.rows.count) shown")
-                            .monospacedDigit()
-                    }
-                    if page == .retry {
-                        Text("Page unavailable")
-                    }
-                    pageAction(page)
-                        .buttonStyle(.bordered)
-                }
-                .font(.callout)
+
+            recordStatusBar(sorted: sorted, snapshot: snapshot, page: page)
+        }
+    }
+
+    private func recordStatusBar(
+        sorted: [PublicRecordItem],
+        snapshot: PublicRecordTableSnapshot,
+        page: RecordPageStatus
+    ) -> some View {
+        let visibleSelectedCount = session.selectedItemIDs.filter { snapshot.itemsByID[$0] != nil }.count
+        return VStack(spacing: 0) {
+            Rectangle()
+                .fill(DriveTheme.hairlineDivider)
+                .frame(height: 1)
+                .accessibilityHidden(true)
+            HStack(spacing: 10) {
+                Text(
+                    isFiltering
+                        ? "\(sorted.count) of \(store.rows.count) shown"
+                        : (store.rows.count == 1 ? "1 record" : "\(store.rows.count) records")
+                )
+                .font(.caption)
                 .foregroundStyle(.secondary)
-                .padding(.vertical, 8)
+                .monospacedDigit()
+
+                if visibleSelectedCount > 0 {
+                    Text("· \(visibleSelectedCount) selected")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+
+                if let copiedNotice {
+                    Rectangle()
+                        .fill(DriveTheme.hairlineDivider)
+                        .frame(width: 1, height: 14)
+                        .accessibilityHidden(true)
+                    Label(copiedNotice, systemImage: "checkmark")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(DriveTheme.encryptedGreen)
+                }
+
+                Spacer(minLength: 0)
+
+                if page == .retry {
+                    Text("Page unavailable")
+                        .font(.caption)
+                        .foregroundStyle(DriveTheme.conflictAmber)
+                } else if page == .end {
+                    Text("All pages loaded")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+
+                pageAction(page)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+            .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
+            .padding(.vertical, 8)
+            .background(DriveTheme.workspaceCanvas)
+        }
+    }
+
+    private func flashCopied(_ message: String) {
+        copiedNotice = message
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            if copiedNotice == message {
+                copiedNotice = nil
             }
         }
     }
