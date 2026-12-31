@@ -504,6 +504,9 @@ struct DriveItemDetails: View {
             }
             DriveInfoRow("Created", item.created.formatted(date: .abbreviated, time: .omitted))
             DriveInfoRow("Modified", item.modified.formatted(date: .abbreviated, time: .omitted))
+            if model.isDisconnectedOfflineMode {
+                DriveInfoRow("Availability", model.offlineAvailability(for: item).inspectorLabel)
+            }
         }
         Divider()
         sharingAndEncryptionSection
@@ -571,8 +574,8 @@ struct DriveItemDetails: View {
     @ViewBuilder
     private var sharingAndEncryptionSection: some View {
         let mount = item.sharedMount
-        let isServerReadableLegacyShare = model.readOnly && model.teamDrive == nil && mount == nil
-        let isLocalLibrary = model.account == nil && model.teamDrive == nil
+        let isServerReadableLegacyShare = model.readOnly && model.teamDrive == nil && model.disconnectedAccount == nil && mount == nil
+        let isLocalLibrary = (model.account == nil && model.teamDrive == nil) || model.isDisconnectedOfflineMode
         let privacyStatus = DriveInspectorPrivacyStatus.resolve(
             isLocalLibrary: isLocalLibrary,
             isReadOnlyLegacyShare: isServerReadableLegacyShare,
@@ -702,23 +705,35 @@ struct DriveItemDetails: View {
     }
 
     private var currentActions: some View {
-        HStack(spacing: 8) {
-            Button("Quick Look", systemImage: "eye") { model.requestQuickLook(item) }
-            if item.canEditText && !model.readOnly {
-                Button("Edit Text…", systemImage: "pencil") { model.requestEdit(item) }
+        let isUnavailableOffline = model.isDisconnectedOfflineMode && !model.isItemLocallyAvailable(item)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Button("Quick Look", systemImage: "eye") { model.requestQuickLook(item) }
+                    .disabled(isUnavailableOffline)
+                    .help(isUnavailableOffline ? "Reconnect to download this file before previewing" : "Open inline preview")
+                if item.canEditText && !model.readOnly {
+                    Button("Edit Text…", systemImage: "pencil") { model.requestEdit(item) }
+                }
+            }
+            if isUnavailableOffline {
+                Text("Reconnect your account to download and preview this file.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }
 
     @ViewBuilder
     private var finderInteropLinks: some View {
+        let isUnavailableOffline = model.isDisconnectedOfflineMode && !model.isItemLocallyAvailable(item)
         HStack(spacing: 12) {
             if !item.isFolder, item.fileExtension != DriveArchive.fileExtension, let openWithDefaultApp {
                 Button("Open With…", systemImage: "arrow.up.forward.app") {
                     openWithDefaultApp(item)
                 }
                 .buttonStyle(.link)
-                .help("Open in default macOS app (⌘O)")
+                .disabled(isUnavailableOffline)
+                .help(isUnavailableOffline ? "Reconnect to download this file" : "Open in default macOS app (⌘O)")
             }
             if let revealInFinder {
                 Button(
@@ -728,7 +743,12 @@ struct DriveItemDetails: View {
                     revealInFinder(item)
                 }
                 .buttonStyle(.link)
-                .help(isMountedInFinder ? "Reveal in Finder (⇧⌘R)" : "Save a copy to Finder (⇧⌘R)")
+                .disabled(isUnavailableOffline)
+                .help(
+                    isUnavailableOffline
+                        ? "Reconnect to download this file"
+                        : (isMountedInFinder ? "Reveal in Finder (⇧⌘R)" : "Save a copy to Finder (⇧⌘R)")
+                )
             }
         }
     }

@@ -6,6 +6,7 @@ struct OmniLocationPaletteOverlay: View {
     let publicRepositoryStore: PublicRepositoryStore
     let recentRepositoryStore: RecentRepositoryStore
     @Environment(AccountStore.self) private var accountStore
+    @Environment(DriveLibrary.self) private var driveLibrary: DriveLibrary?
     @AppStorage(BrowserPreferences.showDeveloperToolsKey) private var showDeveloperTools = false
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -23,7 +24,8 @@ struct OmniLocationPaletteOverlay: View {
                     handle: $0.handle,
                     isDisconnected: true,
                     disconnectSummary: $0.reason.summaryTitle,
-                    needsReconnect: true
+                    needsReconnect: true,
+                    hasOfflineReplica: driveLibrary?.hasOfflineReplica(for: $0.id) ?? false
                 )
             }
         let accounts = connected + disconnected

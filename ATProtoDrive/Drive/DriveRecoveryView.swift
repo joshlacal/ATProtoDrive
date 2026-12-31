@@ -95,6 +95,13 @@ struct DriveRecoveryView: View {
         accountStore?.accounts ?? []
     }
 
+    private var disconnectedOfflineAccounts: [AccountStore.DisconnectedAccount] {
+        let connectedIDs = Set(connectedAccounts.map(\.id))
+        return (accountStore?.disconnectedAccounts ?? []).filter {
+            !connectedIDs.contains($0.id) && library.hasOfflineReplica(for: $0.id)
+        }
+    }
+
     private var tabBinding: Binding<RecoveryHubTab> {
         externalTab ?? $localTab
     }
@@ -269,7 +276,7 @@ struct DriveRecoveryView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Encrypted Archives")
                     .font(.title2.bold())
-                Text("Create encrypted .atdlock archives from Local Drive, any connected account's Cloud Drive, or Finder. Recover on any Mac with your Labyrinth recovery code.")
+                Text("Create encrypted .atdlock archives from Local Drive, any connected account's Cloud Drive, a disconnected account's offline copy, or Finder. Recover on any Mac with your Labyrinth recovery code.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -290,7 +297,7 @@ struct DriveRecoveryView: View {
 
     @ViewBuilder
     private var primaryActionButtons: some View {
-        if connectedAccounts.isEmpty {
+        if connectedAccounts.isEmpty && disconnectedOfflineAccounts.isEmpty {
             Button {
                 backUpLocalDrive()
             } label: {
@@ -303,17 +310,29 @@ struct DriveRecoveryView: View {
                 Button("On My Mac (Local Drive)…", systemImage: "laptopcomputer") {
                     backUpLocalDrive()
                 }
-                Divider()
-                Section("Cloud Drives") {
-                    ForEach(connectedAccounts, id: \.id) { account in
-                        Button(cloudDriveMenuLabel(for: account), systemImage: "icloud") {
-                            backUpCloudDrive(account: account)
+                if !connectedAccounts.isEmpty {
+                    Divider()
+                    Section("Cloud Drives") {
+                        ForEach(connectedAccounts, id: \.id) { account in
+                            Button(cloudDriveMenuLabel(for: account), systemImage: "icloud") {
+                                backUpCloudDrive(account: account)
+                            }
+                        }
+                    }
+                }
+                if !disconnectedOfflineAccounts.isEmpty {
+                    Divider()
+                    Section("Offline Copies (Disconnected)") {
+                        ForEach(disconnectedOfflineAccounts, id: \.id) { account in
+                            Button(offlineCopyMenuLabel(for: account), systemImage: "icloud.slash") {
+                                backUpOfflineReplica(account: account)
+                            }
                         }
                     }
                 }
             } label: {
                 Label(
-                    loadingCloudBackupDID == nil ? "Back Up Drive…" : "Opening Cloud Drive…",
+                    loadingCloudBackupDID == nil ? "Back Up Drive…" : "Opening Drive…",
                     systemImage: "lock.doc.fill"
                 )
             }
@@ -322,7 +341,7 @@ struct DriveRecoveryView: View {
             .controlSize(.regular)
             .fixedSize()
             .disabled(loadingCloudBackupDID != nil)
-            .help("Create an encrypted .atdlock archive from Local Drive or a connected account's Cloud Drive")
+            .help("Create an encrypted .atdlock archive from Local Drive, a connected account's Cloud Drive, or an offline copy")
         }
 
         Button {
@@ -362,6 +381,11 @@ struct DriveRecoveryView: View {
         return "My Drive — \(name)…"
     }
 
+    private func offlineCopyMenuLabel(for account: AccountStore.DisconnectedAccount) -> String {
+        let name = account.handle.isEmpty ? account.id : "@\(account.handle)"
+        return "Offline Copy — \(name)…"
+    }
+
     private func backUpLocalDrive() {
         Task {
             do {
@@ -382,6 +406,23 @@ struct DriveRecoveryView: View {
                 let storage = try await library.cloudDrive(for: account)
                 let catalog = try await storage.load()
                 creating = BackupRequest(source: .drive(catalog, storage), accounts: [account.id])
+            } catch is CancellationError {
+                return
+            } catch {
+                problem = DriveBrowser.describe(error)
+            }
+        }
+    }
+
+    private func backUpOfflineReplica(account: AccountStore.DisconnectedAccount) {
+        Task {
+            problem = nil
+            loadingCloudBackupDID = account.id
+            defer { loadingCloudBackupDID = nil }
+            do {
+                let replica = library.replica(for: account.id)
+                let catalog = try await replica.load()
+                creating = BackupRequest(source: .drive(catalog, replica), accounts: [])
             } catch is CancellationError {
                 return
             } catch {

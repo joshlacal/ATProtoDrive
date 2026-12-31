@@ -564,4 +564,63 @@ extension DriveSidebarTests {
         )
         #expect(mounted?.tone == .subtle)
     }
+
+    @Test("disconnected account with offline replica exposes My Drive sections and hides cloud-only destinations")
+    func disconnectedAccountWithOfflineReplicaShowsDriveSectionsOnly() {
+        let did = "did:plc:offlineaccount"
+        let account = SidebarAccountSummary(
+            did: did,
+            handle: "alice.test",
+            isDisconnected: true,
+            hasOfflineReplica: true
+        )
+
+        for showDeveloperTools in [false, true] {
+            let rows = DriveSidebarProjection.rows(
+                accounts: [account],
+                openedRepositories: [],
+                showDeveloperTools: showDeveloperTools
+            )
+            let accountRows = rows.filter { $0.accountDID == did }
+            #expect(accountRows.compactMap(\.accountDestination) == [
+                .drive, .driveRecent, .driveStarred, .driveTrash, .serverAndAccount
+            ])
+
+            let driveRow = accountRows.first { $0.accountDestination == .drive }
+            #expect(driveRow?.title == "Files")
+            #expect(driveRow?.symbolName == "icloud.slash")
+            #expect(driveRow?.subtitle == "Offline Copy (Read Only)")
+
+            let serverRow = accountRows.first { $0.accountDestination == .serverAndAccount }
+            #expect(serverRow?.subtitle == "Disconnected")
+
+            #expect(!accountRows.contains { $0.accountDestination == .sharedDrive })
+            #expect(!accountRows.contains { $0.accountDestination == .teamDrives })
+            #expect(!accountRows.contains { $0.accountDestination == .overview })
+            #expect(!accountRows.contains { $0.accountDestination == .spaces })
+            #expect(!accountRows.contains { $0.accountDestination == .privateAppState })
+
+            let offlineMatches = DriveSidebarProjection.matching(rows, query: "offline")
+            #expect(offlineMatches.contains { $0.source == .account(did: did, destination: .drive) })
+        }
+    }
+
+    @Test("disconnected account without offline replica only shows Server & Account")
+    func disconnectedAccountWithoutOfflineReplicaShowsServerAndAccountOnly() {
+        let did = "did:plc:noreplicaaccount"
+        let account = SidebarAccountSummary(
+            did: did,
+            handle: "bob.test",
+            isDisconnected: true,
+            hasOfflineReplica: false
+        )
+        let rows = DriveSidebarProjection.rows(
+            accounts: [account],
+            openedRepositories: [],
+            showDeveloperTools: true
+        )
+        let accountRows = rows.filter { $0.accountDID == did }
+        #expect(accountRows.compactMap(\.accountDestination) == [.serverAndAccount])
+        #expect(accountRows.first?.subtitle == "Disconnected")
+    }
 }

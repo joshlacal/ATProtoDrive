@@ -939,3 +939,175 @@ private struct DriveShareMembersView: View {
         }
     }
 }
+
+struct DisconnectedDriveWorkspaceView: View {
+    let disconnected: AccountStore.DisconnectedAccount
+    let session: BrowserSession
+    let refreshToken: Int
+    let library: DriveLibrary
+    let queue: TransferQueue
+    let onRetryRestore: @MainActor (String) async -> Bool
+    let onReconnect: @MainActor (String) async throws -> Void
+    let onOpenAccountDetails: () -> Void
+
+    @State private var lastSync: Date?
+    @State private var isRetryingRestore = false
+    @State private var isReconnecting = false
+    @State private var actionError: String?
+
+    private var isBusy: Bool {
+        isRetryingRestore || isReconnecting
+    }
+
+    private var displayHandle: String {
+        let raw = disconnected.handle.isEmpty ? disconnected.id : disconnected.handle
+        if raw.hasPrefix("did:") || raw.hasPrefix("@") {
+            return raw
+        }
+        return "@\(raw)"
+    }
+
+    private var bannerSummaryText: String {
+        let syncClause: String
+        if let lastSync {
+            syncClause = " last synced \(lastSync.formatted(date: .abbreviated, time: .shortened))"
+        } else {
+            syncClause = ""
+        }
+        return "Account disconnected — \(disconnected.reason.summaryTitle). Viewing read-only offline copy of \(displayHandle)\(syncClause)."
+    }
+
+    var body: some View {
+        DriveWorkspace(
+            session: session,
+            refreshToken: refreshToken,
+            storage: library.replica(for: disconnected.id),
+            library: library,
+            queue: queue,
+            account: nil,
+            readOnly: true,
+            disconnectedAccount: disconnected,
+            pinnedBanner: AnyView(reconnectBanner)
+        )
+        .task(id: disconnected.id) {
+            lastSync = try? await library.replica(for: disconnected.id).snapshot()?.status.lastSync
+        }
+    }
+
+    private var reconnectBanner: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(DriveTheme.conflictAmber)
+                    .accessibilityHidden(true)
+
+                Text(bannerSummaryText)
+                    .font(.callout)
+                    .foregroundStyle(.primary)
+                    .monospacedDigit()
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 6) {
+                    Button {
+                        performRetryRestore()
+                    } label: {
+                        if isRetryingRestore {
+                            HStack(spacing: 5) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Retrying…")
+                            }
+                        } else {
+                            Text("Retry Restore")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isBusy)
+
+                    Button {
+                        performReconnect()
+                    } label: {
+                        if isReconnecting {
+                            HStack(spacing: 5) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Reconnecting…")
+                            }
+                        } else {
+                            Text("Reconnect")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(isBusy)
+
+                    Button("Account Details") {
+                        onOpenAccountDetails()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isBusy)
+                }
+                .fixedSize()
+            }
+
+            if let actionError {
+                HStack(spacing: 6) {
+                    Text(actionError)
+                        .font(.caption)
+                        .foregroundStyle(DriveTheme.destructiveRed)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button("Dismiss", systemImage: "xmark") {
+                        self.actionError = nil
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .help("Dismiss error")
+                    .accessibilityLabel("Dismiss error")
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .background(DriveTheme.conflictAmber.opacity(0.11))
+    }
+
+    private func performRetryRestore() {
+        guard !isBusy else { return }
+        isRetryingRestore = true
+        actionError = nil
+        let targetDID = disconnected.id
+        Task {
+            let restored = await onRetryRestore(targetDID)
+            isRetryingRestore = false
+            if !restored {
+                actionError = "Could not restore the saved Keychain session. Click Reconnect to sign in again."
+            }
+        }
+    }
+
+    private func performReconnect() {
+        guard !isBusy else { return }
+        isReconnecting = true
+        actionError = nil
+        let targetDID = disconnected.id
+        Task {
+            do {
+                try await onReconnect(targetDID)
+            } catch is CancellationError {
+            } catch DriveOAuthError.userCancelled {
+                actionError = "Reconnect was canceled."
+            } catch {
+                actionError = error.localizedDescription
+            }
+            isReconnecting = false
+        }
+    }
+}

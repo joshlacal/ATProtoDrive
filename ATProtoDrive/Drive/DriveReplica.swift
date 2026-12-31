@@ -146,6 +146,21 @@ actor DriveReplica: DriveBlockStorage {
     private var cachedState: (fingerprint: FileStatFingerprint, state: State)?
     private(set) var stateDecodeCount = 0
 
+    nonisolated static func metadataURL(root: URL, account: String) -> URL {
+        let key = DriveFormat.digest(Data(account.utf8))
+        return root
+            .appending(path: key, directoryHint: .isDirectory)
+            .appendingPathComponent("state.json")
+    }
+
+    nonisolated static func hasLocalSnapshot(root: URL, account: String) -> Bool {
+        FileManager.default.fileExists(atPath: metadataURL(root: root, account: account).path)
+    }
+
+    nonisolated var hasLocalSnapshot: Bool {
+        FileManager.default.fileExists(atPath: root.appendingPathComponent("state.json").path)
+    }
+
     init(root: URL, account: String) {
         self.ownerKey = account
         self.account = account
@@ -361,6 +376,48 @@ actor DriveReplica: DriveBlockStorage {
         version.blocks == nil ? list(of: version) != nil : await disk.contains(version)
     }
 
+    /// Checks whether every block for `version` is stored and verified locally via `holds(_:)`.
+    func hasAllBlocksLocally(for version: DriveVersion) async -> Bool {
+        guard version.size > 0 else { return true }
+        guard let blockKeys = try? await blocks(of: version) else { return false }
+        for key in blockKeys {
+            guard await holds(key) else { return false }
+        }
+        return true
+    }
+
+    /// Returns the IDs of items in `catalog` whose current contents are completely cached locally,
+    /// verified block-by-block via `holds(_:)`. Folders are considered cached when all non-trashed
+    /// descendant files (if any) are cached locally.
+    func localBlockAvailability(for catalog: DriveCatalog) async -> Set<UUID> {
+        guard (try? state()) != nil else { return [] }
+        var cachedFiles = Set<UUID>()
+        var allNonTrashedFiles: [DriveItem] = []
+        for item in catalog.items.values where !item.isFolder {
+            if !catalog.isTrashed(item) {
+                allNonTrashedFiles.append(item)
+            }
+            if let current = item.current {
+                let isAvailable = current.size == 0 ? true : await hasAllBlocksLocally(for: current)
+                if isAvailable {
+                    cachedFiles.insert(item.id)
+                }
+            } else {
+                cachedFiles.insert(item.id)
+            }
+        }
+        var available = cachedFiles
+        for item in catalog.items.values where item.isFolder {
+            let descendants = allNonTrashedFiles.filter { file in
+                catalog.ancestors(of: file).contains(where: { $0.id == item.id })
+            }
+            if descendants.allSatisfy({ cachedFiles.contains($0.id) }) {
+                available.insert(item.id)
+            }
+        }
+        return available
+    }
+
     /// Returns the IDs of non-trashed items in `catalog` whose current contents are available locally.
     /// Folders are considered pinned when all non-trashed descendant files (if any) are cached locally.
     func offlineItemAvailability(for catalog: DriveCatalog) async -> Set<UUID> {
@@ -554,7 +611,19 @@ actor DriveReplica: DriveBlockStorage {
         return current.snapshot.catalog
     }
 
-    func get(_ key: String) async throws -> Data { try await disk.get(key) }
+    func get(_ key: String) async throws -> Data {
+        do {
+            return try await disk.get(key)
+        } catch {
+            let nsError = error as NSError
+            let isMissingFile = (nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError)
+                || (nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT))
+            if isMissingFile {
+                throw DriveError.offline
+            }
+            throw error
+        }
+    }
 
     func put(_ data: Data, key: String) async throws {
         let fd = try await lock(wait: .seconds(5))
