@@ -41,7 +41,7 @@ jobs:
             .github/scripts/check-sibling-pins.py \
             .github/scripts/test-sibling-helpers.py
           ./script/verify_release_no_xctest.sh
-          node scripts/audit-stitch-prototypes.mjs
+          node script/audit-stitch-prototypes.mjs
 
       - name: Checkout pinned Rust siblings
         working-directory: ATProtoDrive
