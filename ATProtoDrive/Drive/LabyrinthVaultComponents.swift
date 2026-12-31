@@ -474,7 +474,7 @@ struct LabyrinthRecoveryCodeField: View {
 enum LabyrinthRecoveryFileImporter {
     private static let maximumFileBytes = 256 * 1024
 
-    static func importRecoveryCode() -> Result<LabyrinthRecoveryCode, ImportError>? {
+    static func importRecoveryCard() -> Result<LabyrinthRecoveryCard, ImportError>? {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
@@ -498,10 +498,11 @@ enum LabyrinthRecoveryFileImporter {
             guard let contents = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) else {
                 return .failure(.unreadable)
             }
-            guard let parsed = LabyrinthRecoveryCode.extract(fromFileContents: contents) else {
+            guard let card = LabyrinthRecoveryCard.parse(contents) else {
                 return .failure(.noCodeFound)
             }
-            return .success(parsed)
+            guard card.kind != .catbirdChat else { return .failure(.catbirdChatCode) }
+            return .success(card)
         } catch {
             return .failure(.unreadable)
         }
@@ -511,6 +512,7 @@ enum LabyrinthRecoveryFileImporter {
         case fileTooLarge
         case unreadable
         case noCodeFound
+        case catbirdChatCode
 
         var message: String {
             switch self {
@@ -520,6 +522,8 @@ enum LabyrinthRecoveryFileImporter {
                 return "ATProtoDrive could not read that text file."
             case .noCodeFound:
                 return LabyrinthRecoveryCode.ValidationIssue.malformedImport.message
+            case .catbirdChatCode:
+                return LabyrinthRecoveryCard.catbirdChatMessage
             }
         }
     }

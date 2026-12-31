@@ -622,6 +622,10 @@ final class DriveBrowser {
     private let syncStateRoot: URL
     private let vaultKeyStore: any DriveVaultKeyStore
     private let ownerAuthenticator: any DeviceOwnerAuthenticating
+    /// The open drive, for checking that an imported recovery card belongs to it.
+    var recoveryCardDestination: LabyrinthRecoveryCard.Destination {
+        .drive(handle: teamDrive?.groupHandle ?? account?.handle, spaceURI: teamDrive?.spaceURI ?? cloud?.spaceURI)
+    }
     var spaceStorage: SpaceDriveStorage? { source as? SpaceDriveStorage }
     var teamStorage: TeamDriveStorage? { source as? TeamDriveStorage }
     var libraryKey: String? { teamDrive.map { TeamDriveMetadata.replicaKey(for: $0.spaceURI) } ?? account?.id }
