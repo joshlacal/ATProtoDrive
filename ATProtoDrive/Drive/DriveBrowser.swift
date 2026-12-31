@@ -292,7 +292,23 @@ struct DriveClipboardPayload: Codable, Equatable, Sendable {
 
     let windowID: UUID
     let libraryKey: String?
+    let driveIdentity: String?
     let ids: Set<UUID>
+    let token: UUID?
+
+    init(
+        windowID: UUID,
+        libraryKey: String?,
+        driveIdentity: String? = nil,
+        ids: Set<UUID>,
+        token: UUID? = nil
+    ) {
+        self.windowID = windowID
+        self.libraryKey = libraryKey
+        self.driveIdentity = driveIdentity
+        self.ids = ids
+        self.token = token
+    }
 }
 
 enum PendingStageTransition: Equatable {
@@ -2569,10 +2585,36 @@ final class DriveBrowser {
     }
 
     @discardableResult
-    func copySelectionToPasteboard(pasteboard: NSPasteboard = .general) -> Bool {
+    func copySelectionToPasteboard(
+        pasteboard: NSPasteboard = .general,
+        coordinator: DriveDragCoordinator = .shared
+    ) -> Bool {
         guard loaded, query.section != .trash, !selection.isEmpty else { return false }
-        let payload = DriveClipboardPayload(windowID: windowID, libraryKey: libraryKey, ids: selection)
-        guard let data = try? JSONEncoder().encode(payload) else { return false }
+        let drag = coordinator.register(
+            windowID: windowID,
+            libraryKey: libraryKey,
+            driveIdentity: driveIdentity,
+            ids: selection,
+            snapshot: catalog,
+            storage: storage,
+            sourceAccounts: accounts,
+            onError: { [weak self] error in
+                Task { @MainActor in
+                    self?.recordError(DriveBrowser.describe(error), in: .workspace)
+                }
+            }
+        )
+        let payload = DriveClipboardPayload(
+            windowID: windowID,
+            libraryKey: libraryKey,
+            driveIdentity: driveIdentity,
+            ids: selection,
+            token: drag.token
+        )
+        guard let data = try? JSONEncoder().encode(payload) else {
+            coordinator.removeSession(for: drag.token)
+            return false
+        }
         pasteboard.clearContents()
         pasteboard.setData(data, forType: DriveClipboardPayload.pasteboardType)
         let names = selection.compactMap { catalog.items[$0]?.name }.sorted()
@@ -2582,13 +2624,34 @@ final class DriveBrowser {
         return true
     }
 
-    func canPasteFromPasteboard(pasteboard: NSPasteboard = .general) -> Bool {
+    private func isSameDriveClipboardPayload(_ payload: DriveClipboardPayload) -> Bool {
+        if let payloadIdentity = payload.driveIdentity, !payloadIdentity.isEmpty {
+            return payloadIdentity == driveIdentity
+        }
+        return payload.libraryKey == libraryKey
+    }
+
+    func canPasteFromPasteboard(
+        pasteboard: NSPasteboard = .general,
+        coordinator: DriveDragCoordinator = .shared
+    ) -> Bool {
         guard canAdd else { return false }
         if let data = pasteboard.data(forType: DriveClipboardPayload.pasteboardType),
            let payload = try? JSONDecoder().decode(DriveClipboardPayload.self, from: data),
-           payload.libraryKey == libraryKey,
            !payload.ids.isEmpty {
-            return true
+            if isSameDriveClipboardPayload(payload) {
+                return true
+            }
+            if let token = payload.token,
+               let session = coordinator.session(for: token) {
+                let hasValidItem = payload.ids.contains { id in
+                    guard let item = session.snapshot.items[id] else { return false }
+                    return !session.snapshot.isTrashed(item)
+                }
+                if hasValidItem {
+                    return true
+                }
+            }
         }
         if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
            !urls.isEmpty {
@@ -2598,19 +2661,39 @@ final class DriveBrowser {
     }
 
     @discardableResult
-    func pasteFromPasteboard(pasteboard: NSPasteboard = .general) -> Bool {
+    func pasteFromPasteboard(
+        pasteboard: NSPasteboard = .general,
+        coordinator: DriveDragCoordinator = .shared
+    ) -> Bool {
         guard canAdd else { return false }
         if let data = pasteboard.data(forType: DriveClipboardPayload.pasteboardType),
            let payload = try? JSONDecoder().decode(DriveClipboardPayload.self, from: data),
-           payload.libraryKey == libraryKey,
            !payload.ids.isEmpty {
-            let validIDs = payload.ids.filter { id in
-                guard let item = catalog.items[id] else { return false }
-                return !catalog.isTrashed(item)
+            if isSameDriveClipboardPayload(payload) {
+                let validIDs = payload.ids.filter { id in
+                    guard let item = catalog.items[id] else { return false }
+                    return !catalog.isTrashed(item)
+                }
+                guard !validIDs.isEmpty else { return false }
+                pasteItems(validIDs, into: query.folder)
+                return true
             }
-            guard !validIDs.isEmpty else { return false }
-            pasteItems(validIDs, into: query.folder)
-            return true
+            if let token = payload.token,
+               let session = coordinator.session(for: token) {
+                let validIDs = payload.ids.filter { id in
+                    guard let item = session.snapshot.items[id] else { return false }
+                    return !session.snapshot.isTrashed(item)
+                }
+                guard !validIDs.isEmpty else { return false }
+                copyItems(
+                    validIDs,
+                    from: session.snapshot,
+                    source: session.storage,
+                    sourceAccounts: session.sourceAccounts,
+                    into: query.folder
+                )
+                return true
+            }
         }
         if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
            !urls.isEmpty {
@@ -2852,7 +2935,9 @@ final class DriveBrowser {
                                                     catalog: base, parent: nil, progress: report)
             }
             self.library.changed(destination?.id)
-            self.notice = destination.map { "Copied to My Drive · \($0.handle)" } ?? "Available in On My Mac"
+            let itemNoun = ids.count == 1 ? "item" : "items"
+            self.notice = destination.map { "Copied \(ids.count) \(itemNoun) to My Drive · \($0.handle)" }
+                ?? "Copied \(ids.count) \(itemNoun) to On My Mac"
         }
     }
 

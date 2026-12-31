@@ -17,6 +17,9 @@ public struct MainWindowView: View {
     let recentRepositoryStore: RecentRepositoryStore
     @AppStorage(BrowserPreferences.showDeveloperToolsKey) private var showDeveloperTools = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(AccountStore.self) private var accountStore: AccountStore?
+    @Environment(DriveLibrary.self) private var driveLibrary: DriveLibrary?
+    @Environment(TransferQueue.self) private var transferQueue: TransferQueue?
 
     public init(
         session: BrowserSession,
@@ -58,8 +61,19 @@ public struct MainWindowView: View {
             }
         }
         .focusedSceneValue(\.browserSession, session)
+        .onAppear {
+            attachSidebarTransferRouterIfNeeded()
+        }
         .onChange(of: showDeveloperTools) { _, isEnabled in
             session.reconcileDeveloperToolsVisibility(showDeveloperTools: isEnabled)
+        }
+        .overlay(alignment: .bottom) {
+            if let notice = session.transferNotice {
+                transferNoticePill(notice)
+                    .padding(.bottom, 16)
+                    .padding(.horizontal, 20)
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+            }
         }
         .overlay {
             if session.isLocationPickerPresented {
@@ -72,6 +86,71 @@ public struct MainWindowView: View {
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: session.isLocationPickerPresented)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: showsSecondaryInspector)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: session.transferNotice?.id)
+    }
+
+    private func attachSidebarTransferRouterIfNeeded() {
+        guard session.sidebarTransferRouter == nil,
+              let accountStore,
+              let driveLibrary,
+              let transferQueue else { return }
+        session.sidebarTransferRouter = DriveSidebarTransferRouter(
+            session: session,
+            library: driveLibrary,
+            accountStore: accountStore,
+            queue: transferQueue
+        )
+    }
+
+    @ViewBuilder
+    private func transferNoticePill(_ notice: BrowserTransferNotice) -> some View {
+        HStack(spacing: 8) {
+            switch notice.tone {
+            case .inProgress:
+                ProgressView()
+                    .controlSize(.small)
+            case .success:
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(DriveTheme.encryptedGreen)
+            case .warning:
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(DriveTheme.conflictAmber)
+            case .error:
+                Image(systemName: "exclamationmark.circle.fill")
+                    .foregroundStyle(DriveTheme.destructiveRed)
+            }
+            Text(notice.message)
+                .font(.callout)
+                .lineLimit(2)
+                .truncationMode(.middle)
+            if let actionTitle = notice.actionTitle, let action = notice.action {
+                Button(actionTitle) {
+                    session.performTransferNoticeAction(action)
+                }
+                .buttonStyle(.plain)
+                .font(.callout.weight(.medium))
+                .foregroundStyle(DriveTheme.systemAccent)
+                .fixedSize()
+            }
+            Button {
+                session.dismissTransferNotice()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss")
+            .accessibilityLabel("Dismiss notice")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.tile))
+        .overlay(
+            RoundedRectangle(cornerRadius: DriveTheme.Radius.tile)
+                .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.14), radius: 10, y: 4)
     }
 
     private var inspectorContent: some View {

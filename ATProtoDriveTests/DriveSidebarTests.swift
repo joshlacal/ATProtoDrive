@@ -564,4 +564,209 @@ extension DriveSidebarTests {
         )
         #expect(mounted?.tone == .subtle)
     }
+
+    @MainActor
+    @Test("Window-level sidebar transfer router accepts cross-drive and non-drive-view drops while guarding read-only, disconnected, and unrelated trash rows")
+    func sidebarTransferRouterEligibilityAndFeedback() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        let localDisk = library.disk
+        let queue = TransferQueue.inMemory()
+        let aliceDID = "did:plc:alice"
+        let workDID = "did:plc:work"
+        let disconnectedDID = "did:plc:offline"
+        let connectedDIDs: Set<String> = [aliceDID, workDID]
+
+        let activeAliceTarget = DriveSidebarDropTarget(
+            windowID: UUID(),
+            source: .account(did: aliceDID, destination: .drive),
+            readOnly: false,
+            inTrash: false,
+            isBusy: false,
+            isLoaded: true,
+            accountDID: aliceDID,
+            handleDragDrop: { _, _ in true },
+            handleFileDrop: { _, _ in true }
+        )
+
+        var activeTarget: DriveSidebarDropTarget? = activeAliceTarget
+        let router = DriveSidebarTransferRouter(
+            activeDropTarget: { activeTarget },
+            isConnectedAccount: { connectedDIDs.contains($0) },
+            accountDisplayName: { $0 == workDID ? "work.bsky.social" : "alice.bsky.social" },
+            resolveStorage: { _ in localDisk },
+            library: library,
+            queue: queue,
+            onNotice: { _ in }
+        )
+
+        // Active drive rows preserve same-drive move, star, and trash feedback.
+        #expect(router.acceptsInternalDrop(on: .account(did: aliceDID, destination: .drive)))
+        #expect(router.internalDropFeedback(for: .account(did: aliceDID, destination: .drive)) == .move)
+        #expect(router.internalDropFeedback(for: .account(did: aliceDID, destination: .driveStarred)) == .star)
+        #expect(router.internalDropFeedback(for: .account(did: aliceDID, destination: .driveTrash)) == .trash)
+
+        // Non-active writable drives (local & other connected accounts) accept internal drops with copy feedback.
+        #expect(router.acceptsInternalDrop(on: .global(.localDrive)))
+        #expect(router.internalDropFeedback(for: .global(.localDrive)) == .copy)
+        #expect(router.acceptsInternalDrop(on: .global(.localStarred)))
+        #expect(router.internalDropFeedback(for: .global(.localStarred)) == .copy)
+        #expect(router.acceptsInternalDrop(on: .account(did: workDID, destination: .drive)))
+        #expect(router.internalDropFeedback(for: .account(did: workDID, destination: .drive)) == .copy)
+        #expect(router.acceptsInternalDrop(on: .account(did: workDID, destination: .driveStarred)))
+
+        // Unrelated Trash, read-only, non-drive, and disconnected rows are rejected.
+        #expect(!router.acceptsInternalDrop(on: .global(.localTrash)))
+        #expect(!router.acceptsInternalDrop(on: .account(did: workDID, destination: .driveTrash)))
+        #expect(!router.acceptsInternalDrop(on: .account(did: workDID, destination: .sharedDrive)))
+        #expect(!router.acceptsInternalDrop(on: .account(did: workDID, destination: .driveRecent)))
+        #expect(!router.acceptsInternalDrop(on: .account(did: disconnectedDID, destination: .drive)))
+        #expect(!router.acceptsInternalDrop(on: .global(.localActivity)))
+        #expect(!router.acceptsInternalDrop(on: .global(.recovery)))
+        #expect(!router.acceptsInternalDrop(on: .openedPublicRepository(did: "did:plc:pub")))
+        #expect(router.internalDropFeedback(for: .account(did: disconnectedDID, destination: .drive)) == .none)
+
+        // When active view is non-drive (Activity / Backups & Recovery), Finder file drops still work on all writable drives.
+        activeTarget = nil
+        #expect(router.acceptsFileDrop(on: .global(.localDrive)))
+        #expect(router.acceptsFileDrop(on: .global(.localStarred)))
+        #expect(router.acceptsFileDrop(on: .account(did: aliceDID, destination: .drive)))
+        #expect(router.acceptsFileDrop(on: .account(did: workDID, destination: .driveStarred)))
+        #expect(router.fileDropFeedback(for: .account(did: workDID, destination: .drive)) == .importFiles)
+        #expect(!router.acceptsFileDrop(on: .account(did: disconnectedDID, destination: .drive)))
+        #expect(!router.acceptsFileDrop(on: .account(did: workDID, destination: .sharedDrive)))
+        #expect(!router.acceptsFileDrop(on: .global(.localTrash)))
+        #expect(!router.acceptsFileDrop(on: .global(.localActivity)))
+    }
+
+    @MainActor
+    @Test("Sidebar transfer router copies internal items across drives, imports Finder files while outside drive views, and surfaces actionable vault/reconnect notices")
+    func sidebarTransferRouterExecutesBackgroundTransfersAndNotices() async throws {
+        let sourceDir = try DriveTestDirectory()
+        let destDir = try DriveTestDirectory()
+        defer {
+            sourceDir.cleanUp()
+            destDir.cleanUp()
+        }
+
+        let sourceLibrary = DriveLibrary(root: sourceDir.root)
+        let destLibrary = DriveLibrary(root: destDir.root)
+        try await DriveSample.seed(sourceLibrary.disk)
+        let sourceCatalog = try await sourceLibrary.disk.load()
+        let brief = try #require(sourceCatalog.items.values.first { $0.name == "Project brief.txt" })
+
+        let workDID = "did:plc:work"
+        let sourceDisk = sourceLibrary.disk
+        let workStorage = destLibrary.disk
+        let coordinator = DriveDragCoordinator()
+        let drag = coordinator.register(
+            windowID: UUID(),
+            libraryKey: nil,
+            driveIdentity: "local:\(sourceDir.root.path)",
+            ids: [brief.id],
+            snapshot: sourceCatalog,
+            storage: sourceLibrary.disk
+        )
+
+        let session = BrowserSession(selectedSource: .global(.localActivity))
+        let queue = TransferQueue.inMemory()
+        let router = DriveSidebarTransferRouter(
+            activeDropTarget: { session.activeDriveDropTarget },
+            isConnectedAccount: { $0 == workDID },
+            accountDisplayName: { _ in "work.bsky.social" },
+            resolveStorage: { destination in
+                switch destination {
+                case .account(let did, .drive) where did == workDID,
+                     .account(let did, .driveStarred) where did == workDID:
+                    return workStorage
+                case .global(.localDrive), .global(.localStarred):
+                    return sourceDisk
+                default:
+                    throw DriveError.invalidLocation
+                }
+            },
+            library: destLibrary,
+            queue: queue,
+            coordinator: coordinator,
+            onNotice: { notice in
+                session.transferNotice = notice
+            }
+        )
+
+        // 1. Cross-drive internal drop onto work.bsky.social Starred
+        let beforeToken = destLibrary.token(workDID)
+        #expect(router.handleDragDrop(destination: .account(did: workDID, destination: .driveStarred), payload: drag))
+        await router.waitForBackgroundTransfers()
+
+        let workCatalogAfterCopy = try await workStorage.load()
+        let copiedItem = try #require(workCatalogAfterCopy.items.values.first { $0.name == "Project brief.txt" })
+        #expect(copiedItem.starred)
+        #expect(destLibrary.token(workDID) > beforeToken)
+        #expect(session.transferNotice?.tone == .success)
+        #expect(session.transferNotice?.action == .open(.account(did: workDID, destination: .driveStarred)))
+
+        // 2. External Finder file drop while Activity is open (activeDropTarget == nil)
+        let externalFile = sourceDir.root.appendingPathComponent("FinderDropNote.txt")
+        try Data("hello from finder".utf8).write(to: externalFile)
+        #expect(router.handleFileDrop(destination: .account(did: workDID, destination: .drive), urls: [externalFile]))
+        await router.waitForBackgroundTransfers()
+
+        let workCatalogAfterImport = try await workStorage.load()
+        #expect(workCatalogAfterImport.items.values.contains { $0.name == "FinderDropNote.txt" })
+        #expect(session.transferNotice?.tone == .success)
+
+        // 3. Vault locked and reconnect notices are actionable
+        let lockedNotice = router.failureNotice(
+            for: DriveError.vaultLocked,
+            destination: .account(did: workDID, destination: .drive)
+        )
+        #expect(lockedNotice.tone == .warning)
+        #expect(lockedNotice.actionTitle == "Unlock Vault")
+        #expect(lockedNotice.action == .unlockVault(accountDID: workDID))
+
+        let reconnectNotice = router.failureNotice(
+            for: DriveError.disconnected,
+            destination: .account(did: workDID, destination: .drive)
+        )
+        #expect(reconnectNotice.tone == .warning)
+        #expect(reconnectNotice.actionTitle == "Reconnect")
+        #expect(reconnectNotice.action == .reconnectAccount(accountDID: workDID))
+
+        if let action = lockedNotice.action {
+            session.performTransferNoticeAction(action)
+            #expect(session.selectedSource == .account(did: workDID, destination: .drive))
+            #expect(session.pendingDriveAction?.kind == .focusUnlock)
+        }
+    }
+
+    @Test("Copy to My Drive menu targets exclude only the active writable personal account")
+    func copyToMyDriveMenuTargetFiltering() {
+        let alice = "did:plc:alice"
+        let work = "did:plc:work"
+        let twoAccounts = [alice, work]
+
+        // On My Mac shows all connected accounts.
+        #expect(DriveCopyMenuTargets.accountIDs(
+            from: twoAccounts, activeAccountID: nil, isReadOnly: false, isTeamDrive: false
+        ) == [alice, work])
+
+        // Writable personal My Drive excludes self and lists other connected accounts.
+        #expect(DriveCopyMenuTargets.accountIDs(
+            from: twoAccounts, activeAccountID: alice, isReadOnly: false, isTeamDrive: false
+        ) == [work])
+
+        // Single-account writable personal My Drive hides the menu.
+        #expect(DriveCopyMenuTargets.accountIDs(
+            from: [alice], activeAccountID: alice, isReadOnly: false, isTeamDrive: false
+        ).isEmpty)
+
+        // Read-only drive (Shared with Me) and Team Drives allow copying to all connected accounts including own.
+        #expect(DriveCopyMenuTargets.accountIDs(
+            from: twoAccounts, activeAccountID: alice, isReadOnly: true, isTeamDrive: false
+        ) == [alice, work])
+        #expect(DriveCopyMenuTargets.accountIDs(
+            from: twoAccounts, activeAccountID: alice, isReadOnly: false, isTeamDrive: true
+        ) == [alice, work])
+    }
 }

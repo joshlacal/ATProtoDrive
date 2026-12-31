@@ -150,7 +150,7 @@ struct DriveCommandEligibility: Equatable, Sendable {
             canCopyLink: loaded && !inTrash,
             canMoveToTrash: activeSelection && !readOnly && !hasModalOperation && (!inTrash || canDelete),
             moveToTrashTitle: inTrash ? "Delete Permanently…" : "Move to Trash",
-            canCopy: activeNonTrashSelection && !readOnly,
+            canCopy: activeNonTrashSelection,
             canPaste: canAdd && canPasteFromPasteboard
         )
     }

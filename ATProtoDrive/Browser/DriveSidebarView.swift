@@ -556,6 +556,7 @@ public struct DriveSidebarView: View {
         let finderInfo = finderRowInfo(for: row)
         DriveSidebarRowView(
             row: row,
+            transferRouter: session.sidebarTransferRouter,
             dropTarget: session.activeDriveDropTarget,
             finderBadge: finderInfo?.badge,
             onOpenInFinder: finderInfo?.openInFinder,
@@ -652,6 +653,7 @@ public struct DriveSidebarView: View {
 
 private struct DriveSidebarRowView: View {
     let row: DriveSidebarRow
+    let transferRouter: DriveSidebarTransferRouter?
     let dropTarget: DriveSidebarDropTarget?
     var finderBadge: DriveSidebarFinderBadge?
     var onOpenInFinder: (() -> Void)?
@@ -660,15 +662,73 @@ private struct DriveSidebarRowView: View {
     @State private var isURLTargeted = false
 
     private var acceptsInternal: Bool {
-        dropTarget?.acceptsInternalDrop(on: row.source) == true
+        if let transferRouter {
+            return transferRouter.acceptsInternalDrop(on: row.source)
+        }
+        return dropTarget?.acceptsInternalDrop(on: row.source) == true
     }
 
     private var acceptsFiles: Bool {
-        dropTarget?.acceptsFileDrop(on: row.source) == true
+        if let transferRouter {
+            return transferRouter.acceptsFileDrop(on: row.source)
+        }
+        return dropTarget?.acceptsFileDrop(on: row.source) == true
     }
 
-    private var isDropHighlighted: Bool {
-        (isInternalTargeted && acceptsInternal) || (isURLTargeted && acceptsFiles)
+    private var activeDropFeedback: DriveSidebarDropFeedback {
+        if isInternalTargeted && acceptsInternal {
+            if let transferRouter {
+                return transferRouter.internalDropFeedback(for: row.source)
+            }
+            switch row.source {
+            case .global(.localTrash), .account(_, .driveTrash):
+                return .trash
+            case .global(.localStarred), .account(_, .driveStarred):
+                return .star
+            default:
+                return .move
+            }
+        }
+        if isURLTargeted && acceptsFiles {
+            return transferRouter?.fileDropFeedback(for: row.source) ?? .importFiles
+        }
+        return .none
+    }
+
+    private var dropHighlightFill: Color {
+        switch activeDropFeedback {
+        case .none:
+            return Color.clear
+        case .trash:
+            return DriveTheme.destructiveRed.opacity(0.14)
+        case .move, .star, .copy, .importFiles:
+            return DriveTheme.selectionFill
+        }
+    }
+
+    private var dropHighlightStroke: Color {
+        switch activeDropFeedback {
+        case .none:
+            return Color.clear
+        case .trash:
+            return DriveTheme.destructiveRed
+        case .move, .star, .copy, .importFiles:
+            return DriveTheme.systemAccent
+        }
+    }
+
+    private var rowHelpText: String {
+        if let subtitle = row.subtitle, !subtitle.isEmpty {
+            return "\(row.title) — \(subtitle)"
+        }
+        switch row.source {
+        case .account(_, .sharedDrive):
+            return "Shared with Me (Read-only)"
+        case .openedPublicRepository:
+            return "\(row.title) (Read-only)"
+        default:
+            return row.title
+        }
     }
 
     var body: some View {
@@ -689,7 +749,27 @@ private struct DriveSidebarRowView: View {
             } icon: {
                 Image(systemName: row.symbolName)
             }
-            if let finderBadge {
+            if activeDropFeedback.showsCopyBadge {
+                Spacer(minLength: 4)
+                Image(systemName: "plus")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(Color.white)
+                    .frame(width: 16, height: 16)
+                    .background(DriveTheme.encryptedGreen, in: Circle())
+                    .accessibilityLabel(activeDropFeedback == .importFiles ? "Import files" : "Copy items")
+            } else if activeDropFeedback == .star {
+                Spacer(minLength: 4)
+                Image(systemName: "star.fill")
+                    .font(.caption2)
+                    .foregroundStyle(DriveTheme.starGold)
+                    .accessibilityLabel("Star items")
+            } else if activeDropFeedback == .trash {
+                Spacer(minLength: 4)
+                Image(systemName: "trash.fill")
+                    .font(.caption2)
+                    .foregroundStyle(DriveTheme.destructiveRed)
+                    .accessibilityLabel("Move to Trash")
+            } else if let finderBadge {
                 Spacer(minLength: 4)
                 Image(systemName: finderBadge.symbolName)
                     .font(.caption2)
@@ -701,29 +781,33 @@ private struct DriveSidebarRowView: View {
         .padding(.vertical, 2)
         .padding(.horizontal, 4)
         .background(
-            isDropHighlighted ? DriveTheme.selectionFill : Color.clear,
+            dropHighlightFill,
             in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
         )
         .overlay(
             RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
-                .strokeBorder(isDropHighlighted ? DriveTheme.systemAccent : Color.clear, lineWidth: 1.5)
+                .strokeBorder(dropHighlightStroke, lineWidth: 1.5)
         )
-        .help(row.subtitle ?? row.title)
+        .help(rowHelpText)
         .modifier(DriveSidebarFinderContextMenu(
             onOpenInFinder: onOpenInFinder,
             onOpenFinderSettings: onOpenFinderSettings
         ))
         .dropDestination(for: DriveDrag.self) { payloads, _ in
-            guard let dropTarget, acceptsInternal,
-                  let payload = payloads.first else { return false }
-            return dropTarget.handleDragDrop(row.source, payload)
+            guard acceptsInternal, let payload = payloads.first else { return false }
+            if let transferRouter {
+                return transferRouter.handleDragDrop(destination: row.source, payload: payload)
+            }
+            return dropTarget?.handleDragDrop(row.source, payload) ?? false
         } isTargeted: { targeted in
             isInternalTargeted = targeted && acceptsInternal
         }
         .dropDestination(for: URL.self) { urls, _ in
-            guard let dropTarget, acceptsFiles,
-                  !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
-            return dropTarget.handleFileDrop(row.source, urls)
+            guard acceptsFiles, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
+            if let transferRouter {
+                return transferRouter.handleFileDrop(destination: row.source, urls: urls)
+            }
+            return dropTarget?.handleFileDrop(row.source, urls) ?? false
         } isTargeted: { targeted in
             isURLTargeted = targeted && acceptsFiles
         }

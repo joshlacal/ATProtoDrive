@@ -195,6 +195,8 @@ public final class BrowserSession {
     var isOpenPublicRepositorySheetPresented = false
     var isOpenSpaceSheetPresented = false
     var activeDriveDropTarget: DriveSidebarDropTarget?
+    var sidebarTransferRouter: DriveSidebarTransferRouter?
+    var transferNotice: BrowserTransferNotice?
     var navigationGuard: NavigationGuard?
     var activeDriveLens: DriveWorkspaceLens?
     var requestedDriveLens: DriveWorkspaceLens?
@@ -214,6 +216,26 @@ public final class BrowserSession {
     func requestDriveAction(_ action: DrivePendingAction) {
         pendingDriveAction = action
         pendingDriveActionToken &+= 1
+    }
+
+    func dismissTransferNotice() {
+        transferNotice = nil
+    }
+
+    func performTransferNoticeAction(_ action: BrowserTransferNotice.Action) {
+        transferNotice = nil
+        switch action {
+        case .open(let source):
+            goToLocation(source)
+        case .unlockVault(let accountDID):
+            let target = BrowserSource.account(did: accountDID, destination: .drive)
+            goToLocation(target)
+            requestDriveAction(DrivePendingAction(targetSource: target, kind: .focusUnlock))
+        case .reconnectAccount(let accountDID):
+            goToLocation(.account(did: accountDID, destination: .serverAndAccount))
+        case .openActivity:
+            goToLocation(.global(.localActivity))
+        }
     }
 
     func consumePendingDriveAction(
@@ -843,5 +865,408 @@ extension BrowserPath {
         root.driveSelection = nil
         if root.driveSection == DriveSection.files.rawValue { root.driveSection = nil }
         return root
+    }
+}
+
+struct BrowserTransferNotice: Identifiable, Equatable, Sendable {
+    enum Tone: Equatable, Sendable {
+        case inProgress
+        case success
+        case warning
+        case error
+    }
+
+    enum Action: Equatable, Sendable {
+        case open(BrowserSource)
+        case unlockVault(accountDID: String)
+        case reconnectAccount(accountDID: String)
+        case openActivity
+    }
+
+    let id: UUID
+    let tone: Tone
+    let message: String
+    let actionTitle: String?
+    let action: Action?
+
+    init(
+        id: UUID = UUID(),
+        tone: Tone,
+        message: String,
+        actionTitle: String? = nil,
+        action: Action? = nil
+    ) {
+        self.id = id
+        self.tone = tone
+        self.message = message
+        self.actionTitle = actionTitle
+        self.action = action
+    }
+}
+
+enum DriveSidebarDropFeedback: Equatable, Sendable {
+    case none
+    case move
+    case star
+    case trash
+    case copy
+    case importFiles
+
+    var isHighlighted: Bool {
+        self != .none
+    }
+
+    var showsCopyBadge: Bool {
+        self == .copy || self == .importFiles
+    }
+}
+
+/// Window-level router that accepts internal cross-drive drops and external Finder drops
+/// on any writable sidebar drive regardless of which view is currently open.
+@MainActor
+final class DriveSidebarTransferRouter {
+    private let activeDropTarget: @MainActor () -> DriveSidebarDropTarget?
+    private let isConnectedAccount: @MainActor (String) -> Bool
+    private let accountDisplayName: @MainActor (String) -> String
+    private let resolveStorage: @Sendable (BrowserSource) async throws -> any DriveStorage
+    private let library: DriveLibrary
+    private let queue: TransferQueue
+    private let coordinator: DriveDragCoordinator
+    private let onNotice: @MainActor (BrowserTransferNotice) -> Void
+    private var activeBackgroundTasks: [UUID: Task<Void, Never>] = [:]
+
+    init(
+        activeDropTarget: @escaping @MainActor () -> DriveSidebarDropTarget?,
+        isConnectedAccount: @escaping @MainActor (String) -> Bool,
+        accountDisplayName: @escaping @MainActor (String) -> String,
+        resolveStorage: @escaping @Sendable (BrowserSource) async throws -> any DriveStorage,
+        library: DriveLibrary,
+        queue: TransferQueue,
+        coordinator: DriveDragCoordinator = .shared,
+        onNotice: @escaping @MainActor (BrowserTransferNotice) -> Void
+    ) {
+        self.activeDropTarget = activeDropTarget
+        self.isConnectedAccount = isConnectedAccount
+        self.accountDisplayName = accountDisplayName
+        self.resolveStorage = resolveStorage
+        self.library = library
+        self.queue = queue
+        self.coordinator = coordinator
+        self.onNotice = onNotice
+    }
+
+    convenience init(
+        session: BrowserSession,
+        library: DriveLibrary,
+        accountStore: AccountStore,
+        queue: TransferQueue,
+        coordinator: DriveDragCoordinator = .shared
+    ) {
+        let disk = library.disk
+        self.init(
+            activeDropTarget: { [weak session] in session?.activeDriveDropTarget },
+            isConnectedAccount: { [weak accountStore] did in
+                accountStore?.account(for: did) != nil
+            },
+            accountDisplayName: { [weak accountStore] did in
+                if let account = accountStore?.account(for: did), !account.handle.isEmpty {
+                    return account.handle
+                }
+                if let disconnected = accountStore?.disconnectedAccounts.first(where: { $0.id == did }),
+                   !disconnected.handle.isEmpty {
+                    return disconnected.handle
+                }
+                return did
+            },
+            resolveStorage: { [weak accountStore] destination in
+                switch destination {
+                case .global(.localDrive), .global(.localStarred):
+                    return disk
+                case .account(let did, .drive), .account(let did, .driveStarred):
+                    let account = await MainActor.run { accountStore?.account(for: did) }
+                    guard let account else { throw DriveError.disconnected }
+                    return try await library.cloudDrive(for: account)
+                default:
+                    throw DriveError.invalidLocation
+                }
+            },
+            library: library,
+            queue: queue,
+            coordinator: coordinator,
+            onNotice: { [weak session] notice in
+                session?.transferNotice = notice
+            }
+        )
+    }
+
+    func acceptsInternalDrop(on target: BrowserSource) -> Bool {
+        if let active = activeDropTarget() {
+            if active.acceptsInternalDrop(on: target) {
+                return true
+            }
+            if active.isBusy && ownsTarget(active, target: target) {
+                return false
+            }
+        }
+        return supportsBackgroundDestination(target)
+    }
+
+    func acceptsFileDrop(on target: BrowserSource) -> Bool {
+        if let active = activeDropTarget() {
+            if active.acceptsFileDrop(on: target) {
+                return true
+            }
+            if active.isBusy && ownsTarget(active, target: target) {
+                return false
+            }
+        }
+        return supportsBackgroundDestination(target)
+    }
+
+    func internalDropFeedback(for target: BrowserSource) -> DriveSidebarDropFeedback {
+        if let active = activeDropTarget(), active.acceptsInternalDrop(on: target) {
+            switch target {
+            case .global(.localTrash), .account(_, .driveTrash):
+                return .trash
+            case .global(.localStarred), .account(_, .driveStarred):
+                return .star
+            default:
+                return .move
+            }
+        }
+        return acceptsInternalDrop(on: target) ? .copy : .none
+    }
+
+    func fileDropFeedback(for target: BrowserSource) -> DriveSidebarDropFeedback {
+        acceptsFileDrop(on: target) ? .importFiles : .none
+    }
+
+    func handleDragDrop(destination: BrowserSource, payload: DriveDrag) -> Bool {
+        guard !payload.ids.isEmpty else { return false }
+        if let active = activeDropTarget(), active.acceptsInternalDrop(on: destination) {
+            return active.handleDragDrop(destination, payload)
+        }
+        guard acceptsInternalDrop(on: destination),
+              let dragSession = coordinator.session(for: payload.token) else {
+            return false
+        }
+        coordinator.removeSession(for: payload.token)
+
+        let starCopied = isStarredDestination(destination)
+        let destinationAccountID = destinationAccountDID(for: destination)
+        let label = destinationLabel(for: destination)
+        let itemCount = payload.ids.count
+        let itemNoun = itemCount == 1 ? "item" : "items"
+        let title = destinationAccountID == nil ? "Copying to On My Mac" : "Copying to My Drive"
+        let involvedAccounts = dragSession.sourceAccounts.union(destinationAccountID.map { [$0] } ?? [])
+        let ids = payload.ids
+        let sourceSnapshot = dragSession.snapshot
+        let sourceStorage = dragSession.storage
+        let resolveStorage = self.resolveStorage
+        let queue = self.queue
+        let library = self.library
+
+        onNotice(BrowserTransferNotice(
+            tone: .inProgress,
+            message: "Copying \(itemCount) \(itemNoun) to \(label)…",
+            actionTitle: "Activity",
+            action: .openActivity
+        ))
+
+        let taskID = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer { self?.activeBackgroundTasks.removeValue(forKey: taskID) }
+            do {
+                let subset = try sourceSnapshot.projection(of: ids, currentOnly: false)
+                let change = try await queue.driveOperation(title, accounts: involvedAccounts) { report in
+                    let target = try await resolveStorage(destination)
+                    let base = try await target.load()
+                    var result = try await DriveCopy.transfer(
+                        subset,
+                        from: sourceStorage,
+                        to: target,
+                        catalog: base,
+                        parent: nil,
+                        progress: report
+                    )
+                    if starCopied && !result.selection.isEmpty {
+                        var starredCatalog = result.catalog
+                        try starredCatalog.star(result.selection, value: true)
+                        let saved = try await target.save(starredCatalog, replacing: result.catalog)
+                        result = DriveChange(saved, result.selection)
+                    }
+                    return result
+                }
+                library.changed(destinationAccountID)
+                let copiedCount = change.selection.count
+                let copiedNoun = copiedCount == 1 ? "item" : "items"
+                let destinationText = starCopied ? "\(label) · Starred" : label
+                self?.onNotice(BrowserTransferNotice(
+                    tone: .success,
+                    message: "Copied \(copiedCount) \(copiedNoun) to \(destinationText)",
+                    actionTitle: "Open",
+                    action: .open(destination)
+                ))
+            } catch is CancellationError {
+                return
+            } catch {
+                guard let self else { return }
+                self.onNotice(self.failureNotice(for: error, destination: destination))
+            }
+        }
+        activeBackgroundTasks[taskID] = task
+        return true
+    }
+
+    func handleFileDrop(destination: BrowserSource, urls: [URL]) -> Bool {
+        guard !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
+        if let active = activeDropTarget(), active.acceptsFileDrop(on: destination) {
+            return active.handleFileDrop(destination, urls)
+        }
+        guard acceptsFileDrop(on: destination) else { return false }
+
+        let starImported = isStarredDestination(destination)
+        let destinationAccountID = destinationAccountDID(for: destination)
+        let label = destinationLabel(for: destination)
+        let fileCount = urls.count
+        let fileNoun = fileCount == 1 ? "item" : "items"
+        let title = destinationAccountID == nil ? "Importing files" : "Uploading files"
+        let involvedAccounts: Set<String> = destinationAccountID.map { [$0] } ?? []
+        let resolveStorage = self.resolveStorage
+        let queue = self.queue
+        let library = self.library
+
+        onNotice(BrowserTransferNotice(
+            tone: .inProgress,
+            message: "\(destinationAccountID == nil ? "Importing" : "Uploading") \(fileCount) \(fileNoun) to \(label)…",
+            actionTitle: "Activity",
+            action: .openActivity
+        ))
+
+        let taskID = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer { self?.activeBackgroundTasks.removeValue(forKey: taskID) }
+            do {
+                let change = try await queue.driveOperation(title, accounts: involvedAccounts) { report in
+                    let target = try await resolveStorage(destination)
+                    let base = try await target.load()
+                    var result = try await DriveFiles.importItems(
+                        urls,
+                        into: nil,
+                        catalog: base,
+                        storage: target,
+                        progress: report
+                    )
+                    if starImported && !result.selection.isEmpty {
+                        var starredCatalog = result.catalog
+                        try starredCatalog.star(result.selection, value: true)
+                        let saved = try await target.save(starredCatalog, replacing: result.catalog)
+                        result = DriveChange(saved, result.selection)
+                    }
+                    return result
+                }
+                library.changed(destinationAccountID)
+                let addedCount = change.selection.count
+                let addedNoun = addedCount == 1 ? "item" : "items"
+                let destinationText = starImported ? "\(label) · Starred" : label
+                let verb = destinationAccountID == nil ? "Imported" : "Uploaded"
+                self?.onNotice(BrowserTransferNotice(
+                    tone: .success,
+                    message: "\(verb) \(addedCount) \(addedNoun) to \(destinationText)",
+                    actionTitle: "Open",
+                    action: .open(destination)
+                ))
+            } catch is CancellationError {
+                return
+            } catch {
+                guard let self else { return }
+                self.onNotice(self.failureNotice(for: error, destination: destination))
+            }
+        }
+        activeBackgroundTasks[taskID] = task
+        return true
+    }
+
+    func waitForBackgroundTransfers() async {
+        while !activeBackgroundTasks.isEmpty {
+            let tasks = Array(activeBackgroundTasks.values)
+            for task in tasks {
+                await task.value
+            }
+        }
+    }
+
+    private func supportsBackgroundDestination(_ target: BrowserSource) -> Bool {
+        switch target {
+        case .global(.localDrive), .global(.localStarred):
+            return true
+        case .account(let did, .drive), .account(let did, .driveStarred):
+            return isConnectedAccount(did)
+        default:
+            return false
+        }
+    }
+
+    private func ownsTarget(_ active: DriveSidebarDropTarget, target: BrowserSource) -> Bool {
+        if let accountDID = active.accountDID {
+            if active.source == .account(did: accountDID, destination: .teamDrives) {
+                return target == .account(did: accountDID, destination: .teamDrives)
+            }
+            return target == .account(did: accountDID, destination: .drive)
+                || target == .account(did: accountDID, destination: .driveStarred)
+                || target == .account(did: accountDID, destination: .driveTrash)
+        }
+        return target == .global(.localDrive)
+            || target == .global(.localStarred)
+            || target == .global(.localTrash)
+    }
+
+    private func isStarredDestination(_ destination: BrowserSource) -> Bool {
+        switch destination {
+        case .global(.localStarred), .account(_, .driveStarred):
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func destinationAccountDID(for destination: BrowserSource) -> String? {
+        if case .account(let did, _) = destination {
+            return did
+        }
+        return nil
+    }
+
+    private func destinationLabel(for destination: BrowserSource) -> String {
+        if case .account(let did, _) = destination {
+            return "My Drive · \(accountDisplayName(did))"
+        }
+        return "On My Mac"
+    }
+
+    func failureNotice(for error: any Error, destination: BrowserSource) -> BrowserTransferNotice {
+        if error as? DriveError == .vaultLocked, case .account(let did, _) = destination {
+            return BrowserTransferNotice(
+                tone: .warning,
+                message: "\(destinationLabel(for: destination)) is locked. Unlock its vault to transfer files.",
+                actionTitle: "Unlock Vault",
+                action: .unlockVault(accountDID: did)
+            )
+        }
+        if error as? DriveError == .disconnected
+            || error as? DriveError == .uploadPermissionMissing
+            || error is DriveSyncAuthError,
+           case .account(let did, _) = destination {
+            return BrowserTransferNotice(
+                tone: .warning,
+                message: "Reconnect \(accountDisplayName(did)) to transfer files to My Drive.",
+                actionTitle: "Reconnect",
+                action: .reconnectAccount(accountDID: did)
+            )
+        }
+        return BrowserTransferNotice(
+            tone: .error,
+            message: DriveBrowser.describe(error)
+        )
     }
 }
