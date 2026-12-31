@@ -29,7 +29,7 @@ jobs:
           path: ATProtoDrive
           persist-credentials: false
 
-      - name: Validate sibling pins, CI helper scripts, and XCTest isolation
+      - name: Validate sibling pins, CI helper scripts, XCTest isolation, and Stitch manifest
         working-directory: ATProtoDrive
         run: |
           set -euo pipefail
@@ -41,6 +41,7 @@ jobs:
             .github/scripts/check-sibling-pins.py \
             .github/scripts/test-sibling-helpers.py
           ./script/verify_release_no_xctest.sh
+          python3 script/verify_stitch_manifest.py
 
       - name: Checkout pinned Rust siblings
         working-directory: ATProtoDrive
@@ -66,6 +67,10 @@ jobs:
           major, minor = int(match.group(1)), int(match.group(2))
           assert (major, minor) >= (1, 89), f"Rust >= 1.89 required, got {out}"
           PY
+
+      - name: Test build_labyrinth.sh
+        working-directory: ATProtoDrive
+        run: python3 script/test_build_labyrinth.py
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
