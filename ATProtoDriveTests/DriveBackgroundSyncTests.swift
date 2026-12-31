@@ -2428,6 +2428,7 @@ struct DriveBackgroundSyncTests {
         var evictedItems: [(rawID: String, itemID: UUID)] = []
         var visibleURLs: [String: URL] = [:]
         var canOpenScheme = false
+        var openURLSucceeds = true
         var openedURLs: [URL] = []
         var activatedFinderURLs: [[URL]] = []
 
@@ -2515,7 +2516,7 @@ struct DriveBackgroundSyncTests {
                 openURL: { [self] url in
                     self.withLock { state in
                         state.openedURLs.append(url)
-                        return true
+                        return state.openURLSucceeds
                     }
                 },
                 activateFinderSelecting: { [self] urls in
@@ -2610,6 +2611,34 @@ struct DriveBackgroundSyncTests {
         await controller.retryRegisterBackgroundAgent()
         #expect(controller.agentStatus == .enabled)
         #expect(controller.lastError == nil)
+    }
+
+    @Test @MainActor func openInFinderReportsWhenFinderRefusesTheFolder() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+        let folder = dir.root.appendingPathComponent("CloudStorage/ATProtoDrive-owner", isDirectory: true)
+        let mock = MockBridgeState()
+        mock.withLock { state in
+            state.visibleURLs[domainID] = folder
+            state.openURLSucceeds = false
+        }
+        let stateRoot = dir.root.appendingPathComponent("SyncState", isDirectory: true)
+        let controller = DriveFinderController(
+            library: DriveLibrary(root: dir.root.appendingPathComponent("Library", isDirectory: true)),
+            configStore: DriveSharedConfigStore(root: stateRoot),
+            signalLedger: DriveSignalLedger(root: stateRoot, useDarwinWakeup: false),
+            isDisabled: false,
+            bridge: mock.makeBridge()
+        )
+
+        await controller.openInFinder(domainID: domainID)
+        #expect(controller.lastError == "Could not open this drive in Finder.")
+
+        mock.withLock { $0.openURLSucceeds = true }
+        await controller.openInFinder(domainID: domainID)
+        #expect(controller.lastError == nil)
+        #expect(mock.withLock { $0.openedURLs } == [folder, folder])
     }
 
     @Test @MainActor func finderControllerPauseResumeUpdatesPersonalAndTeamDrivesAndMenuBarBadgeStates() async throws {

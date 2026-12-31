@@ -111,6 +111,14 @@ final class DriveFinderController {
         var activateFinderSelecting: @Sendable ([URL]) -> Void
         var openLoginItemsSettings: @Sendable () -> Void
 
+        /// File Provider URLs are security-scoped. The sandbox refuses to hand them to Finder
+        /// until the app starts accessing them.
+        private static func withSecurityScope<Result>(_ urls: [URL], _ body: () -> Result) -> Result {
+            let scoped = urls.filter { $0.isFileURL && $0.startAccessingSecurityScopedResource() }
+            defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
+            return body()
+        }
+
         static let live = EnvironmentBridge(
             listDomains: {
                 let domains = try await NSFileProviderManager.domains()
@@ -188,10 +196,10 @@ final class DriveFinderController {
                 NSWorkspace.shared.urlForApplication(toOpen: url) != nil
             },
             openURL: { url in
-                NSWorkspace.shared.open(url)
+                withSecurityScope([url]) { NSWorkspace.shared.open(url) }
             },
             activateFinderSelecting: { urls in
-                NSWorkspace.shared.activateFileViewerSelecting(urls)
+                withSecurityScope(urls) { NSWorkspace.shared.activateFileViewerSelecting(urls) }
             },
             openLoginItemsSettings: {
                 SMAppService.openSystemSettingsLoginItems()
@@ -1291,7 +1299,9 @@ final class DriveFinderController {
                 lastError = "This drive is not currently mounted in Finder."
                 return
             }
-            _ = bridge.openURL(url)
+            if !bridge.openURL(url) {
+                lastError = "Could not open this drive in Finder."
+            }
         } catch {
             lastError = "Could not open Finder folder: \(error.localizedDescription)"
         }
