@@ -160,6 +160,12 @@ struct DriveDialogView: View {
                 }
             case .repair:
                 DriveRepairView(model: model, isSheet: true)
+            case .resolveCollisions(let plan):
+                DriveCollisionSheet(
+                    plan: plan,
+                    onCancel: { model.cancelCollisionResolution(plan) },
+                    onConfirm: { resolutions in model.applyCollisionResolution(plan, resolutions: resolutions) }
+                )
             default:
                 VStack(alignment: .leading, spacing: 14) {
                     switch dialog {
@@ -1350,13 +1356,6 @@ struct DriveMoveTarget: Identifiable, Sendable, Hashable {
         guard let sources = try? catalog.roots(of: selection), !sources.contains(where: catalog.isTrashed) else {
             return Choices(targets: [], conflictingName: nil)
         }
-        // Only roots become siblings. A selected descendant stays inside its parent.
-        var names = Set<String>()
-        for source in sources {
-            guard names.insert(DriveFormat.nameKey(source.name)).inserted else {
-                return Choices(targets: [], conflictingName: source.name)
-            }
-        }
         let parents = Set(sources.map(\.parent))
         let singleLocation = parents.count == 1
         var targets = catalog.items.values.compactMap { item -> Self? in
@@ -1537,9 +1536,6 @@ private struct DriveMovePicker: View {
 
     private func move(_ selection: Set<UUID>, to choice: DriveMoveTarget?) {
         guard let choice else { return }
-        model.update("Moving") { catalog in
-            try catalog.move(selection, into: choice.folder)
-            return selection
-        }
+        model.moveItems(selection, into: choice.folder)
     }
 }

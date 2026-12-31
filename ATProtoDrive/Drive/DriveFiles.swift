@@ -48,9 +48,11 @@ enum DriveFiles {
         let size: Int64
         let modified: Date
         let identity: FileIdentity
+        let topIndex: Int
+        let isTopLevel: Bool
     }
 
-    private static func inspect(_ url: URL, parent: UUID?, depth: Int, files: inout [Input]) throws {
+    private static func inspect(_ url: URL, parent: UUID?, depth: Int, topIndex: Int, isTopLevel: Bool, files: inout [Input]) throws {
         try Task.checkCancellation()
         guard depth <= DriveFormat.maximumDepth, files.count < DriveFormat.maximumItems else { throw DriveError.tooLarge }
         guard url.isFileURL else { throw DriveError.unsupportedFile }
@@ -67,12 +69,13 @@ enum DriveFiles {
         }
         let modified = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9)
         let input = Input(url: url, folder: folder, parent: parent, id: UUID(),
-                          size: folder ? 0 : info.st_size, modified: modified, identity: FileIdentity(info))
+                          size: folder ? 0 : info.st_size, modified: modified, identity: FileIdentity(info),
+                          topIndex: topIndex, isTopLevel: isTopLevel)
         files.append(input)
         if input.folder {
             let urls = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
             for child in urls.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where child.lastPathComponent != ".DS_Store" {
-                try inspect(child, parent: input.id, depth: depth + 1, files: &files)
+                try inspect(child, parent: input.id, depth: depth + 1, topIndex: topIndex, isTopLevel: false, files: &files)
             }
         }
     }
@@ -80,14 +83,24 @@ enum DriveFiles {
     /// Hash the chosen files first, then let the storage read what it needs. A file that
     /// changes in between is refused, and nothing is added.
     static func importItems(_ urls: [URL], into parent: UUID?, catalog: DriveCatalog, storage: any DriveStorage,
-                            replacing fileID: UUID? = nil, verifyWrites: Bool = false,
+                            replacing fileID: UUID? = nil, resolutions: [Int: DriveCollisionResolution] = [:],
+                            verifyWrites: Bool = false,
                             maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
                             progress: @escaping DriveProgress = { _, _ in }) async throws -> DriveChange {
         let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
         defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
         _ = maxConcurrency
+        if fileID == nil, !urls.isEmpty, urls.indices.allSatisfy({ resolutions[$0] == .skip }) {
+            progress(0, 0)
+            return DriveChange(catalog, [])
+        }
         // Hashing is the quick part, so it fills the first tenth of the bar.
-        let result = try await index(urls, into: parent, catalog: catalog, replacing: fileID) { done, total in progress(done / 10, total) }
+        let result = try await index(urls, into: parent, catalog: catalog, replacing: fileID,
+                                     resolutions: resolutions) { done, total in progress(done / 10, total) }
+        if result.catalog == catalog && result.selection.isEmpty {
+            progress(0, 0)
+            return DriveChange(catalog, [])
+        }
         let bytes = result.inputs.reduce(Int64(0)) { $0 + $1.size }
         let saved: DriveCatalog
         do {
@@ -168,10 +181,12 @@ enum DriveFiles {
     }
 
     private static func index(_ urls: [URL], into parent: UUID?, catalog: DriveCatalog, replacing fileID: UUID?,
+                              resolutions: [Int: DriveCollisionResolution] = [:],
                               requireUniqueNames: Bool = false, progress: DriveProgress) async throws
         -> (catalog: DriveCatalog, selection: Set<UUID>, inputs: [Input], content: FinderBlocks) {
         var blocks = FinderBlocks()
         let result = try await scan(urls, into: parent, catalog: catalog, replacing: fileID,
+                                    resolutions: resolutions,
                                     requireUniqueNames: requireUniqueNames, progress: progress) { input, offset, key, data in
             blocks.references[key] = Reference(input: input, offset: offset, count: data.count)
         }
@@ -179,11 +194,15 @@ enum DriveFiles {
     }
 
     private static func prepareInputs(_ urls: [URL], into parent: UUID?, catalog: DriveCatalog,
-                                      replacing fileID: UUID?) throws -> (inputs: [Input], total: Int64) {
+                                      replacing fileID: UUID?,
+                                      resolutions: [Int: DriveCollisionResolution] = [:]) throws -> (inputs: [Input], total: Int64) {
         guard !urls.isEmpty else { throw DriveError.noSelection }
         _ = try catalog.folder(parent)
         var inputs: [Input] = []
-        for url in urls { try inspect(url, parent: parent, depth: 1, files: &inputs) }
+        for (index, url) in urls.enumerated() {
+            if fileID == nil, resolutions[index] == .skip { continue }
+            try inspect(url, parent: parent, depth: 1, topIndex: index, isTopLevel: true, files: &inputs)
+        }
         if let fileID {
             guard inputs.count == 1, !inputs[0].folder, let original = catalog.items[fileID],
                   !original.isFolder, !catalog.isTrashed(original) else { throw DriveError.unsupportedFile }
@@ -203,10 +222,11 @@ enum DriveFiles {
     }
 
     private static func scan(_ urls: [URL], into parent: UUID?, catalog: DriveCatalog, replacing fileID: UUID?,
+                             resolutions: [Int: DriveCollisionResolution] = [:],
                              requireUniqueNames: Bool = false, progress: DriveProgress,
                              visit: (Input, Int64, String, Data) async throws -> Void) async throws
         -> (catalog: DriveCatalog, selection: Set<UUID>, inputs: [Input]) {
-        let prepared = try prepareInputs(urls, into: parent, catalog: catalog, replacing: fileID)
+        let prepared = try prepareInputs(urls, into: parent, catalog: catalog, replacing: fileID, resolutions: resolutions)
         let inputs = prepared.inputs
         let total = prepared.total
 
@@ -214,15 +234,74 @@ enum DriveFiles {
         var result = catalog
         var selection = Set<UUID>()
         var stored = Set<String>()
-        var names: [UUID?: Set<String>] = [:]
-        names[parent] = Set(catalog.items.values.filter { $0.parent == parent && $0.trashedAt == nil }.map { DriveFormat.nameKey($0.name) })
+        var activeByParent: [UUID?: [String: UUID]] = [:]
+        for existing in catalog.items.values where existing.trashedAt == nil {
+            activeByParent[existing.parent, default: [:]][DriveFormat.nameKey(existing.name)] = existing.id
+        }
+        var mappedFolders: [UUID: UUID] = [:]
+        var skippedFolders = Set<UUID>()
         progress(0, total)
+
         for input in inputs {
             try Task.checkCancellation()
-            let name = try DriveCatalog.uniqueName(input.url.lastPathComponent, excluding: names[input.parent, default: []])
-            if requireUniqueNames && name != input.url.lastPathComponent { throw DriveError.duplicateName }
-            names[input.parent, default: []].insert(DriveFormat.nameKey(name))
-            var item = DriveItem(id: input.id, parent: input.parent, name: name, kind: input.folder ? .folder : .file, date: input.modified)
+            if !input.isTopLevel, let incomingParent = input.parent, skippedFolders.contains(incomingParent) {
+                if input.folder { skippedFolders.insert(input.id) }
+                continue
+            }
+            let effectiveParent: UUID? = if input.isTopLevel {
+                parent
+            } else if let incomingParent = input.parent {
+                mappedFolders[incomingParent] ?? incomingParent
+            } else {
+                parent
+            }
+
+            let rawName = input.url.lastPathComponent
+            let nameKey = DriveFormat.nameKey(rawName)
+            let existingID = fileID == nil ? activeByParent[effectiveParent]?[nameKey] : nil
+            let existingItem = existingID.flatMap { result.items[$0] }
+
+            var replaceTargetID = fileID
+            var chosenName = rawName
+
+            if let existingID, let existingItem {
+                if requireUniqueNames { throw DriveError.duplicateName }
+                let resolution: DriveCollisionResolution = if input.isTopLevel {
+                    resolutions[input.topIndex] ?? .keepBoth
+                } else if input.folder && existingItem.isFolder {
+                    .mergeFolders
+                } else if !input.folder && !existingItem.isFolder {
+                    .replaceAsNewVersion
+                } else {
+                    .keepBoth
+                }
+                switch resolution {
+                case .skip:
+                    if input.folder { skippedFolders.insert(input.id) }
+                    continue
+                case .mergeFolders:
+                    if input.folder && existingItem.isFolder {
+                        mappedFolders[input.id] = existingID
+                        if input.isTopLevel { selection.insert(existingID) }
+                        continue
+                    }
+                    let taken = Set(activeByParent[effectiveParent, default: [:]].keys)
+                    chosenName = try DriveCatalog.uniqueName(rawName, excluding: taken)
+                case .replaceAsNewVersion:
+                    if !input.folder && !existingItem.isFolder {
+                        replaceTargetID = existingID
+                    } else {
+                        let taken = Set(activeByParent[effectiveParent, default: [:]].keys)
+                        chosenName = try DriveCatalog.uniqueName(rawName, excluding: taken)
+                    }
+                case .keepBoth:
+                    let taken = Set(activeByParent[effectiveParent, default: [:]].keys)
+                    chosenName = try DriveCatalog.uniqueName(rawName, excluding: taken)
+                }
+            }
+
+            var item = DriveItem(id: input.id, parent: effectiveParent, name: chosenName,
+                                 kind: input.folder ? .folder : .file, date: input.modified)
             if !input.folder {
                 let file = try DiskDriveStorage.openRegularFile(input.url)
                 defer { try? file.close() }
@@ -244,16 +323,19 @@ enum DriveFiles {
                 }
                 guard try file.read(upToCount: 1)?.isEmpty != false else { throw DriveError.fileChanged }
                 try FileIdentity.check(file, against: input.identity)
-                let version = DriveVersion(date: fileID == nil ? input.modified : Date(), size: read, blocks: blocks)
-                if let fileID {
-                    try result.addVersion(version, to: fileID)
-                    selection.insert(fileID)
+                let version = DriveVersion(date: replaceTargetID == nil ? input.modified : Date(), size: read, blocks: blocks)
+                if let targetID = replaceTargetID {
+                    try result.addVersion(version, to: targetID)
+                    if input.isTopLevel || fileID != nil { selection.insert(targetID) }
                     continue
                 }
                 item.versions = [version]
+            } else {
+                mappedFolders[input.id] = item.id
             }
             try result.insert(item)
-            if item.parent == parent { selection.insert(item.id) }
+            activeByParent[effectiveParent, default: [:]][DriveFormat.nameKey(item.name)] = item.id
+            if input.isTopLevel { selection.insert(item.id) }
         }
         try recheck(inputs)
         return (result, selection, inputs)

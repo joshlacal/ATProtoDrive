@@ -138,12 +138,6 @@ struct DriveMoveTreeBuild: Sendable {
         guard !sources.isEmpty, !sources.contains(where: { resolvedIndex.isTrashed($0) }) else {
             return Self(root: nil, conflictingName: nil, selectableCount: 0)
         }
-        var names = Set<String>()
-        for source in sources {
-            guard names.insert(DriveFormat.nameKey(source.name)).inserted else {
-                return Self(root: nil, conflictingName: source.name, selectableCount: 0)
-            }
-        }
         let parents = Set(sources.map(\.parent))
         let singleLocation = parents.count == 1
 
