@@ -2043,7 +2043,7 @@ public struct BackupService: Sendable {
             }
             let spaceRef: SpaceRef
             do {
-                spaceRef = try SpaceRef(uriString: LegacySpaceURI.normalized(rawSpaceURI))
+                spaceRef = try SpaceRef(uriString: rawSpaceURI)
             } catch {
                 throw BackupError.invalidIdentifier(rawSpaceURI)
             }

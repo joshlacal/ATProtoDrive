@@ -138,11 +138,10 @@ enum TeamDriveLocalStore {
 
     nonisolated static func normalizedSpaceURI(_ uri: String) -> String {
         let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalized = LegacySpaceURI.normalized(trimmed)
-        if let ref = try? SpaceRef(uriString: normalized) {
+        if let ref = try? SpaceRef(uriString: trimmed) {
             return ref.uriString()
         }
-        return normalized
+        return trimmed
     }
 
     nonisolated static func defaultDisplayName(for ref: SpaceRef) -> String {

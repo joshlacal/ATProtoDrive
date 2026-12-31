@@ -757,11 +757,6 @@ public struct OpenSpaceDestinationView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer(minLength: 0)
-                            if ref.isLegacyConverted {
-                                Text("Legacy URI converted")
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(DriveTheme.conflictAmber)
-                            }
                         }
                         .padding(10)
                         .frame(maxWidth: 540)

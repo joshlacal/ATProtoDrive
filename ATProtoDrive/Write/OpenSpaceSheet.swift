@@ -102,11 +102,6 @@ public struct OpenSpaceSheet: View {
                                 Text("\(ref.spaceType) / \(ref.skey)")
                                     .font(.system(.caption, design: .monospaced).weight(.medium))
                                 Spacer(minLength: 0)
-                                if ref.isLegacyConverted {
-                                    Text("Legacy URI converted")
-                                        .font(.caption2.weight(.medium))
-                                        .foregroundStyle(DriveTheme.conflictAmber)
-                                }
                             }
                             Text("Authority: \(ref.authorityDID)")
                                 .font(.system(.caption2, design: .monospaced))
@@ -132,7 +127,7 @@ public struct OpenSpaceSheet: View {
                     Text("Space Reference")
                         .font(.subheadline.bold())
                 } footer: {
-                    Text("Enter the full ATProto space URI (e.g. at:space/{authorityDID}/{spaceType}/{skey}). Older at://{authorityDID}/space/… URIs are converted automatically.")
+                    Text("Enter the full ATProto space URI (e.g. at:space/{authorityDID}/{spaceType}/{skey}).")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }

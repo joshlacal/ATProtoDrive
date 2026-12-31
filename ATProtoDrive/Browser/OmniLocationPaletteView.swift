@@ -730,21 +730,11 @@ public struct OmniLocationPaletteView: View {
                         .frame(width: 20)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text("Open Space \(reference.skey)")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            if reference.isLegacyConverted {
-                                Text("Legacy URI")
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(DriveTheme.conflictAmber)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(DriveTheme.conflictAmber.opacity(0.14), in: Capsule())
-                            }
-                        }
+                        Text("Open Space \(reference.skey)")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
 
                         Text("\(reference.spaceType) · \(reference.authorityDID)")
                             .font(.system(size: 11, design: .monospaced))

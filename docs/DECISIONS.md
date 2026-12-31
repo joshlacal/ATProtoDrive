@@ -215,3 +215,13 @@ sync that was cut short could otherwise see its own half-finished work as someon
 Rejected: ordering the commits so that no step looks odd, because it can't cover a file saved again after the
 interruption. Consequence: after a failed sync the offline copy may already show other Macs' changes.
 Reversible until: the app branch is merged. Override by: changing `exchange` in `DriveReplica.swift`.
+
+## 2026-12-31 · ATProtoDrive · Retire LegacySpaceURI alpha compatibility shim
+
+Chose: delete `LegacySpaceURI` and require the canonical `at:space/{authorityDID}/{spaceType}/{skey}` URI format across Spaces, identifier resolution, Drive share links, Team Drives, Backups, and archive verification. This supersedes the temporary alpha URI conversion note in the 2026-12-16 decision entry.
+
+- Saved custom Space URIs in `UserDefaults` that fail `SpaceRef(uriString:)` (including unmigrated alpha `at://{spaceDid}/space/...` entries) are pruned on load and the cleaned list is written back.
+- Pasted alpha `at://.../space/...` URIs are rejected locally with an error message directing users to `at:space/`, without making network requests.
+- Unmigrated alpha backup manifests fail `SpaceRef(uriString:)` during archive verification rather than being rewritten, while account matching in `BackupStore` continues to match on `manifest.did` and `writerDID`.
+
+Rejected: keeping the temporary alpha rewrite shim into beta, which added silent normalization across unrelated subsystems and obscured invalid Space URIs.

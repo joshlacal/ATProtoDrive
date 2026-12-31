@@ -575,7 +575,7 @@ enum DriveArchive {
         case .publicRepository(let did) where did == manifest.did && manifest.spaceURI == nil:
             snapshot = try service.operations.verifyPublicCAR(payload, did)
         case .permissionedSpace(let uri, let did) where did == manifest.did && uri == manifest.spaceURI:
-            snapshot = try service.operations.verifySpaceArchive(payload, SpaceRef(uriString: LegacySpaceURI.normalized(uri)), did)
+            snapshot = try service.operations.verifySpaceArchive(payload, SpaceRef(uriString: uri), did)
         default:
             throw DriveError.invalidArchive
         }

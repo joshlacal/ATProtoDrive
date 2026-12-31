@@ -296,8 +296,8 @@ struct SpaceListModelTests {
     }
 
     @MainActor
-    @Test("openSpace converts a pasted alpha-form space URI to the at:space/ form")
-    func testOpenSpaceConvertsAlphaFormURI() async throws {
+    @Test("openSpace rejects alpha-form space URI with invalidURI directing to at:space/ and skips network calls")
+    func testOpenSpaceRejectsAlphaFormURI() async {
         let accountDID = "did:plc:bob_alpha_paste"
         UserDefaults.standard.removeObject(forKey: SpaceListModel.customSpacesKey(for: accountDID))
         defer {
@@ -305,25 +305,48 @@ struct SpaceListModelTests {
         }
 
         let model = SpaceListModel()
-        let item = try await model.openSpace(
-            uriString: "at://did:plc:authority123/space/space.swan.drive/shared-s1",
-            accountDID: accountDID
-        )
+        let credTracker = OpenSpaceTestTracker()
+        let listTracker = OpenSpaceTestTracker()
 
-        let expected = "at:space/did:plc:authority123/space.swan.drive/shared-s1"
-        #expect(item.ref.uriString() == expected)
-        #expect(SpaceListModel.loadCustomSpaceURIs(for: accountDID) == [expected])
+        do {
+            _ = try await model.openSpace(
+                uriString: "at://did:plc:authority123/space/space.swan.drive/shared-s1",
+                accountDID: accountDID,
+                credentialTransport: { _ in await credTracker.increment() },
+                listSpacesTransport: { _ in
+                    await listTracker.increment()
+                    return (200, nil)
+                }
+            )
+            Issue.record("Expected openSpace to reject alpha-form URI with OpenSpaceError.invalidURI")
+        } catch let error as OpenSpaceError {
+            guard case .invalidURI(let message) = error else {
+                Issue.record("Expected OpenSpaceError.invalidURI, got \(error)")
+                return
+            }
+            #expect(message.contains("at:space/"))
+        } catch {
+            Issue.record("Expected OpenSpaceError.invalidURI, got \(error)")
+        }
+
+        let credCount = await credTracker.callCount
+        let listCount = await listTracker.callCount
+        #expect(credCount == 0)
+        #expect(listCount == 0)
+        #expect(SpaceListModel.loadCustomSpaceURIs(for: accountDID).isEmpty)
     }
 
-    @Test("custom space URIs saved in the alpha form are rewritten once on load")
-    func testLoadCustomSpaceURIsMigratesAlphaForm() {
+    @Test("loadCustomSpaceURIs deduplicates at:space/ URIs and prunes unparseable alpha entries from UserDefaults")
+    func testLoadCustomSpaceURIsDeduplicatesAndPrunesAlphaForm() {
         let accountDID = "did:plc:dave_alpha_saved"
         let key = SpaceListModel.customSpacesKey(for: accountDID)
         UserDefaults.standard.set(
             [
                 "at://did:plc:auth1/space/space.swan.drive/s1",
                 "at:space/did:plc:auth1/space.swan.drive/s1",
+                "at:space/did:plc:auth1/space.swan.drive/s1",
                 "at:space/did:plc:auth2/space.swan.drive/s2",
+                "not-a-valid-space-uri",
             ],
             forKey: key
         )
@@ -332,7 +355,6 @@ struct SpaceListModelTests {
         let expected = ["at:space/did:plc:auth1/space.swan.drive/s1", "at:space/did:plc:auth2/space.swan.drive/s2"]
         #expect(SpaceListModel.loadCustomSpaceURIs(for: accountDID) == expected)
         #expect(UserDefaults.standard.stringArray(forKey: key) == expected)
-        #expect(LegacySpaceURI.fromLegacySpaceUri("at://did:plc:auth1/app.bsky.feed.post/1") == nil)
     }
 
     @MainActor

@@ -6,20 +6,17 @@ public struct SpaceURIReference: Hashable, Sendable {
     public let authorityDID: String
     public let spaceType: String
     public let skey: String
-    public let isLegacyConverted: Bool
 
     public init(
         canonicalURI: String,
         authorityDID: String,
         spaceType: String,
-        skey: String,
-        isLegacyConverted: Bool = false
+        skey: String
     ) {
         self.canonicalURI = canonicalURI
         self.authorityDID = authorityDID
         self.spaceType = spaceType
         self.skey = skey
-        self.isLegacyConverted = isLegacyConverted
     }
 }
 
@@ -60,21 +57,21 @@ public enum ATProtoIdentifierClassification {
             return nil
         }
 
-        // 1. Space URIs: canonical `at:space/...` or legacy `at://{did}/space/...`
-        if trimmed.hasPrefix("at:space") || isLegacySpaceCandidate(trimmed) {
-            let legacyConverted = LegacySpaceURI.fromLegacySpaceUri(trimmed) != nil
-            let normalized = LegacySpaceURI.normalized(trimmed)
-            if let ref = try? SpaceRef(uriString: normalized) {
+        // 1. Space URIs: require canonical `at:space/...` (flag legacy `at://{did}/space/...` as invalid)
+        if trimmed.hasPrefix("at:space") {
+            if let ref = try? SpaceRef(uriString: trimmed) {
                 return .spaceURI(
                     SpaceURIReference(
                         canonicalURI: ref.uriString(),
                         authorityDID: ref.spaceDID,
                         spaceType: ref.spaceType,
-                        skey: ref.skey,
-                        isLegacyConverted: legacyConverted
+                        skey: ref.skey
                     )
                 )
             }
+            return .invalidSpaceURI(trimmed)
+        }
+        if isLegacySpaceCandidate(trimmed) {
             return .invalidSpaceURI(trimmed)
         }
 
