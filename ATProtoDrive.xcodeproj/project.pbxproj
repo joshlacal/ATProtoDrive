@@ -80,6 +80,8 @@
 		B10000000000000000000041 /* DIDDocumentPDSResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000031 /* DIDDocumentPDSResolver.swift */; };
 		E90000000000000000000021 /* ATProtoIdentifierResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = E90000000000000000000011 /* ATProtoIdentifierResolver.swift */; };
 		E90000000000000000000022 /* OmniPaletteModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E90000000000000000000012 /* OmniPaletteModel.swift */; };
+		E90000000000000000000211 /* DriveSpaceURIRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = E90000000000000000000201 /* DriveSpaceURIRouter.swift */; };
+		E90000000000000000000212 /* DriveWorkspaceSearchIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = E90000000000000000000202 /* DriveWorkspaceSearchIndex.swift */; };
 		E90000000000000000000023 /* OmniLocationPaletteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E90000000000000000000013 /* OmniLocationPaletteView.swift */; };
 		B10000000000000000000049 /* AnonymousHTTPTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000039 /* AnonymousHTTPTransport.swift */; };
 		B1000000000000000000004A /* PublicATProtoClientPool.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000003A /* PublicATProtoClientPool.swift */; };
@@ -97,6 +99,7 @@
 		B10000000000000000000065 /* PublicRecordStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000055 /* PublicRecordStoreTests.swift */; };
 		B10000000000000000000066 /* DriveSidebarTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000056 /* DriveSidebarTests.swift */; };
 		E90000000000000000000024 /* OmniPaletteTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E90000000000000000000014 /* OmniPaletteTests.swift */; };
+		E90000000000000000000213 /* DriveSearchAndSpaceRouterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E90000000000000000000203 /* DriveSearchAndSpaceRouterTests.swift */; };
 		B10000000000000000000067 /* RecentRepositoryStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000057 /* RecentRepositoryStoreTests.swift */; };
 		B10000000000000000000068 /* PublicBrowserPresentationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000058 /* PublicBrowserPresentationTests.swift */; };
 		B10000000000000000000069 /* PublicBrowserFixtureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000059 /* PublicBrowserFixtureTests.swift */; };
@@ -472,6 +475,8 @@
 		B10000000000000000000031 /* DIDDocumentPDSResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DIDDocumentPDSResolver.swift; sourceTree = "<group>"; };
 		E90000000000000000000011 /* ATProtoIdentifierResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ATProtoIdentifierResolver.swift; sourceTree = "<group>"; };
 		E90000000000000000000012 /* OmniPaletteModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniPaletteModel.swift; sourceTree = "<group>"; };
+		E90000000000000000000201 /* DriveSpaceURIRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveSpaceURIRouter.swift; sourceTree = "<group>"; };
+		E90000000000000000000202 /* DriveWorkspaceSearchIndex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveWorkspaceSearchIndex.swift; sourceTree = "<group>"; };
 		E90000000000000000000013 /* OmniLocationPaletteView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniLocationPaletteView.swift; sourceTree = "<group>"; };
 		B10000000000000000000039 /* AnonymousHTTPTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnonymousHTTPTransport.swift; sourceTree = "<group>"; };
 		B1000000000000000000003A /* PublicATProtoClientPool.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicATProtoClientPool.swift; sourceTree = "<group>"; };
@@ -489,6 +494,7 @@
 		B10000000000000000000055 /* PublicRecordStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicRecordStoreTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000056 /* DriveSidebarTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveSidebarTests.swift; sourceTree = "<group>"; };
 		E90000000000000000000014 /* OmniPaletteTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniPaletteTests.swift; sourceTree = "<group>"; };
+		E90000000000000000000203 /* DriveSearchAndSpaceRouterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveSearchAndSpaceRouterTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000057 /* RecentRepositoryStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecentRepositoryStoreTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000058 /* PublicBrowserPresentationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicBrowserPresentationTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000059 /* PublicBrowserFixtureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicBrowserFixtureTests.swift; sourceTree = "<group>"; };
@@ -857,6 +863,7 @@
 				B10000000000000000000055 /* PublicRecordStoreTests.swift */,
 				B10000000000000000000056 /* DriveSidebarTests.swift */,
 				E90000000000000000000014 /* OmniPaletteTests.swift */,
+				E90000000000000000000203 /* DriveSearchAndSpaceRouterTests.swift */,
 				B10000000000000000000057 /* RecentRepositoryStoreTests.swift */,
 				B10000000000000000000058 /* PublicBrowserPresentationTests.swift */,
 				B10000000000000000000059 /* PublicBrowserFixtureTests.swift */,
@@ -908,6 +915,7 @@
 				B10000000000000000000016 /* SearchQuery.swift */,
 				B10000000000000000000017 /* MainWindowView.swift */,
 				E90000000000000000000012 /* OmniPaletteModel.swift */,
+				E90000000000000000000201 /* DriveSpaceURIRouter.swift */,
 				E90000000000000000000013 /* OmniLocationPaletteView.swift */,
 				B10000000000000000000018 /* DriveSidebarView.swift */,
 				B10000000000000000000019 /* ContentBrowserView.swift */,
@@ -1073,6 +1081,7 @@
 				9D5FDCCD4E106775E8DB7D9A /* DriveSample.swift */,
 				610F2DB14F96E4031EFBA089 /* DriveRecoveryView.swift */,
 				5202B631DDF752C44E99671E /* DriveLibrary.swift */,
+				E90000000000000000000202 /* DriveWorkspaceSearchIndex.swift */,
 				B721BD7729DDA947E10BA496 /* DriveItemsView.swift */,
 				FD15CEF246447BD78FAD1F5F /* DriveDialogs.swift */,
 				A78000000000000000000005 /* DriveSharedFolderSheets.swift */,
@@ -1432,6 +1441,7 @@
 				C3690EEC52095361AC7E6ECD /* DriveSample.swift in Sources */,
 				EDED6647DCB779AD0F7FC294 /* DriveRecoveryView.swift in Sources */,
 				F384A3D4282BA0C43FE25F83 /* DriveLibrary.swift in Sources */,
+				E90000000000000000000212 /* DriveWorkspaceSearchIndex.swift in Sources */,
 				649B3823650B6B4CCB900896 /* DriveItemsView.swift in Sources */,
 				D51000000000000000000003 /* DriveTheme.swift in Sources */,
 				0D62D6B90B554796545793CA /* DriveDialogs.swift in Sources */,
@@ -1504,6 +1514,7 @@
 				B10000000000000000000041 /* DIDDocumentPDSResolver.swift in Sources */,
 				E90000000000000000000021 /* ATProtoIdentifierResolver.swift in Sources */,
 				E90000000000000000000022 /* OmniPaletteModel.swift in Sources */,
+				E90000000000000000000211 /* DriveSpaceURIRouter.swift in Sources */,
 				E90000000000000000000023 /* OmniLocationPaletteView.swift in Sources */,
 				B10000000000000000000049 /* AnonymousHTTPTransport.swift in Sources */,
 				B1000000000000000000004A /* PublicATProtoClientPool.swift in Sources */,
@@ -1606,6 +1617,7 @@
 				B10000000000000000000065 /* PublicRecordStoreTests.swift in Sources */,
 				B10000000000000000000066 /* DriveSidebarTests.swift in Sources */,
 				E90000000000000000000024 /* OmniPaletteTests.swift in Sources */,
+				E90000000000000000000213 /* DriveSearchAndSpaceRouterTests.swift in Sources */,
 				B10000000000000000000067 /* RecentRepositoryStoreTests.swift in Sources */,
 				B10000000000000000000068 /* PublicBrowserPresentationTests.swift in Sources */,
 				B10000000000000000000069 /* PublicBrowserFixtureTests.swift in Sources */,

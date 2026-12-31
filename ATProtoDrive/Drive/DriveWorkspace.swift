@@ -152,6 +152,7 @@ struct DriveWorkspace: View {
     @State var compactControls = false
     @State var lastSelection: UUID?
     @State var selectionAnchor: UUID?
+    @State var crossWorkspaceSelection: String?
     @State var showTransfersPopover = false
     @State private var representedFinderURL: URL?
     @State private var setupRecoveryCode: LabyrinthRecoveryCode?
@@ -1305,14 +1306,28 @@ struct DriveWorkspace: View {
             }
             .controlSize(compactControls ? .small : .regular)
             HStack(spacing: 8) {
-                if !model.query.term.isEmpty, model.query.section == .files,
-                   let id = model.query.folder, let folder = model.catalog.items[id] {
-                    Picker("Search scope", selection: $model.query.searchInFolder) {
-                        Text("All files").tag(false)
-                        Text(compactControls ? "This folder" : folder.name).lineLimit(1).truncationMode(.middle).tag(true)
+                if !model.query.term.isEmpty, model.query.section == .files {
+                    Picker("Search scope", selection: $model.query.searchScope) {
+                        if let id = model.query.folder, let folder = model.catalog.items[id] {
+                            Text(compactControls ? "Folder" : folder.name)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .tag(DriveSearchScope.thisFolder)
+                        } else {
+                            Text("This folder").tag(DriveSearchScope.thisFolder)
+                        }
+                        Text(compactControls ? "Workspace" : "This workspace").tag(DriveSearchScope.thisWorkspace)
+                        Text(compactControls ? "All" : "All workspaces").tag(DriveSearchScope.allWorkspaces)
                     }
-                    .labelsHidden().pickerStyle(.segmented).frame(maxWidth: 240)
-                    .help("Search all files or just “\(folder.name)” and its subfolders")
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: compactControls ? 240 : 340)
+                    .help("Search this folder, this workspace, or all unlocked workspaces")
+                    .onChange(of: model.query.searchScope) { _, nextScope in
+                        if nextScope == .allWorkspaces {
+                            Task { await model.library.ensureLocalIndexLoaded() }
+                        }
+                    }
                 } else {
                     breadcrumbs
                 }
@@ -1344,6 +1359,9 @@ struct DriveWorkspace: View {
                 Menu {
                     Picker("Type", selection: $model.query.filter) {
                         ForEach(DriveFilter.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    Picker("Modified", selection: $model.query.dateRange) {
+                        ForEach(DriveDateRange.allCases) { Text($0.rawValue).tag($0) }
                     }
                     Picker("Filter", selection: $model.query.criterion) {
                         ForEach(DriveCriterion.allCases) { Text($0.rawValue).tag($0) }
@@ -1393,6 +1411,9 @@ struct DriveWorkspace: View {
                     if model.query.filter != .all {
                         filterChip(model.query.filter.rawValue) { model.query.filter = .all }
                     }
+                    if model.query.dateRange != .anyTime {
+                        filterChip(model.query.dateRange.chipTitle) { model.query.dateRange = .anyTime }
+                    }
                     if model.query.criterion != .any {
                         filterChip(model.query.criterion.rawValue) { model.query.criterion = .any }
                     }
@@ -1414,7 +1435,14 @@ struct DriveWorkspace: View {
 
     private var searchPrompt: String {
         if model.query.section != .files { return "Search \(model.query.section.rawValue)" }
-        return model.query.searchInFolder && model.query.folder != nil ? "Search this folder" : "Search all files"
+        switch model.query.searchScope {
+        case .thisFolder:
+            return model.query.folder != nil ? "Search this folder" : "Search this workspace"
+        case .thisWorkspace:
+            return "Search this workspace"
+        case .allWorkspaces:
+            return "Search all workspaces"
+        }
     }
 
     private func filterChip(_ title: String, remove: @escaping () -> Void) -> some View {

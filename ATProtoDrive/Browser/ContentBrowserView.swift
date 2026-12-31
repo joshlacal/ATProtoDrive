@@ -501,8 +501,13 @@ public struct ContentBrowserView: View {
             OpenSpaceByURISheet(
                 onOpened: { accountDID, openedSpace in
                     session.isOpenSpaceSheetPresented = false
-                    session.pendingOpenSpaceURI = openedSpace.ref.uriString()
-                    session.selectSource(.account(did: accountDID, destination: .spaces))
+                    let route = DriveSpaceURIRouter.resolve(openedSpace)
+                    DriveSpaceURIRouter.apply(route, accountDID: accountDID, to: session)
+                },
+                onInspectDiagnostics: { accountDID, openedSpace in
+                    session.isOpenSpaceSheetPresented = false
+                    let route = DriveSpaceURIRouter.resolve(openedSpace)
+                    DriveSpaceURIRouter.apply(route, accountDID: accountDID, to: session, forceDiagnostics: true)
                 },
                 onAddAccount: {
                     session.isOpenSpaceSheetPresented = false
@@ -614,6 +619,7 @@ public struct ContentBrowserView: View {
 private struct OpenSpaceByURISheet: View {
     @Environment(\.dismiss) private var dismiss
     let onOpened: (_ accountDID: String, _ space: SpaceItem) -> Void
+    let onInspectDiagnostics: (_ accountDID: String, _ space: SpaceItem) -> Void
     let onAddAccount: () -> Void
 
     var body: some View {
@@ -631,6 +637,7 @@ private struct OpenSpaceByURISheet: View {
             Divider()
             OpenSpaceDestinationView(
                 onOpened: onOpened,
+                onInspectDiagnostics: onInspectDiagnostics,
                 onAddAccount: onAddAccount
             )
         }

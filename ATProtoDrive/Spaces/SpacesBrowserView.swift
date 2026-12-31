@@ -649,6 +649,7 @@ private struct SpaceListRow: View {
 public struct OpenSpaceDestinationView: View {
     @Environment(AccountStore.self) private var accountStore
     public var onOpened: (_ accountDID: String, _ space: SpaceItem) -> Void
+    public var onInspectDiagnostics: ((_ accountDID: String, _ space: SpaceItem) -> Void)?
     public var onAddAccount: () -> Void
 
     @State private var selectedAccountDID: String = ""
@@ -659,9 +660,11 @@ public struct OpenSpaceDestinationView: View {
 
     public init(
         onOpened: @escaping (_ accountDID: String, _ space: SpaceItem) -> Void,
+        onInspectDiagnostics: ((_ accountDID: String, _ space: SpaceItem) -> Void)? = nil,
         onAddAccount: @escaping () -> Void
     ) {
         self.onOpened = onOpened
+        self.onInspectDiagnostics = onInspectDiagnostics
         self.onAddAccount = onAddAccount
     }
 
@@ -675,6 +678,10 @@ public struct OpenSpaceDestinationView: View {
     private var parsedReference: SpaceURIReference? {
         guard case .spaceURI(let ref) = ATProtoIdentifierClassification.classify(uriString) else { return nil }
         return ref
+    }
+
+    private var resolvedRoute: DriveSpaceURIRoute? {
+        parsedReference.map { DriveSpaceURIRouter.resolve($0) }
     }
 
     private var inlineURIWarning: String? {
@@ -746,12 +753,21 @@ public struct OpenSpaceDestinationView: View {
                     .frame(maxWidth: 540)
 
                     if let ref = parsedReference {
+                        let route = DriveSpaceURIRouter.resolve(ref)
                         HStack(spacing: 8) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(DriveTheme.encryptedGreen)
+                            Image(systemName: route.symbolName)
+                                .foregroundStyle(route.destination.isDriveDestination ? DriveTheme.systemAccent : DriveTheme.encryptedGreen)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("\(ref.spaceType) / \(ref.skey)")
-                                    .font(.system(.caption, design: .monospaced).weight(.medium))
+                                HStack(spacing: 6) {
+                                    Text("\(ref.spaceType) / \(ref.skey)")
+                                        .font(.system(.caption, design: .monospaced).weight(.medium))
+                                    Text(route.destinationLabel)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(DriveTheme.systemAccent)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(DriveTheme.selectionFill, in: Capsule())
+                                }
                                 Text(ref.authorityDID)
                                     .font(.system(.caption2, design: .monospaced))
                                     .foregroundStyle(.secondary)
@@ -795,8 +811,15 @@ public struct OpenSpaceDestinationView: View {
                             ProgressView()
                                 .controlSize(.small)
                         }
-                        Button("Open Space") {
-                            Task { await submit() }
+                        if resolvedRoute?.destination.isDriveDestination == true, onInspectDiagnostics != nil {
+                            Button("Inspect in Spaces Diagnostics") {
+                                Task { await submit(inspectDiagnostics: true) }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(isSubmitting || activeAccount == nil || parsedReference == nil)
+                        }
+                        Button(resolvedRoute?.actionTitle ?? "Open Space") {
+                            Task { await submit(inspectDiagnostics: false) }
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(isSubmitting || activeAccount == nil || parsedReference == nil)
@@ -816,7 +839,7 @@ public struct OpenSpaceDestinationView: View {
         .navigationTitle("Open Space by URI")
     }
 
-    private func submit() async {
+    private func submit(inspectDiagnostics: Bool = false) async {
         guard !isSubmitting, let account = activeAccount else { return }
         let trimmed = uriString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -828,7 +851,11 @@ public struct OpenSpaceDestinationView: View {
             let model = accountStore.spaceModel(for: account.id)
             let opened = try await model.openSpace(uriString: trimmed, account: account)
             uriString = ""
-            onOpened(account.id, opened)
+            if inspectDiagnostics, let onInspectDiagnostics {
+                onInspectDiagnostics(account.id, opened)
+            } else {
+                onOpened(account.id, opened)
+            }
         } catch {
             if let openError = error as? OpenSpaceError {
                 errorMessage = openError.errorDescription
