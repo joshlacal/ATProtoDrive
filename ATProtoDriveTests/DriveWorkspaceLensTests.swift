@@ -424,6 +424,159 @@ struct DriveWorkspaceLensTests {
         #expect(queryMatch.map(\.id) == [pinnedFile.id])
     }
 
+    @Test func offlineLensIndexedFolderSizesAndSubtitlePathsMatchCatalog() throws {
+        var catalog = DriveCatalog()
+        let rootFolder = try catalog.createFolder(named: "Design", parent: nil)
+        let nestedFolder = try catalog.createFolder(named: "Sketches", parent: rootFolder)
+        let trashedFolder = try catalog.createFolder(named: "Archive", parent: nil)
+
+        let rootFile = DriveItem(
+            parent: nil,
+            name: "README.md",
+            kind: .file,
+            versions: [DriveVersion(size: 400, blocks: ["r"])]
+        )
+        let nestedFile = DriveItem(
+            parent: nestedFolder,
+            name: "Wireframe.txt",
+            kind: .file,
+            versions: [DriveVersion(size: 1_200, blocks: ["a"])]
+        )
+        let zeroByteFile = DriveItem(
+            parent: nestedFolder,
+            name: "Empty.txt",
+            kind: .file,
+            versions: [DriveVersion(size: 0, blocks: [])]
+        )
+        let directChildFile = DriveItem(
+            parent: rootFolder,
+            name: "Spec.md",
+            kind: .file,
+            versions: [DriveVersion(size: 800, blocks: ["b"])]
+        )
+        let fileInTrashedFolder = DriveItem(
+            parent: trashedFolder,
+            name: "Legacy.txt",
+            kind: .file,
+            versions: [DriveVersion(size: 9_000, blocks: ["t"])]
+        )
+
+        try catalog.insert(rootFile)
+        try catalog.insert(nestedFile)
+        try catalog.insert(zeroByteFile)
+        try catalog.insert(directChildFile)
+        try catalog.insert(fileInTrashedFolder)
+        try catalog.trash([trashedFolder])
+
+        let index = DriveCatalogIndex(catalog: catalog)
+        #expect(DriveOfflineSyncLensView.folderLogicalSizes(in: index) == DriveOfflineSyncLensView.folderLogicalSizes(in: catalog))
+        #expect(DriveOfflineSyncLensView.folderLogicalSizes(in: index)[nestedFolder] == 1_200)
+        #expect(DriveOfflineSyncLensView.folderLogicalSizes(in: index)[rootFolder] == 2_000)
+        #expect(DriveOfflineSyncLensView.folderLogicalSizes(in: index)[trashedFolder] == nil)
+
+        #expect(DriveOfflineSyncRowView.subtitlePath(for: rootFile, in: index) == nil)
+        #expect(DriveOfflineSyncRowView.subtitlePath(for: directChildFile, in: index) == "Design")
+        #expect(DriveOfflineSyncRowView.subtitlePath(for: nestedFile, in: index) == "Design › Sketches")
+    }
+
+    @Test func offlineLensDerivedStateCachesAcrossFiltersPinsAndCatalogMutations() throws {
+        var catalog = DriveCatalog()
+        let rootFolder = try catalog.createFolder(named: "Design", parent: nil)
+        let nestedFolder = try catalog.createFolder(named: "Sketches", parent: rootFolder)
+        let alphaFile = DriveItem(
+            parent: nestedFolder,
+            name: "Alpha.txt",
+            kind: .file,
+            versions: [DriveVersion(size: 1_000, blocks: ["a"])]
+        )
+        let betaFile = DriveItem(
+            parent: rootFolder,
+            name: "Beta.md",
+            kind: .file,
+            versions: [DriveVersion(size: 500, blocks: ["b"])]
+        )
+        try catalog.insert(alphaFile)
+        try catalog.insert(betaFile)
+
+        let indexV1 = DriveCatalogIndex(catalog: catalog)
+        var state = DriveOfflineSyncLensView.DerivedState()
+
+        // Initial catalog sync populates sorted active items (folders first, then files), folder sizes, and counts.
+        let initialRebuilt = state.syncCatalog(
+            version: 1,
+            index: indexV1,
+            pinnedIDs: [alphaFile.id],
+            availability: .all,
+            query: ""
+        )
+        #expect(initialRebuilt)
+        #expect(state.loadedCatalogVersion == 1)
+        #expect(state.sortedActiveItems.map(\.name) == ["Design", "Sketches", "Alpha.txt", "Beta.md"])
+        #expect(state.folderSizes[nestedFolder] == 1_000)
+        #expect(state.folderSizes[rootFolder] == 1_500)
+        #expect(state.visibleItems.count == 4)
+        #expect(state.totalPinnedCount == 1)
+        #expect(state.totalCloudOnlyCount == 3)
+
+        // Calling syncCatalog with the same version does not rebuild the base list.
+        let duplicateSyncRebuilt = state.syncCatalog(
+            version: 1,
+            index: indexV1,
+            pinnedIDs: [alphaFile.id],
+            availability: .all,
+            query: ""
+        )
+        #expect(!duplicateSyncRebuilt)
+
+        // Typing a filter query reuses cached sorted items and folder sizes.
+        let queryUpdated = state.syncFilter(pinnedIDs: [alphaFile.id], availability: .all, query: "beta")
+        #expect(queryUpdated)
+        #expect(state.visibleItems.map(\.id) == [betaFile.id])
+        #expect(state.totalPinnedCount == 1)
+        #expect(state.totalCloudOnlyCount == 3)
+        #expect(state.loadedCatalogVersion == 1)
+
+        // Switching availability pills and toggling pins updates visible items and summary counts without re-sorting.
+        let pinnedIDsAfterToggle: Set<UUID> = [alphaFile.id, betaFile.id, nestedFolder]
+        let pillUpdated = state.syncFilter(pinnedIDs: pinnedIDsAfterToggle, availability: .pinned, query: "")
+        #expect(pillUpdated)
+        #expect(state.visibleItems.map(\.id) == [nestedFolder, alphaFile.id, betaFile.id])
+        #expect(state.totalPinnedCount == 3)
+        #expect(state.totalCloudOnlyCount == 1)
+
+        // Redundant syncFilter call with identical inputs is a no-op.
+        let redundantFilter = state.syncFilter(pinnedIDs: pinnedIDsAfterToggle, availability: .pinned, query: "")
+        #expect(!redundantFilter)
+
+        // Mutating the catalog while keeping item count and catalog revision identical still refreshes when catalogVersion increments.
+        try catalog.rename(betaFile.id, to: "Aardvark.md")
+        let indexV2 = DriveCatalogIndex(catalog: catalog)
+        #expect(indexV2.revision == indexV1.revision)
+        #expect(indexV2.activeItems.count == indexV1.activeItems.count)
+
+        let renameRebuilt = state.syncCatalog(
+            version: 2,
+            index: indexV2,
+            pinnedIDs: pinnedIDsAfterToggle,
+            availability: .all,
+            query: ""
+        )
+        #expect(renameRebuilt)
+        #expect(state.loadedCatalogVersion == 2)
+        #expect(state.sortedActiveItems.map(\.name) == ["Design", "Sketches", "Aardvark.md", "Alpha.txt"])
+        #expect(state.visibleItems.map(\.name) == ["Design", "Sketches", "Aardvark.md", "Alpha.txt"])
+
+        // Clearing when offline sync is disabled releases cached state and short-circuits subsequent filter calls.
+        state.clear()
+        #expect(state.loadedCatalogVersion == nil)
+        #expect(state.sortedActiveItems.isEmpty)
+        #expect(state.folderSizes.isEmpty)
+        #expect(state.visibleItems.isEmpty)
+        #expect(state.totalPinnedCount == 0)
+        #expect(state.totalCloudOnlyCount == 0)
+        #expect(!state.syncFilter(pinnedIDs: pinnedIDsAfterToggle, availability: .all, query: "a"))
+    }
+
     @MainActor @Test func finderUpdateReviewModelTracksCategoriesBreadcrumbsAndHiddenSelections() async throws {
         let folder = try DriveTestDirectory()
         defer { folder.cleanUp() }
