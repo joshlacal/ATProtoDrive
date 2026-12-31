@@ -325,13 +325,26 @@ enum DriveDomainDescriptor: Equatable, Hashable, Sendable {
     }
 
     #if canImport(FileProvider)
+    #if os(iOS)
+    static func unlockedSpace(for did: String, vault: any DriveVaultKeyStore) throws -> String {
+        let v3 = try DriveLocator.v3Space(did).uriString()
+        let current = try DriveLocator.currentSpace(did).uriString()
+        let uri = try vault.vaultState(for: v3) != nil ? v3 : current
+        guard try vault.vaultState(for: uri) == .encrypted,
+              try vault.recoveryCode(for: uri) != nil else { throw DriveError.vaultLocked }
+        return uri
+    }
+    #endif
+
     static func makeLocalDomain() -> NSFileProviderDomain {
         let domain = NSFileProviderDomain(
             identifier: NSFileProviderDomainIdentifier(rawValue: localDomainRawID),
             displayName: localDisplayName
         )
         domain.supportsSyncingTrash = true
+        #if os(macOS)
         domain.userInfo = [userInfoKindKey: "local"]
+        #endif
         return domain
     }
 
@@ -341,10 +354,12 @@ enum DriveDomainDescriptor: Equatable, Hashable, Sendable {
             displayName: displayName(forAccountHandle: handle, did: did)
         )
         domain.supportsSyncingTrash = true
+        #if os(macOS)
         domain.userInfo = [
             userInfoKindKey: "account",
             userInfoAccountDIDKey: did,
         ]
+        #endif
         return domain
     }
 
@@ -359,12 +374,14 @@ enum DriveDomainDescriptor: Equatable, Hashable, Sendable {
             displayName: Self.displayName(forTeamDrive: displayName, groupDID: groupDID)
         )
         domain.supportsSyncingTrash = true
+        #if os(macOS)
         domain.userInfo = [
             userInfoKindKey: "team",
             userInfoSpaceURIKey: spaceURI,
             userInfoGroupDIDKey: groupDID,
             userInfoAccountDIDKey: accountDID,
         ]
+        #endif
         return domain
     }
     #endif
@@ -493,6 +510,15 @@ struct DriveSharedConfigStore: Sendable {
 
     private func statusLockURL(for domainID: String) -> URL {
         DriveCrossProcessLock.domainStatusLockURL(forDomainID: domainID, root: root)
+    }
+
+    func personalAccount(for domainID: String) -> String? {
+        let enabled = loadConfig().enabledAccountDIDs
+        let matches = loadAccounts().filter {
+            $0.id.hasPrefix("did:") && enabled.contains($0.id)
+                && DriveDomainDescriptor.domainRawID(forAccountDID: $0.id) == domainID
+        }
+        return matches.count == 1 ? matches[0].id : nil
     }
 
     func loadAccounts() -> [DrivePersistedAccountRecord] {

@@ -256,9 +256,27 @@ actor DriveFileProviderEngine {
     }
 
     private func requireVaultUnlocked(for accountDID: String) async throws {
+        #if os(iOS)
+        guard !accountDID.isEmpty, DriveSharedContainer.mobileRoot != nil,
+              configStore.personalAccount(for: domainID) == accountDID
+        else {
+            thumbnailCache.clear()
+            await invalidateRemoteStorage()
+            throw NSFileProviderError(.notAuthenticated)
+        }
+        let spaceURI: String
+        do {
+            spaceURI = try DriveDomainDescriptor.unlockedSpace(for: accountDID, vault: vaultStore)
+        } catch {
+            thumbnailCache.clear()
+            await invalidateRemoteStorage()
+            throw error
+        }
+        #else
         guard let spaceURI = vaultSpaceURI(for: accountDID) else {
             return
         }
+        #endif
         do {
             try vaultStore.requireNotLocked(for: spaceURI)
         } catch {
@@ -429,7 +447,10 @@ actor DriveFileProviderEngine {
         switch backend {
         case .local(let disk):
             try await disk.commit(catalog, replacing: revision, waitForLock: .seconds(10))
-        case .cloud(_, let replica, _, _):
+        case .cloud(let did, let replica, _, _):
+            #if os(iOS)
+            try await requireVaultUnlocked(for: did)
+            #endif
             try await replica.commit(catalog, replacing: revision, waitForLock: .seconds(10))
         }
     }
@@ -675,6 +696,9 @@ actor DriveFileProviderEngine {
     // MARK: - Item Lookup
 
     func item(for identifier: NSFileProviderItemIdentifier) async throws -> ItemBox {
+        #if os(iOS)
+        if case .cloud(let did, _, _, _) = backend { try await requireVaultUnlocked(for: did) }
+        #endif
         if identifier == .rootContainer { return ItemBox(value: DriveRootFileProviderItem(displayName: displayName)) }
         if identifier == .trashContainer { return ItemBox(value: DriveTrashFileProviderItem()) }
         guard let uuid = UUID(uuidString: identifier.rawValue) else {
@@ -974,7 +998,11 @@ actor DriveFileProviderEngine {
         if let requestedVersion, !requestedVersion.contentVersion.isEmpty {
             let currentContentVersion = DriveFileProviderItem.contentVersion(for: item)
             if requestedVersion.contentVersion != currentContentVersion {
+                #if os(iOS)
+                throw NSFileProviderError(.noSuchItem)
+                #else
                 throw NSFileProviderError(.versionNoLongerAvailable)
+                #endif
             }
         }
 
@@ -997,6 +1025,9 @@ actor DriveFileProviderEngine {
             if !succeeded { try? FileManager.default.removeItem(at: tempURL) }
         }
 
+        #if os(iOS)
+        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: tempURL.path)
+        #endif
         progress.totalUnitCount = max(version.size, 1)
         progress.completedUnitCount = 0
 
@@ -1092,6 +1123,11 @@ actor DriveFileProviderEngine {
             try? await replica.remember(parts.map(\.key), of: version)
         }
 
+        #if os(iOS)
+        try Task.checkCancellation()
+        if progress.isCancelled { throw CancellationError() }
+        if case .cloud(let did, _, _, _) = backend { try await requireVaultUnlocked(for: did) }
+        #endif
         try handle.close()
         try? FileManager.default.setAttributes([.modificationDate: version.date], ofItemAtPath: tempURL.path)
         progress.completedUnitCount = progress.totalUnitCount

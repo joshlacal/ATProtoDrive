@@ -6,7 +6,6 @@
 import Foundation
 import Observation
 import Petrel
-import SwanSpaces
 
 // MARK: - ClientDIDResolver
 
@@ -217,7 +216,11 @@ public final class AccountStore {
     nonisolated public static let redirectUri = DriveOAuthConfiguration.redirectUri
     nonisolated public static let scope = DriveOAuthConfiguration.scope
     nonisolated public static let pendingLoginTTL: TimeInterval = DriveOAuthConfiguration.pendingLoginTTL
+    #if !os(iOS)
     nonisolated public static let defaultMaxConcurrentRestores = DriveBackgroundSyncRunner.defaultMaxConcurrentAccounts
+    #else
+    nonisolated public static let defaultMaxConcurrentRestores = 2
+    #endif
 
     private static let userDefaultsKey = "blue.catbird.atprotodrive.accounts"
     private let userDefaults: UserDefaults
@@ -237,7 +240,9 @@ public final class AccountStore {
     public private(set) var accounts: [Account] = []
     public private(set) var disconnectedAccounts: [DisconnectedAccount] = []
     public private(set) var oauthAttemptState: OAuthAttemptState = .idle
+    #if !os(iOS)
     public private(set) var spaceModels: [String: SpaceListModel] = [:]
+    #endif
 
     public var reconnectRequiredAccounts: [ReconnectRequiredAccount] {
         disconnectedAccounts.map { disconnected in
@@ -250,6 +255,7 @@ public final class AccountStore {
         }
     }
 
+    #if !os(iOS)
     public func spaceModel(for accountID: String) -> SpaceListModel {
         if let existing = spaceModels[accountID] {
             return existing
@@ -258,6 +264,7 @@ public final class AccountStore {
         spaceModels[accountID] = model
         return model
     }
+    #endif
 
     public var activeAccountID: String?
     public var onAccountRemoved: (@MainActor (String) async -> Void)?
@@ -337,11 +344,13 @@ public final class AccountStore {
         return await account.canUpload()
     }
 
+    #if !os(iOS)
     /// Resolves the specific owning account for a given space item.
     /// If the owning account is not present in `accounts`, returns `nil` (never falls back to another account).
     nonisolated public static func resolveDetailAccount(for space: SpaceItem, in accounts: [Account]) -> Account? {
         accounts.first(where: { $0.id == space.accountDID })
     }
+    #endif
 
 
     public var activeAccount: Account? {
@@ -1087,25 +1096,31 @@ public final class AccountStore {
         pendingLogins = pendingLogins.filter { $0.value.did != id }
         let removedSpaceURIs = spaceURIs(for: id)
         if let account = accounts.first(where: { $0.id == id }) {
+            #if !os(iOS)
             if let model = spaceModels[id] {
                 for space in model.spaces {
                     await account.credentials.invalidate(space.ref)
                 }
             }
+            #endif
             try? await account.client.logout()
         }
         recordAccountMutation(for: id)
         pendingRestoreAccounts.removeAll { $0.id == id }
         accounts.removeAll { $0.id == id }
         disconnectedAccounts.removeAll { $0.id == id }
+        #if !os(iOS)
         spaceModels.removeValue(forKey: id)
+        #endif
         if case .awaitingCallback(let targetDID, _, _, _) = oauthAttemptState, targetDID == id {
             oauthAttemptState = .idle
         }
         if activeAccountID == id {
             activeAccountID = accounts.first?.id
         }
+        #if !os(iOS)
         userDefaults.removeObject(forKey: SpaceListModel.customSpacesKey(for: id))
+        #endif
         let noRemainingAccounts = accounts.isEmpty && disconnectedAccounts.isEmpty && pendingRestoreAccounts.isEmpty
         let exclusiveSpaceURIs: Set<String>
         if noRemainingAccounts {
@@ -1168,6 +1183,7 @@ public final class AccountStore {
         if let v3PersonalRef = try? DriveLocator.v3Space(accountID) {
             uris.insert(v3PersonalRef.uriString())
         }
+        #if !os(iOS)
         if let model = spaceModels[accountID] {
             for space in model.spaces {
                 uris.insert(space.ref.uriString())
@@ -1180,6 +1196,7 @@ public final class AccountStore {
                 uris.insert(uri)
             }
         }
+        #endif
         return uris
     }
 
@@ -1354,8 +1371,10 @@ public final class AccountStore {
         }
     }
 
+    #if !os(iOS)
     func setSpaceModelForTesting(_ model: SpaceListModel, for accountID: String) {
         spaceModels[accountID] = model
     }
+    #endif
 #endif
 }
