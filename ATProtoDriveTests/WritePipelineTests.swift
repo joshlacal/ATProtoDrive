@@ -603,11 +603,9 @@ struct WritePipelineTests {
     @Test("SpaceListModel createSpace executes transport and reloads model state from empty to populated")
     func testSpaceListModelCreateSpaceReloads() async throws {
         let dummyAccount = await makeTestAccount(id: "did:plc:alice_reloads")
-        defer {
-            UserDefaults.standard.removeObject(forKey: SpaceListModel.customSpacesKey(for: dummyAccount.id))
-        }
-        UserDefaults.standard.removeObject(forKey: SpaceListModel.customSpacesKey(for: dummyAccount.id))
-        let model = SpaceListModel()
+        let isolated = IsolatedUserDefaults(prefix: "WritePipelineTests.createReloads")
+        defer { isolated.cleanUp() }
+        let model = SpaceListModel(userDefaults: isolated.defaults)
         let createdRef = try SpaceRef(uriString: "at:space/did:plc:alice_reloads/space.swan.drive/self")
         let createTracker = WriteTestCallTracker()
         let listTracker = WriteTestCallTracker()
@@ -652,11 +650,9 @@ struct WritePipelineTests {
     @Test("SpaceListModel createSpace persists URI in custom spaces so it appears even if listSpaces returns empty")
     func testSpaceListModelCreateSpacePersistsAndAppearsWhenListSpacesEmpty() async throws {
         let dummyAccount = await makeTestAccount(id: "did:plc:alice_empty_list")
-        defer {
-            UserDefaults.standard.removeObject(forKey: SpaceListModel.customSpacesKey(for: dummyAccount.id))
-        }
-        UserDefaults.standard.removeObject(forKey: SpaceListModel.customSpacesKey(for: dummyAccount.id))
-        let model = SpaceListModel()
+        let isolated = IsolatedUserDefaults(prefix: "WritePipelineTests.createEmptyList")
+        defer { isolated.cleanUp() }
+        let model = SpaceListModel(userDefaults: isolated.defaults)
         let createdRef = try SpaceRef(uriString: "at:space/\(dummyAccount.id)/space.swan.drive/new-empty-space")
 
         // listSpaces always returns empty list (as repo host holds no repos yet)

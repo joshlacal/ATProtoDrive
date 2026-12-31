@@ -743,12 +743,10 @@ struct SpaceDetailModelTests {
         let authorityDID = "did:plc:6u6rzv6fk3ga37kgs3tybgdk"
         let spaceURI = "at:space/\(authorityDID)/my.bulletin.board/self"
 
-        UserDefaults.standard.removeObject(forKey: SpaceListModel.customSpacesKey(for: accountDID))
-        defer {
-            UserDefaults.standard.removeObject(forKey: SpaceListModel.customSpacesKey(for: accountDID))
-        }
+        let isolated = IsolatedUserDefaults(prefix: "SpaceDetailModelTests.tokenRejected")
+        defer { isolated.cleanUp() }
 
-        SpaceListModel.saveCustomSpaceURIs([spaceURI], for: accountDID)
+        SpaceListModel.saveCustomSpaceURIs([spaceURI], for: accountDID, userDefaults: isolated.defaults)
 
         let client = await ATProtoClient(baseURL: URL(string: "https://bsky.social")!)
         let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client), urlSession: session)
@@ -788,7 +786,7 @@ struct SpaceDetailModelTests {
         }
 
         let spaceItem = try SpaceItem(uriString: spaceURI, accountDID: accountDID)
-        let spaceListModel = SpaceListModel()
+        let spaceListModel = SpaceListModel(userDefaults: isolated.defaults)
         await spaceListModel.load(accountDID: accountDID) { _ in (200, ComAtprotoSpaceListSpaces.Output(spaces: [])) }
 
         // Verify space exists in sidebar before load
@@ -813,7 +811,7 @@ struct SpaceDetailModelTests {
         #expect(detailModel.repos.isEmpty)
 
         // Assert persisted space state in UserDefaults SURVIVED
-        let persistedURIs = SpaceListModel.loadCustomSpaceURIs(for: accountDID)
+        let persistedURIs = SpaceListModel.loadCustomSpaceURIs(for: accountDID, userDefaults: isolated.defaults)
         #expect(persistedURIs.contains(spaceURI))
 
         // Assert sidebar entry in SpaceListModel SURVIVED
@@ -834,11 +832,9 @@ struct SpaceDetailModelTests {
         let authorityDID = "did:plc:case1deletedauthority"
         let spaceURI = "at:space/\(authorityDID)/my.bulletin.board/self"
 
-        UserDefaults.standard.removeObject(forKey: SpaceListModel.customSpacesKey(for: accountDID))
-        defer {
-            UserDefaults.standard.removeObject(forKey: SpaceListModel.customSpacesKey(for: accountDID))
-        }
-        SpaceListModel.saveCustomSpaceURIs([spaceURI], for: accountDID)
+        let isolated = IsolatedUserDefaults(prefix: "SpaceDetailModelTests.spaceDeleted")
+        defer { isolated.cleanUp() }
+        SpaceListModel.saveCustomSpaceURIs([spaceURI], for: accountDID, userDefaults: isolated.defaults)
 
         let client = await ATProtoClient(baseURL: URL(string: "https://bsky.social")!)
         let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client), urlSession: session)
@@ -893,9 +889,9 @@ struct SpaceDetailModelTests {
         #expect(message.contains("Space was deleted by owner"))
 
         // Delete space removes it from persistence
-        let spaceListModel = SpaceListModel()
+        let spaceListModel = SpaceListModel(userDefaults: isolated.defaults)
         try await spaceListModel.deleteSpace(space: spaceItem, account: account, transport: { _ in 200 })
-        let persistedURIs = SpaceListModel.loadCustomSpaceURIs(for: accountDID)
+        let persistedURIs = SpaceListModel.loadCustomSpaceURIs(for: accountDID, userDefaults: isolated.defaults)
         #expect(!persistedURIs.contains(spaceURI))
     }
 

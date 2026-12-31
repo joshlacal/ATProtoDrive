@@ -1029,7 +1029,10 @@ struct DIDDocumentPDSResolverTests {
                 pooledSession: pooled
             )
         }
-        try await Task.sleep(nanoseconds: 25_000_000)
+        let started = await waitUntil(timeout: .seconds(5)) {
+            pooled.activeTaskCount > 0
+        }
+        #expect(started)
         hangingTask.cancel()
         await #expect(throws: CancellationError.self) {
             _ = try await hangingTask.value

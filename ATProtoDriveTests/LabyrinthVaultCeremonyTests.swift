@@ -471,9 +471,8 @@ struct LabyrinthVaultCeremonyTests {
 
         let conflictBrowser = DriveBrowser(storage: v3Storage, library: cloudLibrary, account: synthAccount, queue: queue)
         await conflictBrowser.load(synchronize: true)
-        while conflictBrowser.busy != nil {
-            try await Task.sleep(for: .milliseconds(25))
-        }
+        let conflictSettled = await waitUntil(timeout: .seconds(10)) { conflictBrowser.busy == nil }
+        #expect(conflictSettled, "conflictBrowser remained busy: \(String(describing: conflictBrowser.busy))")
 
         let encryptionSheet = DriveEncryptionSheet(model: conflictBrowser)
         try await renderSnapshot(encryptionSheet, size: CGSize(width: 460, height: 590), dark: true, to: outputDir.appendingPathComponent("vault-encryption-sheet-dark.png"))
@@ -486,6 +485,7 @@ struct LabyrinthVaultCeremonyTests {
 
     @MainActor
     private func renderSnapshot<V: View>(_ rootView: V, size: CGSize, dark: Bool, to url: URL) async throws {
+        ensureAppKitInitialized()
         let appearance = try #require(NSAppearance(named: dark ? .darkAqua : .aqua))
         let hosting = NSHostingView(rootView: rootView.environment(\.colorScheme, dark ? .dark : .light))
         hosting.frame = NSRect(origin: .zero, size: size)

@@ -1309,6 +1309,7 @@ struct DriveStudioTests {
         appearance name: NSAppearance.Name,
         exportURL: URL?
     ) async throws {
+        ensureAppKitInitialized()
         let appearance = try #require(NSAppearance(named: name))
         let wrapped = rootView.frame(width: size.width, height: size.height)
         let host = NSHostingView(rootView: wrapped)

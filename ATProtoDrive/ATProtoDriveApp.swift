@@ -653,9 +653,28 @@ private struct BrowserSceneRoot: View {
     }
 }
 
-@main
+public enum ATProtoDriveEntryPoint {
+    @MainActor
+    public static func run() {
+        ATProtoDriveApp.main()
+    }
+}
+
 struct ATProtoDriveApp: App {
-    @State private var accountStore = AccountStore()
+    static func isHostedTestLaunch(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        #if DEBUG
+        return environment["ATPROTODRIVE_TEST_HOST"] == "1"
+            || environment["XCTestConfigurationFilePath"] != nil
+            || environment["XCTestSessionIdentifier"] != nil
+        #else
+        _ = environment
+        return false
+        #endif
+    }
+
+    @State private var accountStore: AccountStore
     @State private var transferQueue: TransferQueue
     @State private var backupStore: BackupStore
     @State private var driveLibrary: DriveLibrary
@@ -667,7 +686,7 @@ struct ATProtoDriveApp: App {
     private let isFixtureMode: Bool
 
     init() {
-        let isTesting = DriveSharedContainer.isTestingEnvironment()
+        let isTesting = Self.isHostedTestLaunch()
         if !isTesting {
             BlobPayloadService.sweepStalePreviewDirectories()
         }
@@ -716,6 +735,7 @@ struct ATProtoDriveApp: App {
         #endif
 
         if fixtureMode || isTesting {
+            _accountStore = State(initialValue: AccountStore(useLivePersistence: false))
             _transferQueue = State(initialValue: TransferQueue.inMemory())
             let ephemeralBackupsDir = FileManager.default.temporaryDirectory
                 .appendingPathComponent("ATProtoDrive-EphemeralBackups-\(UUID().uuidString)", isDirectory: true)
@@ -733,6 +753,7 @@ struct ATProtoDriveApp: App {
             _finderController = State(initialValue: DriveFinderController(library: sampleLibrary, isDisabled: true))
         } else {
             DriveSharedContainer.migrateLegacyLibraryIfNeeded()
+            _accountStore = State(initialValue: AccountStore())
             _transferQueue = State(initialValue: TransferQueue(restoreOnInit: false))
             _backupStore = State(initialValue: BackupStore())
             let liveLibrary = DriveLibrary()
@@ -756,7 +777,7 @@ struct ATProtoDriveApp: App {
             .environment(finderController)
             .environment(appCoordinator)
             .task {
-                let isTesting = DriveSharedContainer.isTestingEnvironment()
+                let isTesting = Self.isHostedTestLaunch()
                 if !isTesting {
                     Task.detached(priority: .utility) {
                         DriveDragExporter.cleanupStaleExports()

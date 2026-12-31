@@ -221,6 +221,7 @@ public final class AccountStore {
 
     private static let userDefaultsKey = "blue.catbird.atprotodrive.accounts"
     private let userDefaults: UserDefaults
+    private let useLivePersistence: Bool
     private let now: @Sendable () -> Date
     private let vaultStore: (any DriveVaultKeyStore)?
     private let lockRegistry: SpaceVaultLockRegistry
@@ -254,7 +255,7 @@ public final class AccountStore {
         if let existing = spaceModels[accountID] {
             return existing
         }
-        let model = SpaceListModel()
+        let model = SpaceListModel(userDefaults: userDefaults)
         spaceModels[accountID] = model
         return model
     }
@@ -363,9 +364,11 @@ public final class AccountStore {
 
     public init(
         userDefaults: UserDefaults = .standard,
+        useLivePersistence: Bool = true,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.userDefaults = userDefaults
+        self.useLivePersistence = useLivePersistence
         self.now = now
         self.vaultStore = nil
         self.lockRegistry = .shared
@@ -381,9 +384,11 @@ public final class AccountStore {
         vaultStore: (any DriveVaultKeyStore)?,
         lockRegistry: SpaceVaultLockRegistry = .shared,
         invalidateCachedStorage: @escaping @Sendable (String?) async -> Void = AccountStore.defaultInvalidateCachedStorage,
+        useLivePersistence: Bool = true,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.userDefaults = userDefaults
+        self.useLivePersistence = useLivePersistence
         self.now = now
         self.vaultStore = vaultStore
         self.lockRegistry = lockRegistry
@@ -403,9 +408,11 @@ public final class AccountStore {
         sessionLoader: SessionLoader?,
         oauthFlowStarter: OAuthFlowStarter?,
         oauthCallbackCompleter: OAuthCallbackCompleter?,
+        useLivePersistence: Bool,
         now: @escaping @Sendable () -> Date
     ) {
         self.userDefaults = userDefaults
+        self.useLivePersistence = useLivePersistence
         self.now = now
         self.vaultStore = vaultStore
         self.lockRegistry = lockRegistry
@@ -425,6 +432,7 @@ public final class AccountStore {
         sessionLoader: SessionLoader? = nil,
         oauthFlowStarter: OAuthFlowStarter? = nil,
         oauthCallbackCompleter: OAuthCallbackCompleter? = nil,
+        useLivePersistence: Bool = false,
         now: @escaping @Sendable () -> Date = { Date() }
     ) -> AccountStore {
         AccountStore(
@@ -436,6 +444,7 @@ public final class AccountStore {
             sessionLoader: sessionLoader,
             oauthFlowStarter: oauthFlowStarter,
             oauthCallbackCompleter: oauthCallbackCompleter,
+            useLivePersistence: useLivePersistence,
             now: now
         )
     }
@@ -610,7 +619,7 @@ public final class AccountStore {
     }
 
     private var sharedAccessGroup: String? {
-        guard userDefaults === UserDefaults.standard, !DriveSharedContainer.isTestingOrFixtureEnvironment() else {
+        guard userDefaults === UserDefaults.standard, useLivePersistence else {
             return nil
         }
         return DriveSharedContainer.keychainAccessGroup
@@ -920,14 +929,9 @@ public final class AccountStore {
     /// and never erased from `UserDefaults` or `DriveSharedConfigStore`.
     public func restore() async {
         if sessionLoader == nil {
-            if DriveSharedContainer.isTestingEnvironment() {
+            if !useLivePersistence || DriveSharedContainer.isFixtureEnvironment() {
                 return
             }
-            #if DEBUG
-            if ProcessInfo.processInfo.environment["ATPROTODRIVE_FIXTURE_MODE"] == "public-browser" {
-                return
-            }
-            #endif
         }
         let accessGroup = sharedAccessGroup
         let loader = sessionLoader
@@ -1154,7 +1158,7 @@ public final class AccountStore {
         if let vaultStore {
             return vaultStore
         }
-        guard userDefaults === UserDefaults.standard && !DriveSharedContainer.isTestingOrFixtureEnvironment() else {
+        guard userDefaults === UserDefaults.standard && useLivePersistence else {
             return nil
         }
         return KeychainDriveVaultKeyStore()
@@ -1203,7 +1207,7 @@ public final class AccountStore {
         if let sharedConfigStore {
             return sharedConfigStore
         }
-        if userDefaults === UserDefaults.standard && !DriveSharedContainer.isTestingOrFixtureEnvironment() {
+        if userDefaults === UserDefaults.standard && useLivePersistence {
             return DriveSharedConfigStore()
         }
         return nil

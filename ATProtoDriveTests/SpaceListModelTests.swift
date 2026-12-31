@@ -266,12 +266,10 @@ struct SpaceListModelTests {
     @Test("openSpace validates and adds valid space ref for the right account")
     func testOpenSpaceValidRefAppearsForRightAccount() async throws {
         let accountDID = "did:plc:bob_account"
-        UserDefaults.standard.removeObject(forKey: SpaceListModel.customSpacesKey(for: accountDID))
-        defer {
-            UserDefaults.standard.removeObject(forKey: SpaceListModel.customSpacesKey(for: accountDID))
-        }
+        let isolated = IsolatedUserDefaults(prefix: "SpaceListModelTests.openSpace")
+        defer { isolated.cleanUp() }
 
-        let model = SpaceListModel()
+        let model = SpaceListModel(userDefaults: isolated.defaults)
         let validURI = "at:space/did:plc:authority123/space.swan.drive/shared-s1"
         let tracker = OpenSpaceTestTracker()
 
@@ -291,7 +289,7 @@ struct SpaceListModelTests {
         #expect(item.isOwnAuthority == false)
         #expect(model.spaces.contains(where: { $0.id == item.id }))
 
-        let persisted = SpaceListModel.loadCustomSpaceURIs(for: accountDID)
+        let persisted = SpaceListModel.loadCustomSpaceURIs(for: accountDID, userDefaults: isolated.defaults)
         #expect(persisted.contains(validURI))
     }
 
@@ -299,12 +297,10 @@ struct SpaceListModelTests {
     @Test("openSpace converts a pasted alpha-form space URI to the at:space/ form")
     func testOpenSpaceConvertsAlphaFormURI() async throws {
         let accountDID = "did:plc:bob_alpha_paste"
-        UserDefaults.standard.removeObject(forKey: SpaceListModel.customSpacesKey(for: accountDID))
-        defer {
-            UserDefaults.standard.removeObject(forKey: SpaceListModel.customSpacesKey(for: accountDID))
-        }
+        let isolated = IsolatedUserDefaults(prefix: "SpaceListModelTests.alphaPaste")
+        defer { isolated.cleanUp() }
 
-        let model = SpaceListModel()
+        let model = SpaceListModel(userDefaults: isolated.defaults)
         let item = try await model.openSpace(
             uriString: "at://did:plc:authority123/space/space.swan.drive/shared-s1",
             accountDID: accountDID
@@ -312,14 +308,17 @@ struct SpaceListModelTests {
 
         let expected = "at:space/did:plc:authority123/space.swan.drive/shared-s1"
         #expect(item.ref.uriString() == expected)
-        #expect(SpaceListModel.loadCustomSpaceURIs(for: accountDID) == [expected])
+        #expect(SpaceListModel.loadCustomSpaceURIs(for: accountDID, userDefaults: isolated.defaults) == [expected])
     }
 
     @Test("custom space URIs saved in the alpha form are rewritten once on load")
     func testLoadCustomSpaceURIsMigratesAlphaForm() {
         let accountDID = "did:plc:dave_alpha_saved"
         let key = SpaceListModel.customSpacesKey(for: accountDID)
-        UserDefaults.standard.set(
+        let isolated = IsolatedUserDefaults(prefix: "SpaceListModelTests.alphaMigrate")
+        defer { isolated.cleanUp() }
+
+        isolated.defaults.set(
             [
                 "at://did:plc:auth1/space/space.swan.drive/s1",
                 "at:space/did:plc:auth1/space.swan.drive/s1",
@@ -327,11 +326,10 @@ struct SpaceListModelTests {
             ],
             forKey: key
         )
-        defer { UserDefaults.standard.removeObject(forKey: key) }
 
         let expected = ["at:space/did:plc:auth1/space.swan.drive/s1", "at:space/did:plc:auth2/space.swan.drive/s2"]
-        #expect(SpaceListModel.loadCustomSpaceURIs(for: accountDID) == expected)
-        #expect(UserDefaults.standard.stringArray(forKey: key) == expected)
+        #expect(SpaceListModel.loadCustomSpaceURIs(for: accountDID, userDefaults: isolated.defaults) == expected)
+        #expect(isolated.defaults.stringArray(forKey: key) == expected)
         #expect(LegacySpaceURI.fromLegacySpaceUri("at://did:plc:auth1/app.bsky.feed.post/1") == nil)
     }
 
@@ -339,7 +337,9 @@ struct SpaceListModelTests {
     @Test("openSpace rejects malformed ref without invoking any network transport")
     func testOpenSpaceMalformedRefRejectedWithoutNetworkCall() async {
         let accountDID = "did:plc:alice_reject"
-        let model = SpaceListModel()
+        let isolated = IsolatedUserDefaults(prefix: "SpaceListModelTests.malformed")
+        defer { isolated.cleanUp() }
+        let model = SpaceListModel(userDefaults: isolated.defaults)
         let credTracker = OpenSpaceTestTracker()
         let listTracker = OpenSpaceTestTracker()
 
@@ -381,13 +381,12 @@ struct SpaceListModelTests {
         let accountDID = "did:plc:carol_restore"
         let uri1 = "at:space/did:plc:auth1/space.swan.drive/s1"
         let uri2 = "at:space/did:plc:auth2/space.swan.drive/s2"
+        let isolated = IsolatedUserDefaults(prefix: "SpaceListModelTests.restore")
+        defer { isolated.cleanUp() }
 
-        SpaceListModel.saveCustomSpaceURIs([uri1, uri2], for: accountDID)
-        defer {
-            UserDefaults.standard.removeObject(forKey: SpaceListModel.customSpacesKey(for: accountDID))
-        }
+        SpaceListModel.saveCustomSpaceURIs([uri1, uri2], for: accountDID, userDefaults: isolated.defaults)
 
-        let model = SpaceListModel()
+        let model = SpaceListModel(userDefaults: isolated.defaults)
         await model.load(accountDID: accountDID) { _ in
             // Server reports 0 spaces in listSpaces
             let emptyOutput = ComAtprotoSpaceListSpaces.Output(cursor: nil, spaces: [])
@@ -406,13 +405,12 @@ struct SpaceListModelTests {
         let accountDID = "did:plc:dave_dedup"
         let sharedURI = "at:space/did:plc:auth1/space.swan.drive/shared"
         let sharedRef = try SpaceRef(uriString: sharedURI)
+        let isolated = IsolatedUserDefaults(prefix: "SpaceListModelTests.dedup")
+        defer { isolated.cleanUp() }
 
-        SpaceListModel.saveCustomSpaceURIs([sharedURI], for: accountDID)
-        defer {
-            UserDefaults.standard.removeObject(forKey: SpaceListModel.customSpacesKey(for: accountDID))
-        }
+        SpaceListModel.saveCustomSpaceURIs([sharedURI], for: accountDID, userDefaults: isolated.defaults)
 
-        let model = SpaceListModel()
+        let model = SpaceListModel(userDefaults: isolated.defaults)
         await model.load(accountDID: accountDID) { _ in
             // Server now reports the shared space in listSpaces
             let output = ComAtprotoSpaceListSpaces.Output(
@@ -432,13 +430,12 @@ struct SpaceListModelTests {
         let accountDID = "did:plc:eve_fetch_error"
         let uri1 = "at:space/did:plc:auth1/space.swan.drive/s1"
         let uri2 = "at:space/did:plc:auth2/space.swan.drive/s2"
+        let isolated = IsolatedUserDefaults(prefix: "SpaceListModelTests.fetchError")
+        defer { isolated.cleanUp() }
 
-        SpaceListModel.saveCustomSpaceURIs([uri1, uri2], for: accountDID)
-        defer {
-            UserDefaults.standard.removeObject(forKey: SpaceListModel.customSpacesKey(for: accountDID))
-        }
+        SpaceListModel.saveCustomSpaceURIs([uri1, uri2], for: accountDID, userDefaults: isolated.defaults)
 
-        let model = SpaceListModel()
+        let model = SpaceListModel(userDefaults: isolated.defaults)
         await model.load(accountDID: accountDID) { _ in
             // Network / XRPC failure during listSpaces
             throw ATProtoXRPCError(error: "ServerUnavailable", message: "503 Service Unavailable", statusCode: 503)

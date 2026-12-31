@@ -2,8 +2,17 @@ import AppKit
 import SwiftUI
 
 enum DriveRecoveryResources {
-    static let guide = Bundle.main.url(forResource: "ATProtoDrive guide", withExtension: "pdf")
-    static let practice = Bundle.main.url(forResource: "Practice", withExtension: DriveArchive.fileExtension)
+    static let guide = resourceURL(forResource: "ATProtoDrive guide", withExtension: "pdf")
+    static let practice = resourceURL(forResource: "Practice", withExtension: DriveArchive.fileExtension)
+
+    private static func resourceURL(forResource name: String, withExtension ext: String) -> URL? {
+        if let url = Bundle.main.url(forResource: name, withExtension: ext) {
+            return url
+        }
+        return Bundle.allBundles.lazy
+            .compactMap { $0.url(forResource: name, withExtension: ext) }
+            .first
+    }
 
     // Public synthetic data only. A copy from Finder, even with the same name,
     // always follows the ordinary recovery flow and requires an entered code.

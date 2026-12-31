@@ -860,6 +860,15 @@ final class DriveSignalObserverToken: @unchecked Sendable {
         }
     }
 
+    /// Waits until all queued observer polls and wakeup checks on the observer queue have completed.
+    func flush() async {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume()
+            }
+        }
+    }
+
     private func scheduleCheck() {
         queue.async { [weak self] in
             self?.pollNow()
@@ -975,7 +984,7 @@ struct DriveSignalLedger: Sendable {
             self.useDarwinWakeup = useDarwinWakeup
         } else {
             let isDefaultRoot = root.standardizedFileURL == DriveSharedContainer.syncStateRootURL().standardizedFileURL
-            self.useDarwinWakeup = isDefaultRoot && !DriveSharedContainer.isTestingOrFixtureEnvironment()
+            self.useDarwinWakeup = isDefaultRoot
         }
     }
 
@@ -1100,6 +1109,10 @@ actor DriveSignalCoalescer<Item: Hashable & Sendable> {
         scheduledTask?.cancel()
         scheduledTask = nil
         pending.removeAll()
+    }
+
+    var isIdle: Bool {
+        pending.isEmpty && scheduledTask == nil && !isFlushing
     }
 
     private func scheduleFlush() {

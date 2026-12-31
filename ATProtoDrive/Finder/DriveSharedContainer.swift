@@ -30,37 +30,16 @@ enum DriveSharedContainer {
         return first
     }
 
-    static func isTestingEnvironment() -> Bool {
+    static func isFixtureEnvironment() -> Bool {
         #if DEBUG
-        return isTestingEnvironment(environment: ProcessInfo.processInfo.environment)
+        return isFixtureEnvironment(environment: ProcessInfo.processInfo.environment)
         #else
         return false
         #endif
     }
 
-    static func isTestingEnvironment(environment: [String: String]) -> Bool {
+    static func isFixtureEnvironment(environment: [String: String]) -> Bool {
         #if DEBUG
-        return environment["XCTestConfigurationFilePath"] != nil
-            || environment["XCTestSessionIdentifier"] != nil
-        #else
-        _ = environment
-        return false
-        #endif
-    }
-
-    static func isTestingOrFixtureEnvironment() -> Bool {
-        #if DEBUG
-        return isTestingOrFixtureEnvironment(environment: ProcessInfo.processInfo.environment)
-        #else
-        return false
-        #endif
-    }
-
-    static func isTestingOrFixtureEnvironment(environment: [String: String]) -> Bool {
-        #if DEBUG
-        if isTestingEnvironment(environment: environment) {
-            return true
-        }
         return environment["ATPROTODRIVE_FIXTURE_MODE"] == "public-browser"
             || environment["ATPROTODRIVE_FIXTURE_MODE"] == "drive"
         #else
@@ -99,7 +78,6 @@ enum DriveSharedContainer {
     /// Migrates an existing pre-App-Group local library into the shared container once.
     /// Safe to call repeatedly: never overwrites an existing shared library.
     static func migrateLegacyLibraryIfNeeded() {
-        guard !isTestingOrFixtureEnvironment() else { return }
         let legacy = legacyLibraryRootURL().standardizedFileURL
         let shared = libraryRootURL().standardizedFileURL
         migrateLegacyLibrary(from: legacy, to: shared, lockRoot: locksRootURL())

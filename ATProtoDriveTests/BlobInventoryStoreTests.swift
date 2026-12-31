@@ -5,17 +5,6 @@ import PetrelCore
 import Testing
 @testable import ATProtoDrive
 
-actor InventoryBlobService: PublicBlobServing {
-    var pages: [String?: BlobCIDPage]
-    var failure: BrowserFailure?
-    init(_ pages: [String?: BlobCIDPage]) { self.pages = pages }
-    func setFailure(_ failure: BrowserFailure?) { self.failure = failure }
-    func listBlobs(in repository: ResolvedRepository, cursor: String?, limit: Int) async throws -> BlobCIDPage {
-        if let failure { throw failure }
-        return pages[cursor] ?? .init(cids: [])
-    }
-}
-
 private actor DeferredBlobService: PublicBlobServing {
     private var continuation: CheckedContinuation<BlobCIDPage, any Error>?
     private var startWaiter: CheckedContinuation<Void, Never>?

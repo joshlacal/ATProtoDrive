@@ -134,22 +134,41 @@ jobs:
             ${{ runner.os }}-xcode-swiftpm-${{ hashFiles('ATProtoDrive/.github/sibling-pins.json', 'ATProtoDrive/ATProtoDrive.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}-
             ${{ runner.os }}-xcode-swiftpm-
 
-      - name: Build and run offline ATProtoDriveTests
+      - name: Build and run headless ATProtoDriveUnitTests (parallel, randomized)
         working-directory: ATProtoDrive
         run: |
           set -euo pipefail
           xcodebuild -version
-          rm -rf .build/TestResults.xcresult
-          # Keep independent fixtures from starving each other's deadline-bound
-          # work. Tests still exercise concurrent readers, writers and cancellation.
+          rm -rf .build/UnitTestResults.xcresult
           xcodebuild test \
-            -parallel-testing-enabled NO \
             -project ATProtoDrive.xcodeproj \
             -scheme ATProtoDrive \
+            -testPlan ATProtoDrive \
+            -only-test-configuration UnitHeadless \
+            -only-testing:ATProtoDriveUnitTests \
             -destination 'platform=macOS' \
             -skipMacroValidation \
             -derivedDataPath .build/DerivedData \
-            -resultBundlePath .build/TestResults.xcresult \
+            -resultBundlePath .build/UnitTestResults.xcresult \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Run hosted GUI presentation tests (ATProtoDriveTests)
+        working-directory: ATProtoDrive
+        run: |
+          set -euo pipefail
+          rm -rf .build/PresentationTestResults.xcresult
+          xcodebuild test \
+            -project ATProtoDrive.xcodeproj \
+            -scheme ATProtoDrive \
+            -testPlan ATProtoDrive \
+            -only-test-configuration HostedPresentation \
+            -only-testing:ATProtoDriveTests \
+            -destination 'platform=macOS' \
+            -skipMacroValidation \
+            -derivedDataPath .build/DerivedData \
+            -resultBundlePath .build/PresentationTestResults.xcresult \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
@@ -161,7 +180,7 @@ jobs:
           cargo build --locked --release --manifest-path DriveLabyrinth/Cargo.toml --features recovery-cli --bin atd-recover
           rm -rf .build/recovery-attachments
           xcrun xcresulttool export attachments \
-            --path .build/TestResults.xcresult \
+            --path .build/UnitTestResults.xcresult \
             --output-path .build/recovery-attachments
           python3 script/test_recovery.py \
             DriveLabyrinth/target/release/atd-recover \

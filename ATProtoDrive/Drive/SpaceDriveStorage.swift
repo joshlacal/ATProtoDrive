@@ -378,13 +378,15 @@ actor SpaceVaultCache: SpaceVaultLockParticipant {
 
 private actor SpacePolicyCache {
     private let ttl: Duration
+    private let now: @Sendable () -> ContinuousClock.Instant
     private var verifiedAt: ContinuousClock.Instant?
     private var generation: UInt64 = 0
     private var inFlight: (id: UUID, task: Task<SpacePolicySummary, any Error>)?
     private var waiters: [UUID: Set<UUID>] = [:]
 
-    init(ttl: Duration) {
+    init(ttl: Duration, now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }) {
         self.ttl = ttl
+        self.now = now
     }
 
     func clear() {
@@ -414,7 +416,7 @@ private actor SpacePolicyCache {
         validate: @escaping @Sendable (SpacePolicySummary) throws -> Void
     ) async throws {
         try Task.checkCancellation()
-        if !forceRefresh, let verifiedAt, ttl > .zero, ContinuousClock.now < verifiedAt.advanced(by: ttl) {
+        if !forceRefresh, let verifiedAt, ttl > .zero, now() < verifiedAt.advanced(by: ttl) {
             return
         }
         if forceRefresh {
@@ -485,7 +487,7 @@ private actor SpacePolicyCache {
             throw error
         }
         if startedGeneration == generation {
-            verifiedAt = ContinuousClock.now
+            verifiedAt = now()
         }
     }
 }
@@ -608,8 +610,10 @@ struct SpaceDriveStorage: DriveBlockStorage {
         spaceURI: String = "",
         vaultStore: any DriveVaultKeyStore = InMemoryDriveVaultKeyStore(),
         policyCacheTTL: Duration = SpaceDriveStorage.defaultPolicyCacheTTL,
+        policyCacheClock: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
         maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
-        lockRegistry: SpaceVaultLockRegistry = .shared
+        lockRegistry: SpaceVaultLockRegistry = .shared,
+        vaultCache: SpaceVaultCache? = nil
     ) {
         self.access = access
         self.wire = wire
@@ -617,10 +621,10 @@ struct SpaceDriveStorage: DriveBlockStorage {
         self.vaultStore = vaultStore
         self.maxConcurrency = max(1, maxConcurrency)
         self.lockRegistry = lockRegistry
-        let cache = SpaceVaultCache(spaceURI: spaceURI, lockRegistry: lockRegistry)
+        let cache = vaultCache ?? SpaceVaultCache(spaceURI: spaceURI, lockRegistry: lockRegistry)
         self.vaultCache = cache
         lockRegistry.register(cache, for: spaceURI)
-        self.policyCache = SpacePolicyCache(ttl: policyCacheTTL)
+        self.policyCache = SpacePolicyCache(ttl: policyCacheTTL, now: policyCacheClock)
     }
 
     static func revisionKey(_ revision: Int) -> String {

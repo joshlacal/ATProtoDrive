@@ -3,34 +3,6 @@ import Foundation
 import Testing
 @testable import ATProtoDrive
 
-struct DriveTestDirectory {
-    let root: URL
-    var disk: DiskDriveStorage { DiskDriveStorage(root: root.appendingPathComponent("Library")) }
-
-    init() throws {
-        root = FileManager.default.temporaryDirectory.appendingPathComponent("atd-test-\(UUID().uuidString)", isDirectory: true)
-        try DiskDriveStorage.makePrivateDirectory(root)
-    }
-
-    func cleanUp() { try? FileManager.default.removeItem(at: root) }
-
-    // The private root already excludes this entire tree from backup. Setting the
-    // same resource value on each source folder can update its ctime mid-import.
-    func createInputDirectory(_ url: URL) throws {
-        try FileManager.default.createDirectory(
-            at: url, withIntermediateDirectories: true,
-            attributes: [.posixPermissions: PrivateFileStorage.directoryPermissions]
-        )
-    }
-
-    func file(_ name: String, bytes: Data) throws -> URL {
-        let url = root.appendingPathComponent(name)
-        try createInputDirectory(url.deletingLastPathComponent())
-        try bytes.write(to: url)
-        return url
-    }
-}
-
 @Suite("Drive library")
 struct DriveLibraryTests {
     @Test func folderCyclesMissingParentsAndDuplicateNamesFailAtomically() throws {
