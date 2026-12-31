@@ -1578,4 +1578,476 @@ struct DriveShareManagementTests {
         let applied = DriveRecipientAutocomplete.applying(suggestions[0], to: "carol.test, al")
         #expect(applied == "carol.test, alice.test, ")
     }
+
+    @Test("DriveShareSummaryCache caches per account and space, coalesces concurrent loads, seeds from catalog, and evicts")
+    func shareSummaryCacheCoalescingSeedingAndEviction() async throws {
+        actor LoadCounter {
+            private var counts: [String: Int] = [:]
+            private var inFlightStarted = 0
+            private var gateContinuation: CheckedContinuation<Void, Never>?
+
+            func record(_ key: String) -> Int {
+                counts[key, default: 0] += 1
+                return counts[key, default: 0]
+            }
+
+            func count(for key: String) -> Int {
+                counts[key, default: 0]
+            }
+
+            func startCoalescedLoad() async {
+                inFlightStarted += 1
+                if let continuation = gateContinuation {
+                    gateContinuation = nil
+                    continuation.resume()
+                }
+                try? await Task.sleep(for: .milliseconds(40))
+            }
+
+            func waitForCoalescedStart() async {
+                if inFlightStarted > 0 { return }
+                await withCheckedContinuation { continuation in
+                    if inFlightStarted > 0 {
+                        continuation.resume()
+                    } else {
+                        gateContinuation = continuation
+                    }
+                }
+            }
+        }
+
+        let cache = DriveShareSummaryCache()
+        let counter = LoadCounter()
+        let refA = try SpaceRef(spaceDID: Self.owner, spaceType: SpaceDriveStorage.shareType, skey: "share-a")
+        let refB = try SpaceRef(spaceDID: Self.owner, spaceType: SpaceDriveStorage.shareType, skey: "share-b")
+        let refSeeded = try SpaceRef(spaceDID: Self.owner, spaceType: SpaceDriveStorage.shareType, skey: "share-seeded")
+
+        let ownerSummary = DriveShareSummary(title: "Owner Copy", itemCount: 3, createdAt: nil)
+        let aliceSummary = DriveShareSummary(title: "Alice Copy", itemCount: 1, createdAt: nil)
+
+        // Repeated calls for the same account + space hit the cache without re-running the loader.
+        let first = try await cache.summary(for: refA, accountDID: Self.owner) {
+            _ = await counter.record("owner-a")
+            return ownerSummary
+        }
+        let second = try await cache.summary(for: refA, accountDID: Self.owner) {
+            _ = await counter.record("owner-a")
+            return ownerSummary
+        }
+        #expect(first == ownerSummary)
+        #expect(second == ownerSummary)
+        #expect(await counter.count(for: "owner-a") == 1)
+
+        // Account isolation: a different account DID for the same space URI has an independent cache slot.
+        let aliceLoaded = try await cache.summary(for: refA, accountDID: Self.alice) {
+            _ = await counter.record("alice-a")
+            return aliceSummary
+        }
+        #expect(aliceLoaded == aliceSummary)
+        #expect(await counter.count(for: "alice-a") == 1)
+        #expect(await cache.cachedSummary(for: refA, accountDID: Self.owner) == ownerSummary)
+
+        // Concurrent requests for the same (accountDID, spaceURI) coalesce into a single loader call.
+        let coalescedSummary = DriveShareSummary(title: "Coalesced", itemCount: 5, createdAt: nil)
+        async let callOne = cache.summary(for: refB, accountDID: Self.owner) {
+            _ = await counter.record("owner-b")
+            await counter.startCoalescedLoad()
+            return coalescedSummary
+        }
+        await counter.waitForCoalescedStart()
+        async let callTwo = cache.summary(for: refB, accountDID: Self.owner) {
+            _ = await counter.record("owner-b")
+            return coalescedSummary
+        }
+        let (resultOne, resultTwo) = try await (callOne, callTwo)
+        #expect(resultOne == coalescedSummary)
+        #expect(resultTwo == coalescedSummary)
+        #expect(await counter.count(for: "owner-b") == 1)
+
+        // Seeding from an already-loaded catalog populates the cache without invoking the loader.
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let saved = try await DriveFiles.text("content", named: "Report.txt", parent: nil, catalog: DriveCatalog(), storage: folder.disk)
+        let seeded = await cache.seed(catalog: saved.catalog, for: refSeeded, accountDID: Self.owner)
+        #expect(seeded.title == "Report.txt")
+        let loadedSeeded = try await cache.summary(for: refSeeded, accountDID: Self.owner) {
+            _ = await counter.record("owner-seeded")
+            return DriveShareSummary(title: "Unexpected", itemCount: 99, createdAt: nil)
+        }
+        #expect(loadedSeeded == seeded)
+        #expect(await counter.count(for: "owner-seeded") == 0)
+
+        // Targeted eviction and account-wide eviction clear entries without affecting other accounts.
+        await cache.evict(ref: refA, accountDID: Self.owner)
+        #expect(await cache.cachedSummary(for: refA, accountDID: Self.owner) == nil)
+        #expect(await cache.cachedSummary(for: refA, accountDID: Self.alice) == aliceSummary)
+
+        await cache.evictAll(for: Self.owner)
+        #expect(await cache.cachedSummary(for: refB, accountDID: Self.owner) == nil)
+        #expect(await cache.cachedSummary(for: refSeeded, accountDID: Self.owner) == nil)
+        #expect(await cache.cachedSummary(for: refA, accountDID: Self.alice) == aliceSummary)
+    }
+
+    @Test("Foreign shared reads cache PDS URLs within TTL, refresh on expiry or transport failure, and verify active account once per RPC")
+    func foreignReadPDSCacheAndSingleAccountCheck() async throws {
+        actor ForeignReadProbe {
+            var accountChecks = 0
+            var pdsLookups = 0
+            var fetchURLs: [URL] = []
+            var accountChanged = false
+            var failNextFetch = false
+            var currentPDSURL: URL
+
+            init(initialPDSURL: URL) {
+                self.currentPDSURL = initialPDSURL
+            }
+
+            func checkAccount() throws {
+                accountChecks += 1
+                if accountChanged {
+                    throw DriveError.accountChanged
+                }
+            }
+
+            func resolvePDS() -> URL {
+                pdsLookups += 1
+                return currentPDSURL
+            }
+
+            func recordFetch(url: URL) throws -> (Data, Int) {
+                fetchURLs.append(url)
+                if failNextFetch {
+                    failNextFetch = false
+                    throw URLError(.cannotConnectToHost)
+                }
+                let output = ComAtprotoSpaceListRecords.Output(records: [])
+                let data = try JSONEncoder().encode(output)
+                return (data, 200)
+            }
+
+            func setFailNextFetch(newPDSURL: URL) {
+                failNextFetch = true
+                currentPDSURL = newPDSURL
+            }
+
+            func setAccountChanged(_ changed: Bool) {
+                accountChanged = changed
+            }
+        }
+
+        let clock = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 1_700_000_000))
+        let pdsCache = DriveForeignPDSCache(
+            cacheTTL: 60,
+            maxEntries: 16,
+            now: { clock.withLock { $0 } }
+        )
+        let initialPDSURL = try #require(URL(string: "https://pds-initial.example"))
+        let probe = ForeignReadProbe(initialPDSURL: initialPDSURL)
+        let foreignRef = try SpaceRef(spaceDID: Self.alice, spaceType: SpaceDriveStorage.shareType, skey: "foreign-1")
+
+        let storage = try DriveSpaces.makeForeignReaderStorage(
+            ref: foreignRef,
+            pdsCache: pdsCache,
+            checkAccount: {
+                try await probe.checkAccount()
+            },
+            resolvePDS: { did in
+                #expect(did == Self.alice)
+                return await probe.resolvePDS()
+            },
+            fetch: { url, space, audience in
+                #expect(space == foreignRef)
+                #expect(audience == Self.alice)
+                return try await probe.recordFetch(url: url)
+            }
+        )
+
+        // Two full loads perform 4 listRecords RPCs (vault + revisions each) with 1 PDS lookup and 1 account check per RPC.
+        let catalog1 = try await storage.load()
+        let catalog2 = try await storage.load()
+        #expect(catalog1.items.isEmpty)
+        #expect(catalog2.items.isEmpty)
+        #expect(await probe.pdsLookups == 1)
+        let initialFetches = await probe.fetchURLs.count
+        #expect(initialFetches == 4)
+        #expect(await probe.accountChecks == initialFetches)
+
+        // Advancing past the TTL triggers a fresh PDS lookup on the next RPC.
+        clock.withLock { $0 = $0.addingTimeInterval(61) }
+        _ = try await storage.load()
+        #expect(await probe.pdsLookups == 2)
+        #expect(await probe.accountChecks == await probe.fetchURLs.count)
+
+        // Transport failure against a cached PDS URL invalidates the cache, re-resolves, and retries once.
+        let refreshedURL = try #require(URL(string: "https://pds-migrated.example"))
+        await probe.setFailNextFetch(newPDSURL: refreshedURL)
+        _ = try await storage.load()
+        #expect(await probe.pdsLookups == 3)
+        #expect(await probe.fetchURLs.last?.host == "pds-migrated.example")
+
+        // Account mismatch fails immediately before any PDS lookup or network fetch.
+        let lookupsBeforeMismatch = await probe.pdsLookups
+        let fetchesBeforeMismatch = await probe.fetchURLs.count
+        await probe.setAccountChanged(true)
+        await #expect(throws: DriveError.accountChanged) {
+            _ = try await storage.load()
+        }
+        #expect(await probe.pdsLookups == lookupsBeforeMismatch)
+        #expect(await probe.fetchURLs.count == fetchesBeforeMismatch)
+    }
+
+    @Test("DriveReaders.resolveDetailed executes concurrently up to bound, preserves order and issues, and propagates cancellation")
+    func resolveDetailedConcurrencyOrderingAndCancellation() async throws {
+        actor LookupTracker {
+            private var active = 0
+            private var peak = 0
+            private var started = 0
+            private var waitTarget = 0
+            private var waitContinuation: CheckedContinuation<Void, Never>?
+
+            func enter() -> Int {
+                started += 1
+                active += 1
+                peak = max(peak, active)
+                if waitTarget > 0, started >= waitTarget, let continuation = waitContinuation {
+                    waitContinuation = nil
+                    waitTarget = 0
+                    continuation.resume()
+                }
+                return started
+            }
+
+            func leave() { active -= 1 }
+            func stats() -> (peak: Int, started: Int) { (peak, started) }
+
+            func waitForStarted(_ target: Int) async {
+                if started >= target { return }
+                waitTarget = target
+                await withCheckedContinuation { continuation in
+                    if started >= target {
+                        continuation.resume()
+                    } else {
+                        waitContinuation = continuation
+                    }
+                }
+            }
+        }
+
+        let mapping: [(entered: String, handle: String, did: String)] = (0..<8).map { index in
+            let pad = String(repeating: Character(UnicodeScalar(97 + index)!), count: 24)
+            return ("@user\(index).test", "user\(index).test", "did:plc:\(pad)")
+        }
+        let didByHandle = Dictionary(uniqueKeysWithValues: mapping.map { ($0.handle, $0.did) })
+        let delayByHandle = Dictionary(uniqueKeysWithValues: mapping.enumerated().map { index, item in
+            // Earlier handles take longer so concurrent lookups complete out of order.
+            (item.handle, Duration.milliseconds(10 + (7 - index) * 8))
+        })
+
+        let tracker = LookupTracker()
+        let mixedInput = (
+            mapping.map(\.entered) + ["@dup-fast.test", Self.owner, Self.carol, "@", "missing.test"]
+        ).joined(separator: ", ")
+
+        let resolution = try await DriveReaders.resolveDetailed(
+            mixedInput,
+            owner: Self.owner,
+            existingDIDs: [Self.carol]
+        ) { handle in
+            _ = await tracker.enter()
+            do {
+                if handle == "dup-fast.test" {
+                    // Completes faster than user0.test but must still be classified as duplicate of @user0.test.
+                    try await Task.sleep(for: .milliseconds(2))
+                    await tracker.leave()
+                    return mapping[0].did
+                }
+                if handle == "missing.test" {
+                    try await Task.sleep(for: .milliseconds(5))
+                    await tracker.leave()
+                    throw URLError(.cannotFindHost)
+                }
+                try await Task.sleep(for: delayByHandle[handle] ?? .milliseconds(10))
+                await tracker.leave()
+                return didByHandle[handle] ?? ""
+            } catch {
+                await tracker.leave()
+                throw error
+            }
+        }
+
+        let stats = await tracker.stats()
+        #expect(stats.peak > 1)
+        #expect(stats.peak <= DriveBlockRunner.defaultMaxConcurrency)
+        #expect(resolution.resolved.map(\.entered) == mapping.map(\.entered))
+        #expect(resolution.resolved.map(\.did) == mapping.map(\.did))
+        #expect(resolution.issues.map(\.id) == [8, 9, 10, 11, 12])
+        #expect(resolution.issues[0].reason == .duplicate(firstEntered: "@user0.test"))
+        #expect(resolution.issues[1].reason == .ownAccount)
+        #expect(resolution.issues[2].reason == .alreadyHasAccess)
+        #expect(resolution.issues[3].reason == .invalidIdentifier)
+        if case .lookupFailed = resolution.issues[4].reason {
+            // Expected lookup failure classification.
+        } else {
+            Issue.record("Expected lookupFailed for missing.test, got \(resolution.issues[4].reason)")
+        }
+
+        // Cancellation propagates promptly and bounds started lookups.
+        let cancelTracker = LookupTracker()
+        let task = Task {
+            try await DriveReaders.resolveDetailed(mapping.map(\.entered).joined(separator: ", "), owner: Self.owner) { handle in
+                _ = await cancelTracker.enter()
+                try await Task.sleep(for: .seconds(5))
+                return didByHandle[handle] ?? ""
+            }
+        }
+        await cancelTracker.waitForStarted(2)
+        task.cancel()
+        do {
+            _ = try await task.value
+            Issue.record("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected cancellation propagation.
+        }
+        #expect(await cancelTracker.stats().started <= DriveBlockRunner.defaultMaxConcurrency)
+    }
+
+    @Test("DriveRecentContactsStore caches decoded contacts in memory and DriveRecipientAutocomplete runs domain lookups concurrently")
+    func recentContactsMemoryCacheAndParallelAutocomplete() async throws {
+        final class CountingUserDefaults: UserDefaults, @unchecked Sendable {
+            private let lock = NSLock()
+            private var readsByKey: [String: Int] = [:]
+
+            override func data(forKey defaultName: String) -> Data? {
+                lock.withLock {
+                    readsByKey[defaultName, default: 0] += 1
+                }
+                return super.data(forKey: defaultName)
+            }
+
+            func readCount(forKey key: String) -> Int {
+                lock.withLock { readsByKey[key, default: 0] }
+            }
+        }
+
+        actor OverlapGate {
+            private var active = 0
+            private var overlapped = false
+            private var waiting: CheckedContinuation<Void, Never>?
+
+            func enterAndAwaitOverlap() async {
+                active += 1
+                if active >= 2 {
+                    overlapped = true
+                    if let continuation = waiting {
+                        waiting = nil
+                        continuation.resume()
+                    }
+                    return
+                }
+                await withTaskGroup(of: Void.self) { group in
+                    group.addTask {
+                        await self.waitForPeer()
+                    }
+                    group.addTask {
+                        try? await Task.sleep(for: .milliseconds(300))
+                        await self.releaseWaiter()
+                    }
+                    await group.next()
+                    group.cancelAll()
+                }
+            }
+
+            func leave() {
+                active = max(0, active - 1)
+            }
+
+            func didOverlap() -> Bool {
+                overlapped
+            }
+
+            private func waitForPeer() async {
+                if overlapped { return }
+                await withCheckedContinuation { continuation in
+                    if overlapped {
+                        continuation.resume()
+                    } else {
+                        waiting = continuation
+                    }
+                }
+            }
+
+            private func releaseWaiter() {
+                if let continuation = waiting {
+                    waiting = nil
+                    continuation.resume()
+                }
+            }
+        }
+
+        let suiteName = "DriveShareManagementTests.cache.\(UUID().uuidString)"
+        let defaults = try #require(CountingUserDefaults(suiteName: suiteName))
+        defer {
+            DriveRecentContactsStore.invalidateCache(for: Self.owner, userDefaults: defaults)
+            DriveRecentContactsStore.invalidateCache(for: Self.alice, userDefaults: defaults)
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        let storageKey = DriveRecentContactsStore.storageKey(for: Self.owner)
+        DriveRecentContactsStore.record(
+            [DriveShareContact(did: Self.alice, handle: "alice.custom.domain", displayName: "Alice", lastUsedAt: Date())],
+            for: Self.owner,
+            userDefaults: defaults
+        )
+
+        // Clear memory cache to simulate cold start, then verify repeated matching hits memory cache only.
+        DriveRecentContactsStore.invalidateCache(for: Self.owner, userDefaults: defaults)
+        let readsBeforeColdLoad = defaults.readCount(forKey: storageKey)
+        let firstMatch = DriveRecentContactsStore.matching(query: "alice", for: Self.owner, userDefaults: defaults)
+        let secondMatch = DriveRecentContactsStore.matching(query: "alice", for: Self.owner, userDefaults: defaults)
+        let thirdMatch = DriveRecentContactsStore.matching(query: "custom", for: Self.owner, userDefaults: defaults)
+        #expect(firstMatch.map(\.did) == [Self.alice])
+        #expect(secondMatch.map(\.did) == [Self.alice])
+        #expect(thirdMatch.map(\.did) == [Self.alice])
+        #expect(defaults.readCount(forKey: storageKey) == readsBeforeColdLoad + 1)
+
+        // Recording a new contact updates the in-memory cache immediately without extra UserDefaults reads.
+        DriveRecentContactsStore.record(
+            [DriveShareContact(did: Self.bob, handle: "bob.custom.domain", displayName: "Bob", lastUsedAt: Date().addingTimeInterval(10))],
+            for: Self.owner,
+            userDefaults: defaults
+        )
+        let updatedMatches = DriveRecentContactsStore.matching(query: "custom", for: Self.owner, userDefaults: defaults)
+        #expect(updatedMatches.map(\.did) == [Self.bob, Self.alice])
+        #expect(defaults.readCount(forKey: storageKey) == readsBeforeColdLoad + 1)
+
+        // Account isolation: another account sees no contacts from Self.owner.
+        #expect(DriveRecentContactsStore.matching(query: "custom", for: Self.alice, userDefaults: defaults).isEmpty)
+
+        // Domain-like autocomplete queries run remoteSearch and resolveHandle concurrently.
+        let gate = OverlapGate()
+        let suggestions = await DriveRecipientAutocomplete.suggest(
+            for: "carol.custom.domain",
+            accountDID: Self.owner,
+            userDefaults: defaults,
+            remoteSearch: { query, _ in
+                #expect(query == "carol.custom.domain")
+                await gate.enterAndAwaitOverlap()
+                await gate.leave()
+                return [
+                    DriveRecipientSuggestion(did: Self.alice, handle: "alice.custom.domain", displayName: "Alice", source: .network)
+                ]
+            },
+            resolveHandle: { handle in
+                #expect(handle == "carol.custom.domain")
+                await gate.enterAndAwaitOverlap()
+                await gate.leave()
+                return Self.carol
+            }
+        )
+
+        #expect(await gate.didOverlap())
+        #expect(suggestions.map(\.did) == [Self.alice, Self.carol])
+        #expect(suggestions.first?.source == .network)
+        #expect(suggestions.last?.handle == "carol.custom.domain")
+    }
 }

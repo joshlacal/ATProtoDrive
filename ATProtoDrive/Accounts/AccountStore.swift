@@ -259,7 +259,13 @@ public final class AccountStore {
         return model
     }
 
-    public var activeAccountID: String?
+    public var activeAccountID: String? {
+        didSet {
+            if let previous = oldValue, previous != activeAccountID {
+                Task { await DriveShareSummaryCache.shared.evictAll(for: previous) }
+            }
+        }
+    }
     public var onAccountRemoved: (@MainActor (String) async -> Void)?
     public var onAccountAuthenticated: (@MainActor (String) async -> Void)?
 
@@ -1106,6 +1112,8 @@ public final class AccountStore {
             activeAccountID = accounts.first?.id
         }
         userDefaults.removeObject(forKey: SpaceListModel.customSpacesKey(for: id))
+        await DriveShareSummaryCache.shared.evictAll(for: id)
+        DriveRecentContactsStore.invalidateAllCaches(for: id)
         let noRemainingAccounts = accounts.isEmpty && disconnectedAccounts.isEmpty && pendingRestoreAccounts.isEmpty
         let exclusiveSpaceURIs: Set<String>
         if noRemainingAccounts {

@@ -139,6 +139,7 @@ struct DriveUnavailableView: View {
 struct DriveWorkspace: View {
     @Bindable var session: BrowserSession
     let refreshToken: Int
+    let onCatalogLoaded: (@MainActor (DriveCatalog) -> Void)?
     @State var model: DriveBrowser
     @Environment(AccountStore.self) var accounts
     @Environment(DriveFinderController.self) var finderController: DriveFinderController?
@@ -185,14 +186,18 @@ struct DriveWorkspace: View {
 
     init(session: BrowserSession, refreshToken: Int, storage: any DriveStorage,
          library: DriveLibrary, queue: TransferQueue, account: AccountStore.Account? = nil,
-         readOnly: Bool = false, teamDrive: TeamDriveMetadata? = nil) {
+         readOnly: Bool = false, teamDrive: TeamDriveMetadata? = nil,
+         onCatalogLoaded: (@MainActor (DriveCatalog) -> Void)? = nil) {
         self.init(session: session, refreshToken: refreshToken,
-                  model: DriveBrowser(storage: storage, library: library, account: account, queue: queue, readOnly: readOnly, teamDrive: teamDrive))
+                  model: DriveBrowser(storage: storage, library: library, account: account, queue: queue, readOnly: readOnly, teamDrive: teamDrive),
+                  onCatalogLoaded: onCatalogLoaded)
     }
 
-    init(session: BrowserSession, refreshToken: Int, model: DriveBrowser) {
+    init(session: BrowserSession, refreshToken: Int, model: DriveBrowser,
+         onCatalogLoaded: (@MainActor (DriveCatalog) -> Void)? = nil) {
         self.session = session
         self.refreshToken = refreshToken
+        self.onCatalogLoaded = onCatalogLoaded
         _model = State(initialValue: model)
     }
 
@@ -268,7 +273,10 @@ struct DriveWorkspace: View {
                 await runInitialLoadTask()
             }
             .onChange(of: model.loaded ? model.catalog : nil, initial: true) { _, catalog in
-                if let catalog { session.reconcileDriveFolders(in: catalog) }
+                if let catalog {
+                    session.reconcileDriveFolders(in: catalog)
+                    onCatalogLoaded?(catalog)
+                }
             }
             .onChange(of: session.path, initial: true) { previous, path in
                 handleSessionPathChange(previous: previous, path: path)

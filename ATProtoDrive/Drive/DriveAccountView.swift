@@ -16,6 +16,7 @@ struct DriveAccountView: View {
     @State private var deleting: SpaceItem?
     @State private var deletingBusy = false
     @State private var summaries: [String: DriveShareSummary] = [:]
+    @State private var lastRefreshToken: Int?
     @State private var resolvedHandles: [String: String] = [:]
     @State private var copiedSpaceURI: String?
     @State private var copiedSpaceResetToken = 0
@@ -203,18 +204,32 @@ struct DriveAccountView: View {
                         .background(DriveTheme.destructiveRed.opacity(0.08))
                         Divider()
                     }
-                    DriveWorkspace(session: session, refreshToken: refreshToken, storage: storage, library: library,
-                                   queue: queue, account: account, readOnly: true)
+                    DriveWorkspace(
+                        session: session,
+                        refreshToken: refreshToken,
+                        storage: storage,
+                        library: library,
+                        queue: queue,
+                        account: account,
+                        readOnly: true,
+                        onCatalogLoaded: { catalog in
+                            let summary = DriveShareSummary(catalog: catalog, fallbackKey: opened.skey)
+                            summaries[openedURI] = summary
+                            let accountID = account.id
+                            Task {
+                                await DriveShareSummaryCache.shared.seed(summary, for: opened, accountDID: accountID)
+                            }
+                        }
+                    )
                         .id(openedURI)
                 }
                 .task(id: openedURI) {
                     error = nil
+                    if let cached = await DriveShareSummaryCache.shared.cachedSummary(for: opened, accountDID: account.id) {
+                        summaries[openedURI] = cached
+                    }
                     if let handle = await DriveHandleResolver.shared.resolveHandle(for: opened.spaceDID) {
                         resolvedHandles[opened.spaceDID] = handle
-                    }
-                    if summaries[openedURI] == nil,
-                       let summary = try? await DriveSpaces(account: account).shareSummary(for: opened) {
-                        summaries[openedURI] = summary
                     }
                 }
             } else {
@@ -397,7 +412,21 @@ struct DriveAccountView: View {
         .padding(24)
         .background(DriveTheme.workspaceCanvas)
         .navigationTitle(owned ? "Shared by Me" : "Shared with Me")
-        .task(id: refreshToken) { await list.load(account: account) }
+        .task(id: refreshToken) {
+            let isManualRefresh = lastRefreshToken != nil && lastRefreshToken != refreshToken
+            lastRefreshToken = refreshToken
+            if isManualRefresh {
+                await DriveShareSummaryCache.shared.evictAll(for: account.id)
+                summaries.removeAll()
+            }
+            await list.load(account: account)
+            if isManualRefresh {
+                let refreshedSpaces = list.spaces.filter {
+                    $0.accountDID == account.id && $0.isOwnAuthority == owned && $0.spaceType == SpaceDriveStorage.shareType
+                }
+                await loadShareMetadata(for: refreshedSpaces)
+            }
+        }
         .task(id: "\(owned)-\(spaceSignature)") {
             await loadShareMetadata(for: sharedSpaces)
         }
@@ -413,6 +442,11 @@ struct DriveAccountView: View {
     @MainActor
     private func loadShareMetadata(for spaces: [SpaceItem]) async {
         let service = DriveSpaces(account: account)
+        let uris = spaces.map { $0.ref.uriString() }
+        let cached = await DriveShareSummaryCache.shared.cachedSummaries(for: uris, accountDID: account.id)
+        for (uri, summary) in cached {
+            summaries[uri] = summary
+        }
         let foreignDIDs = spaces.filter { !$0.isOwnAuthority }.map(\.authorityDID)
         if !foreignDIDs.isEmpty {
             let handles = await DriveHandleResolver.shared.resolveHandles(for: foreignDIDs)

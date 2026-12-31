@@ -4,6 +4,12 @@ import Petrel
 /// No public repository requests or ambient active-account fallback are used by Drive.
 struct DriveSpaces: Sendable {
     let account: AccountStore.Account
+    let pdsCache: DriveForeignPDSCache
+
+    init(account: AccountStore.Account, pdsCache: DriveForeignPDSCache = .shared) {
+        self.account = account
+        self.pdsCache = pdsCache
+    }
 
     private func checkAccount() async throws {
         try Task.checkCancellation()
@@ -44,16 +50,31 @@ struct DriveSpaces: Sendable {
 
     func resolveReadersDetailed(_ input: String, existingDIDs: Set<String> = []) async throws -> DriveReaderResolution {
         try await checkAccount()
-        return try await DriveReaders.resolveDetailed(input, owner: account.id, existingDIDs: existingDIDs) { handle in
-            try await checkAccount()
-            return try await account.client.resolveHandleToDID(handle: handle)
+        let client = account.client
+        let resolution = try await DriveReaders.resolveDetailed(input, owner: account.id, existingDIDs: existingDIDs) { handle in
+            try await client.resolveHandleToDID(handle: handle)
         }
+        try await checkAccount()
+        return resolution
     }
 
-    func shareSummary(for ref: SpaceRef) async throws -> DriveShareSummary {
-        let storage = try openShare(ref.uriString())
-        let catalog = try await storage.load()
-        return DriveShareSummary(catalog: catalog, fallbackKey: ref.skey)
+    func shareSummary(
+        for ref: SpaceRef,
+        forceRefresh: Bool = false,
+        cache: DriveShareSummaryCache = .shared
+    ) async throws -> DriveShareSummary {
+        do {
+            try await checkAccount()
+        } catch DriveError.accountChanged {
+            await cache.evictAll(for: account.id)
+            throw DriveError.accountChanged
+        }
+        let accountID = account.id
+        return try await cache.summary(for: ref, accountDID: accountID, forceRefresh: forceRefresh) {
+            let storage = try openShare(ref.uriString())
+            let catalog = try await storage.load()
+            return DriveShareSummary(catalog: catalog, fallbackKey: ref.skey)
+        }
     }
 
     func addReaders(_ readers: DriveReaders, to ref: SpaceRef) async throws -> [SpaceMemberEntry] {
@@ -73,6 +94,7 @@ struct DriveSpaces: Sendable {
             try await checkAccount()
             return try await account.client.com.atproto.space.deleteSpace(input: input)
         }
+        await DriveShareSummaryCache.shared.evict(ref: ref, accountDID: account.id)
     }
 
     /// Publish the selected current versions to an empty restricted Space,
@@ -122,9 +144,25 @@ struct DriveSpaces: Sendable {
     ) throws -> SpaceDriveStorage {
         let owned = ref.spaceDID == account.id
         guard access == .reader || owned else { throw DriveError.readOnly }
+        if !owned {
+            let client = account.client
+            let credentials = account.credentials
+            return try Self.makeForeignReaderStorage(
+                ref: ref,
+                vaultStore: vaultStore,
+                pdsCache: pdsCache,
+                checkAccount: { try await checkAccount() },
+                resolvePDS: { did in
+                    try await client.resolveDIDToPDSURL(did: did)
+                },
+                fetch: { url, space, audience in
+                    let (bytes, response) = try await credentials.get(url: url, space: space, audience: audience)
+                    return (bytes, response.statusCode)
+                }
+            )
+        }
         let policy: @Sendable () async throws -> SpacePolicySummary = {
             try await checkAccount()
-            guard owned else { throw DriveError.readOnly }
             do {
                 let (status, output) = try await account.client.com.atproto.space.getSpace(input: .init(space: ref))
                 guard (200...299).contains(status), let output, output.space == ref else { throw DriveError.wrongPolicy }
@@ -135,28 +173,20 @@ struct DriveSpaces: Sendable {
                 throw DriveError.notConfigured
             }
         }
-        let getLatestCommit: (@Sendable (ComAtprotoSpaceGetLatestCommit.Parameters) async throws -> ComAtprotoSpaceGetLatestCommit.Output)?
-        let listRepoOps: (@Sendable (ComAtprotoSpaceListRepoOps.Parameters) async throws -> ComAtprotoSpaceListRepoOps.Output)?
-        if owned {
-            getLatestCommit = { input in
-                try await checkAccount()
-                let (status, output) = try await account.client.com.atproto.space.getLatestCommit(input: input)
-                guard (200...299).contains(status), let output else { throw DriveError.unsupportedServer }
-                return output
-            }
-            listRepoOps = { input in
-                try await checkAccount()
-                let (status, output) = try await account.client.com.atproto.space.listRepoOps(input: input)
-                guard (200...299).contains(status), let output else { throw DriveError.unsupportedServer }
-                return output
-            }
-        } else {
-            getLatestCommit = nil
-            listRepoOps = nil
+        let getLatestCommit: @Sendable (ComAtprotoSpaceGetLatestCommit.Parameters) async throws -> ComAtprotoSpaceGetLatestCommit.Output = { input in
+            try await checkAccount()
+            let (status, output) = try await account.client.com.atproto.space.getLatestCommit(input: input)
+            guard (200...299).contains(status), let output else { throw DriveError.unsupportedServer }
+            return output
+        }
+        let listRepoOps: @Sendable (ComAtprotoSpaceListRepoOps.Parameters) async throws -> ComAtprotoSpaceListRepoOps.Output = { input in
+            try await checkAccount()
+            let (status, output) = try await account.client.com.atproto.space.listRepoOps(input: input)
+            guard (200...299).contains(status), let output else { throw DriveError.unsupportedServer }
+            return output
         }
         return try SpaceDriveStorage.make(ref: ref, access: access, vaultStore: vaultStore, policy: policy, list: { input in
             try await checkAccount()
-            if !owned { return try await foreignRead("listRecords", query: input.asQueryItems(), space: ref) }
             do {
                 let (status, output) = try await account.client.com.atproto.space.listRecords(input: input)
                 guard (200...299).contains(status), let output else { throw DriveError.unsupportedServer }
@@ -168,30 +198,214 @@ struct DriveSpaces: Sendable {
             }
         }, get: { input in
             try await checkAccount()
-            if !owned { return try await foreignRead("getRecord", query: input.asQueryItems(), space: ref) }
             let (status, output) = try await account.client.com.atproto.space.getRecord(input: input)
             guard (200...299).contains(status), let output else { throw DriveError.invalidBlock }
             return output
         }, create: { input in
             try await checkAccount()
-            guard access != .reader, owned else { throw DriveError.readOnly }
+            guard access != .reader else { throw DriveError.readOnly }
             let (status, output) = try await account.client.com.atproto.space.createRecord(input: input)
             guard (200...299).contains(status), let output else { throw DriveError.invalidData }
             return output
         }, getLatestCommit: getLatestCommit, listRepoOps: listRepoOps)
     }
 
+    static func makeForeignReaderStorage(
+        ref: SpaceRef,
+        vaultStore: any DriveVaultKeyStore = InMemoryDriveVaultKeyStore(),
+        pdsCache: DriveForeignPDSCache = .shared,
+        checkAccount: @escaping @Sendable () async throws -> Void,
+        resolvePDS: @escaping @Sendable (String) async throws -> URL,
+        fetch: @escaping @Sendable (URL, SpaceRef, String) async throws -> (Data, Int)
+    ) throws -> SpaceDriveStorage {
+        try SpaceDriveStorage.make(
+            ref: ref,
+            access: .reader,
+            vaultStore: vaultStore,
+            policy: {
+                try await checkAccount()
+                throw DriveError.readOnly
+            },
+            list: { input in
+                try await checkAccount()
+                return try await executeForeignRead(
+                    "listRecords",
+                    query: input.asQueryItems(),
+                    space: ref,
+                    pdsCache: pdsCache,
+                    resolvePDS: resolvePDS,
+                    fetch: fetch
+                )
+            },
+            get: { input in
+                try await checkAccount()
+                return try await executeForeignRead(
+                    "getRecord",
+                    query: input.asQueryItems(),
+                    space: ref,
+                    pdsCache: pdsCache,
+                    resolvePDS: resolvePDS,
+                    fetch: fetch
+                )
+            },
+            create: { _ in
+                try await checkAccount()
+                throw DriveError.readOnly
+            },
+            getLatestCommit: nil,
+            listRepoOps: nil
+        )
+    }
+
     /// Petrel signs Space requests and checks the response MAC on getRecord.
-    private func foreignRead<T: Decodable>(_ method: String, query: [URLQueryItem], space: SpaceRef) async throws -> T {
-        try await checkAccount()
-        let host = try await account.client.resolveDIDToPDSURL(did: space.spaceDID)
+    /// Callers must verify the active account before invoking this helper.
+    static func executeForeignRead<T: Decodable>(
+        _ method: String,
+        query: [URLQueryItem],
+        space: SpaceRef,
+        pdsCache: DriveForeignPDSCache = .shared,
+        resolvePDS: @escaping @Sendable (String) async throws -> URL,
+        fetch: @escaping @Sendable (URL, SpaceRef, String) async throws -> (Data, Int)
+    ) async throws -> T {
+        try Task.checkCancellation()
+        let (host, fromCache) = try await pdsCache.resolve(did: space.spaceDID, using: resolvePDS)
+        do {
+            let url = try foreignReadURL(host: host, method: method, query: query)
+            let (bytes, statusCode) = try await fetch(url, space, space.spaceDID)
+            guard (200...299).contains(statusCode) else { throw DriveError.unsupportedServer }
+            return try JSONDecoder().decode(T.self, from: bytes)
+        } catch let urlError as URLError where fromCache && urlError.code != .cancelled {
+            try Task.checkCancellation()
+            await pdsCache.invalidate(did: space.spaceDID)
+            let (refreshedHost, _) = try await pdsCache.resolve(did: space.spaceDID, forceRefresh: true, using: resolvePDS)
+            let url = try foreignReadURL(host: refreshedHost, method: method, query: query)
+            let (bytes, statusCode) = try await fetch(url, space, space.spaceDID)
+            guard (200...299).contains(statusCode) else { throw DriveError.unsupportedServer }
+            return try JSONDecoder().decode(T.self, from: bytes)
+        }
+    }
+
+    private static func foreignReadURL(host: URL, method: String, query: [URLQueryItem]) throws -> URL {
         let path = host.appendingPathComponent("xrpc/com.atproto.space.\(method)")
-        guard var parts = URLComponents(url: path, resolvingAgainstBaseURL: false) else { throw DriveError.unsupportedServer }
+        guard var parts = URLComponents(url: path, resolvingAgainstBaseURL: false) else {
+            throw DriveError.unsupportedServer
+        }
         parts.queryItems = query
         guard let url = parts.url else { throw DriveError.unsupportedServer }
-        let (bytes, response) = try await account.credentials.get(url: url, space: space, audience: space.spaceDID)
-        guard (200...299).contains(response.statusCode) else { throw DriveError.unsupportedServer }
-        return try JSONDecoder().decode(T.self, from: bytes)
+        return url
+    }
+}
+
+/// Actor-isolated TTL cache for foreign Space authority DID -> PDS URL resolution,
+/// coalescing concurrent lookups and supporting invalidation on transport failure.
+actor DriveForeignPDSCache {
+    static let defaultCacheTTL: TimeInterval = DIDDocumentPDSResolver.defaultCacheTTL
+    static let defaultMaxEntries: Int = DIDDocumentPDSResolver.defaultMaxCacheEntries
+    static let shared = DriveForeignPDSCache()
+
+    private struct Entry {
+        let url: URL
+        let expiresAt: Date
+        var lastAccessedSequence: UInt64
+    }
+
+    private let cacheTTL: TimeInterval
+    private let maxEntries: Int
+    private let now: @Sendable () -> Date
+    private var entries: [String: Entry] = [:]
+    private var inFlight: [String: Task<URL, Error>] = [:]
+    private var accessSequence: UInt64 = 0
+    private var generation: UInt64 = 0
+
+    init(
+        cacheTTL: TimeInterval = DriveForeignPDSCache.defaultCacheTTL,
+        maxEntries: Int = DriveForeignPDSCache.defaultMaxEntries,
+        now: @escaping @Sendable () -> Date = Date.init
+    ) {
+        self.cacheTTL = max(0, cacheTTL)
+        self.maxEntries = max(0, maxEntries)
+        self.now = now
+    }
+
+    func resolve(
+        did: String,
+        forceRefresh: Bool = false,
+        using lookup: @escaping @Sendable (String) async throws -> URL
+    ) async throws -> (url: URL, fromCache: Bool) {
+        try Task.checkCancellation()
+        if !forceRefresh, let cached = cachedURL(for: did) {
+            return (cached, true)
+        }
+        if forceRefresh {
+            generation &+= 1
+            entries.removeValue(forKey: did)
+            inFlight.removeValue(forKey: did)
+        } else if let existing = inFlight[did] {
+            try Task.checkCancellation()
+            return (try await existing.value, false)
+        }
+
+        let expectedGeneration = generation
+        let task = Task<URL, Error> {
+            try await lookup(did)
+        }
+        inFlight[did] = task
+        defer {
+            if inFlight[did] == task {
+                inFlight.removeValue(forKey: did)
+            }
+        }
+
+        let url = try await task.value
+        if generation == expectedGeneration && inFlight[did] == task {
+            store(url, for: did)
+        }
+        return (url, false)
+    }
+
+    func invalidate(did: String) {
+        generation &+= 1
+        entries.removeValue(forKey: did)
+        inFlight.removeValue(forKey: did)
+    }
+
+    func clear() {
+        generation &+= 1
+        entries.removeAll()
+        inFlight.removeAll()
+    }
+
+    private func cachedURL(for did: String) -> URL? {
+        guard var entry = entries[did] else { return nil }
+        let currentTime = now()
+        guard currentTime < entry.expiresAt else {
+            entries.removeValue(forKey: did)
+            return nil
+        }
+        accessSequence &+= 1
+        entry.lastAccessedSequence = accessSequence
+        entries[did] = entry
+        return entry.url
+    }
+
+    private func store(_ url: URL, for did: String) {
+        guard cacheTTL > 0, maxEntries > 0 else { return }
+        let currentTime = now()
+        entries = entries.filter { $0.value.expiresAt > currentTime }
+        accessSequence &+= 1
+        entries[did] = Entry(
+            url: url,
+            expiresAt: currentTime.addingTimeInterval(cacheTTL),
+            lastAccessedSequence: accessSequence
+        )
+        while entries.count > maxEntries {
+            guard let oldestKey = entries.min(by: {
+                $0.value.lastAccessedSequence < $1.value.lastAccessedSequence
+            })?.key else {
+                break
+            }
+            entries.removeValue(forKey: oldestKey)
+        }
     }
 }
 
@@ -237,6 +451,135 @@ struct DriveShareSummary: Equatable, Sendable {
             return "\(itemCountLabel) · \(createdAt.formatted(date: .abbreviated, time: .shortened))"
         }
         return itemCountLabel
+    }
+}
+
+/// Session-scoped, actor-isolated cache for `DriveShareSummary` keyed by `(accountDID, spaceURI)`.
+/// Coalesces concurrent loads and supports seeding from already-loaded catalogs and targeted eviction.
+actor DriveShareSummaryCache {
+    static let shared = DriveShareSummaryCache()
+
+    struct Key: Hashable, Sendable {
+        let accountDID: String
+        let spaceURI: String
+    }
+
+    private struct Generation: Equatable {
+        let global: UInt64
+        let key: UInt64
+    }
+
+    private var entries: [Key: DriveShareSummary] = [:]
+    private var inFlight: [Key: Task<DriveShareSummary, Error>] = [:]
+    private var keyGenerations: [Key: UInt64] = [:]
+    private var globalGeneration: UInt64 = 0
+
+    func cachedSummary(for ref: SpaceRef, accountDID: String) -> DriveShareSummary? {
+        cachedSummary(for: ref.uriString(), accountDID: accountDID)
+    }
+
+    func cachedSummary(for spaceURI: String, accountDID: String) -> DriveShareSummary? {
+        entries[Key(accountDID: accountDID, spaceURI: spaceURI)]
+    }
+
+    func cachedSummaries(for spaceURIs: [String], accountDID: String) -> [String: DriveShareSummary] {
+        var result: [String: DriveShareSummary] = [:]
+        for uri in spaceURIs {
+            if let summary = entries[Key(accountDID: accountDID, spaceURI: uri)] {
+                result[uri] = summary
+            }
+        }
+        return result
+    }
+
+    func seed(_ summary: DriveShareSummary, for ref: SpaceRef, accountDID: String) {
+        seed(summary, for: ref.uriString(), accountDID: accountDID)
+    }
+
+    func seed(_ summary: DriveShareSummary, for spaceURI: String, accountDID: String) {
+        let key = Key(accountDID: accountDID, spaceURI: spaceURI)
+        keyGenerations[key, default: 0] &+= 1
+        entries[key] = summary
+    }
+
+    @discardableResult
+    func seed(catalog: DriveCatalog, for ref: SpaceRef, accountDID: String) -> DriveShareSummary {
+        let summary = DriveShareSummary(catalog: catalog, fallbackKey: ref.skey)
+        seed(summary, for: ref, accountDID: accountDID)
+        return summary
+    }
+
+    func summary(
+        for ref: SpaceRef,
+        accountDID: String,
+        forceRefresh: Bool = false,
+        loader: @escaping @Sendable () async throws -> DriveShareSummary
+    ) async throws -> DriveShareSummary {
+        try Task.checkCancellation()
+        let key = Key(accountDID: accountDID, spaceURI: ref.uriString())
+        if !forceRefresh, let cached = entries[key] {
+            return cached
+        }
+        if forceRefresh {
+            keyGenerations[key, default: 0] &+= 1
+            entries.removeValue(forKey: key)
+            inFlight.removeValue(forKey: key)
+        } else if let existing = inFlight[key] {
+            try Task.checkCancellation()
+            return try await existing.value
+        }
+
+        let expectedGeneration = currentGeneration(for: key)
+        let task = Task<DriveShareSummary, Error> {
+            try await loader()
+        }
+        inFlight[key] = task
+        defer {
+            if inFlight[key] == task {
+                inFlight.removeValue(forKey: key)
+            }
+        }
+
+        let summary = try await task.value
+        if currentGeneration(for: key) == expectedGeneration {
+            entries[key] = summary
+        }
+        return summary
+    }
+
+    func evict(ref: SpaceRef, accountDID: String) {
+        evict(spaceURI: ref.uriString(), accountDID: accountDID)
+    }
+
+    func evict(spaceURI: String, accountDID: String) {
+        let key = Key(accountDID: accountDID, spaceURI: spaceURI)
+        keyGenerations[key, default: 0] &+= 1
+        entries.removeValue(forKey: key)
+        if let task = inFlight.removeValue(forKey: key) {
+            task.cancel()
+        }
+    }
+
+    func evictAll(for accountDID: String) {
+        globalGeneration &+= 1
+        entries = entries.filter { $0.key.accountDID != accountDID }
+        for (key, task) in inFlight where key.accountDID == accountDID {
+            task.cancel()
+            inFlight.removeValue(forKey: key)
+        }
+    }
+
+    func clear() {
+        globalGeneration &+= 1
+        entries.removeAll()
+        for task in inFlight.values {
+            task.cancel()
+        }
+        inFlight.removeAll()
+    }
+
+    private func currentGeneration(for key: Key) -> Generation {
+        Generation(global: globalGeneration, key: keyGenerations[key] ?? 0)
     }
 }
 
@@ -370,14 +713,26 @@ struct DriveReaderResolution: Equatable, Sendable {
 }
 
 extension DriveReaders {
-    /// Evaluates every recipient entry and reports specific per-entry issues
-    /// (invalid handle/DID, lookup failure, duplicate, own account, or already-granted reader)
-    /// instead of failing the entire batch with a single generic error.
+    private struct DetailedEntry: Sendable {
+        let entered: String
+        let identifier: String
+    }
+
+    private enum DetailedLookupOutcome: Sendable {
+        case invalidIdentifier
+        case lookupFailed(String)
+        case resolved(String)
+    }
+
+    /// Evaluates every recipient entry concurrently up to `maxConcurrency` and reports specific
+    /// per-entry issues (invalid handle/DID, lookup failure, duplicate, own account, or
+    /// already-granted reader) in exact input order instead of failing the entire batch.
     static func resolveDetailed(
         _ input: String,
         owner: String,
         existingDIDs: Set<String> = [],
-        using lookup: @Sendable (String) async throws -> String
+        maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
+        using lookup: @escaping @Sendable (String) async throws -> String
     ) async throws -> DriveReaderResolution {
         let names = input.split { $0 == "," || $0.isWhitespace }
         if names.isEmpty {
@@ -397,57 +752,76 @@ extension DriveReaders {
             )
         }
 
+        var entries: [DetailedEntry] = []
+        entries.reserveCapacity(names.count)
+        for rawName in names {
+            try Task.checkCancellation()
+            let entered = String(rawName)
+            let identifier = entered.hasPrefix("@") ? String(entered.dropFirst()) : entered
+            entries.append(DetailedEntry(entered: entered, identifier: identifier))
+        }
+
         var people: [Person] = []
         var issues: [DriveReaderEntryIssue] = []
         var seen: [String: String] = [:]
 
-        for (index, rawName) in names.enumerated() {
-            try Task.checkCancellation()
-            let entered = String(rawName)
-            let identifier = entered.hasPrefix("@") ? String(entered.dropFirst()) : entered
-            guard !identifier.isEmpty else {
-                issues.append(DriveReaderEntryIssue(id: index, entered: entered, reason: .invalidIdentifier))
-                continue
-            }
-
-            let did: String
-            if identifier.hasPrefix("did:") {
-                did = identifier
-            } else {
+        try await DriveBlockRunner.forEachOrdered(
+            entries,
+            maxConcurrency: maxConcurrency,
+            operation: { _, entry in
+                guard !entry.identifier.isEmpty else {
+                    return DetailedLookupOutcome.invalidIdentifier
+                }
+                if entry.identifier.hasPrefix("did:") {
+                    return .resolved(entry.identifier)
+                }
                 do {
-                    did = try await lookup(identifier)
+                    return .resolved(try await lookup(entry.identifier))
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
+                    return .lookupFailed(error.localizedDescription)
+                }
+            },
+            consume: { index, outcome in
+                let entered = entries[index].entered
+                let did: String
+                switch outcome {
+                case .invalidIdentifier:
+                    issues.append(DriveReaderEntryIssue(id: index, entered: entered, reason: .invalidIdentifier))
+                    return
+                case .lookupFailed(let detail):
                     issues.append(DriveReaderEntryIssue(
                         id: index,
                         entered: entered,
-                        reason: .lookupFailed(error.localizedDescription)
+                        reason: .lookupFailed(detail)
                     ))
-                    continue
+                    return
+                case .resolved(let resolvedDID):
+                    did = resolvedDID
                 }
-            }
 
-            guard DID.isValidDID(did) else {
-                issues.append(DriveReaderEntryIssue(id: index, entered: entered, reason: .invalidIdentifier))
-                continue
-            }
-            if did == owner {
-                issues.append(DriveReaderEntryIssue(id: index, entered: entered, reason: .ownAccount))
-                continue
-            }
-            if existingDIDs.contains(did) {
-                issues.append(DriveReaderEntryIssue(id: index, entered: entered, reason: .alreadyHasAccess))
-                continue
-            }
-            if let firstEntered = seen[did] {
-                issues.append(DriveReaderEntryIssue(id: index, entered: entered, reason: .duplicate(firstEntered: firstEntered)))
-                continue
-            }
+                guard DID.isValidDID(did) else {
+                    issues.append(DriveReaderEntryIssue(id: index, entered: entered, reason: .invalidIdentifier))
+                    return
+                }
+                if did == owner {
+                    issues.append(DriveReaderEntryIssue(id: index, entered: entered, reason: .ownAccount))
+                    return
+                }
+                if existingDIDs.contains(did) {
+                    issues.append(DriveReaderEntryIssue(id: index, entered: entered, reason: .alreadyHasAccess))
+                    return
+                }
+                if let firstEntered = seen[did] {
+                    issues.append(DriveReaderEntryIssue(id: index, entered: entered, reason: .duplicate(firstEntered: firstEntered)))
+                    return
+                }
 
-            seen[did] = entered
-            people.append(Person(entered: entered, did: did))
-        }
+                seen[did] = entered
+                people.append(Person(entered: entered, did: did))
+            }
+        )
 
         let validatedReaders: DriveReaders?
         if issues.isEmpty, !people.isEmpty {
@@ -655,17 +1029,79 @@ public struct DriveShareContact: Codable, Equatable, Hashable, Identifiable, Sen
 public enum DriveRecentContactsStore {
     public static let maxStoredContacts = 50
 
+    private final class MemoryCache: @unchecked Sendable {
+        private final class PerDefaultsCache {
+            var byAccount: [String: [DriveShareContact]] = [:]
+        }
+
+        private let lock = NSLock()
+        private let caches = NSMapTable<UserDefaults, PerDefaultsCache>(
+            keyOptions: [.weakMemory, .objectPointerPersonality],
+            valueOptions: [.strongMemory]
+        )
+
+        func contacts(for accountDID: String, userDefaults: UserDefaults) -> [DriveShareContact]? {
+            lock.withLock {
+                caches.object(forKey: userDefaults)?.byAccount[accountDID]
+            }
+        }
+
+        func store(_ contacts: [DriveShareContact], for accountDID: String, userDefaults: UserDefaults) {
+            lock.withLock {
+                let bucket: PerDefaultsCache
+                if let existing = caches.object(forKey: userDefaults) {
+                    bucket = existing
+                } else {
+                    bucket = PerDefaultsCache()
+                    caches.setObject(bucket, forKey: userDefaults)
+                }
+                bucket.byAccount[accountDID] = contacts
+            }
+        }
+
+        func invalidate(for accountDID: String, userDefaults: UserDefaults) {
+            lock.withLock {
+                caches.object(forKey: userDefaults)?.byAccount.removeValue(forKey: accountDID)
+            }
+        }
+
+        func invalidateAll(for accountDID: String) {
+            lock.withLock {
+                let enumerator = caches.objectEnumerator()
+                while let bucket = enumerator?.nextObject() as? PerDefaultsCache {
+                    bucket.byAccount.removeValue(forKey: accountDID)
+                }
+            }
+        }
+    }
+
+    private static let memoryCache = MemoryCache()
+
     public static func storageKey(for accountDID: String) -> String {
         "blue.catbird.atprotodrive.recentShareContacts.\(accountDID)"
     }
 
+    public static func invalidateCache(for accountDID: String, userDefaults: UserDefaults = .standard) {
+        memoryCache.invalidate(for: accountDID, userDefaults: userDefaults)
+    }
+
+    static func invalidateAllCaches(for accountDID: String) {
+        memoryCache.invalidateAll(for: accountDID)
+    }
+
     public static func load(for accountDID: String, userDefaults: UserDefaults = .standard) -> [DriveShareContact] {
-        guard let data = userDefaults.data(forKey: storageKey(for: accountDID)),
-              let decoded = try? JSONDecoder().decode([DriveShareContact].self, from: data)
-        else {
-            return []
+        if let cached = memoryCache.contacts(for: accountDID, userDefaults: userDefaults) {
+            return cached
         }
-        return decoded.sorted { $0.lastUsedAt > $1.lastUsedAt }
+        let sorted: [DriveShareContact]
+        if let data = userDefaults.data(forKey: storageKey(for: accountDID)),
+           let decoded = try? JSONDecoder().decode([DriveShareContact].self, from: data) {
+            sorted = decoded.sorted { $0.lastUsedAt > $1.lastUsedAt }
+        } else {
+            sorted = []
+        }
+        memoryCache.store(sorted, for: accountDID, userDefaults: userDefaults)
+        return sorted
     }
 
     public static func record(
@@ -693,6 +1129,7 @@ public enum DriveRecentContactsStore {
         if let encoded = try? JSONEncoder().encode(sorted) {
             userDefaults.set(encoded, forKey: storageKey(for: accountDID))
         }
+        memoryCache.store(sorted, for: accountDID, userDefaults: userDefaults)
     }
 
     static func record(
@@ -890,7 +1327,7 @@ public enum DriveRecipientAutocomplete {
         excludedDIDs: Set<String> = [],
         limit: Int = 8,
         userDefaults: UserDefaults = .standard,
-        remoteSearch: RemoteSearch = searchATProtoTypeahead,
+        remoteSearch: @escaping RemoteSearch = searchATProtoTypeahead,
         resolveHandle: (@Sendable (String) async throws -> String)? = nil
     ) async -> [DriveRecipientSuggestion] {
         let (query, committed) = activeQuery(in: input)
@@ -914,28 +1351,33 @@ public enum DriveRecipientAutocomplete {
             )
         }
 
+        guard !Task.isCancelled else { return [] }
+
         var remote: [DriveRecipientSuggestion] = []
-        if !Task.isCancelled {
+        if query.contains("."), !query.hasPrefix("did:"), let resolveHandle {
+            async let searchResults = remoteSearch(query, limit)
+            async let directDID = resolveHandle(query)
+
+            let found = (try? await searchResults) ?? []
+            let resolvedDID = try? await directDID
+            guard !Task.isCancelled else { return [] }
+
+            remote.append(contentsOf: found)
+            if let resolvedDID,
+               DID.isValidDID(resolvedDID),
+               !remote.contains(where: { $0.handle?.lowercased() == query.lowercased() }) {
+                remote.append(DriveRecipientSuggestion(
+                    did: resolvedDID,
+                    handle: query,
+                    displayName: nil,
+                    source: .network
+                ))
+            }
+        } else {
             if let found = try? await remoteSearch(query, limit) {
                 remote.append(contentsOf: found)
             }
-        }
-
-        // If the query looks like a full domain handle and wasn't returned by typeahead,
-        // offer a direct handle resolution suggestion.
-        if !Task.isCancelled,
-           query.contains("."),
-           !query.hasPrefix("did:"),
-           !remote.contains(where: { $0.handle?.lowercased() == query.lowercased() }),
-           let resolveHandle,
-           let resolvedDID = try? await resolveHandle(query),
-           DID.isValidDID(resolvedDID) {
-            remote.append(DriveRecipientSuggestion(
-                did: resolvedDID,
-                handle: query,
-                displayName: nil,
-                source: .network
-            ))
+            guard !Task.isCancelled else { return [] }
         }
 
         return mergeSuggestions(
