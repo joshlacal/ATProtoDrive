@@ -15,11 +15,97 @@ import SwiftUI
 @MainActor
 @Observable
 final class DriveAppCoordinator {
+    static weak var sharedActiveCoordinator: DriveAppCoordinator?
+
+    private struct RegisteredWindow {
+        let id: UUID
+        weak var session: BrowserSession?
+        weak var window: NSWindow?
+    }
+
     var selectedSettingsTab: DriveSettingsTab = .general
     var highlightedSettingsAccountDID: String?
     var pendingDeepLink: DriveDeepLinkRoute?
     private(set) var deepLinkToken = 0
     var hasCompletedInitialRestore = false
+    @ObservationIgnored private var registeredWindows: [UUID: RegisteredWindow] = [:]
+    @ObservationIgnored private var windowRegistrationOrder: [UUID] = []
+    @ObservationIgnored private var isProcessingTermination = false
+
+    func registerWindow(id: UUID, session: BrowserSession, window: NSWindow?) {
+        if registeredWindows[id] == nil {
+            windowRegistrationOrder.append(id)
+        }
+        registeredWindows[id] = RegisteredWindow(id: id, session: session, window: window)
+    }
+
+    func unregisterWindow(id: UUID) {
+        registeredWindows.removeValue(forKey: id)
+        windowRegistrationOrder.removeAll { $0 == id }
+    }
+
+    func dirtyWindowEntries() -> [(id: UUID, session: BrowserSession, window: NSWindow?)] {
+        var liveOrder: [UUID] = []
+        var entries: [(id: UUID, session: BrowserSession, window: NSWindow?)] = []
+        for id in windowRegistrationOrder {
+            guard let entry = registeredWindows[id], let session = entry.session else {
+                registeredWindows.removeValue(forKey: id)
+                continue
+            }
+            liveOrder.append(id)
+            if session.unsavedStudioDraftDescriptor() != nil {
+                entries.append((id: id, session: session, window: entry.window))
+            }
+        }
+        windowRegistrationOrder = liveOrder
+        return entries
+    }
+
+    func handleApplicationShouldTerminate(
+        prompt: BrowserSession.UnsavedEditsPromptHandler? = nil,
+        reply: @escaping @MainActor (Bool) -> Void
+    ) -> NSApplication.TerminateReply {
+        if DriveSharedContainer.isTestingEnvironment() && prompt == nil {
+            return .terminateNow
+        }
+        if isProcessingTermination {
+            return .terminateLater
+        }
+        let dirtyEntries = dirtyWindowEntries()
+        guard !dirtyEntries.isEmpty else {
+            return .terminateNow
+        }
+        isProcessingTermination = true
+        Task { @MainActor [weak self] in
+            guard let self else {
+                reply(false)
+                return
+            }
+            defer { self.isProcessingTermination = false }
+            for entry in dirtyEntries {
+                guard entry.session.unsavedStudioDraftDescriptor() != nil else {
+                    continue
+                }
+                if let window = entry.window {
+                    if window.isMiniaturized {
+                        window.deminiaturize(nil)
+                    }
+                    window.makeKeyAndOrderFront(nil)
+                }
+                let outcome = await entry.session.requestUnsavedEditsDecision(
+                    reason: .terminateApplication,
+                    window: entry.window,
+                    prompt: prompt
+                )
+                if outcome == .cancelled {
+                    reply(false)
+                    return
+                }
+            }
+            reply(true)
+        }
+        return .terminateLater
+    }
 
     func dispatch(_ route: DriveDeepLinkRoute) {
         pendingDeepLink = route
@@ -653,20 +739,37 @@ private struct BrowserSceneRoot: View {
     }
 }
 
+@MainActor
+final class ATProtoDriveAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let coordinator = DriveAppCoordinator.sharedActiveCoordinator else {
+            return .terminateNow
+        }
+        return coordinator.handleApplicationShouldTerminate { shouldTerminate in
+            sender.reply(toApplicationShouldTerminate: shouldTerminate)
+        }
+    }
+}
+
 @main
 struct ATProtoDriveApp: App {
+    @NSApplicationDelegateAdaptor(ATProtoDriveAppDelegate.self) private var appDelegate
     @State private var accountStore = AccountStore()
     @State private var transferQueue: TransferQueue
     @State private var backupStore: BackupStore
     @State private var driveLibrary: DriveLibrary
     @State private var finderController: DriveFinderController
-    @State private var appCoordinator = DriveAppCoordinator()
+    @State private var appCoordinator: DriveAppCoordinator
     private let publicRepositoryService: any PublicRepositoryServing
     private let publicBlobService: any PublicBlobServing
     private let recentRepositoryStore: RecentRepositoryStore
     private let isFixtureMode: Bool
 
     init() {
+        let coordinator = DriveAppCoordinator()
+        DriveAppCoordinator.sharedActiveCoordinator = coordinator
+        _appCoordinator = State(initialValue: coordinator)
+
         let isTesting = DriveSharedContainer.isTestingEnvironment()
         if !isTesting {
             BlobPayloadService.sweepStalePreviewDirectories()

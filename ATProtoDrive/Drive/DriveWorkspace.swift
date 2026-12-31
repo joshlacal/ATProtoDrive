@@ -331,6 +331,9 @@ struct DriveWorkspace: View {
                 if session.navigationGuard?.ownerID == model.windowID {
                     session.navigationGuard = nil
                 }
+                if session.documentStudioHook?.ownerID == model.windowID {
+                    session.documentStudioHook = nil
+                }
                 model.onOpenFolder = nil
                 model.onConfirmNavigate = nil
                 model.onSessionNavigation = nil
@@ -1577,6 +1580,31 @@ struct DriveWorkspace: View {
             guard let model else { return true }
             return model.requestSessionNavigation(transition)
         }
+        session.documentStudioHook = BrowserSession.DocumentStudioHook(
+            ownerID: model.windowID,
+            isDirty: { [weak model] in
+                model?.stage?.isDirty == true
+            },
+            canSave: { [weak model] in
+                guard let model, !model.readOnly, !model.hasModalOperation, let draft = model.stage?.draft else {
+                    return false
+                }
+                return draft.canSave
+            },
+            displayTitle: { [weak model] in
+                model?.stage?.draft?.filename ?? "Untitled.txt"
+            },
+            isNewDocument: { [weak model] in
+                model?.stage?.draft?.item == nil
+            },
+            save: { [weak model] in
+                guard let model else { return false }
+                return await model.saveActiveDraft()
+            },
+            discard: { [weak model] in
+                model?.discardActiveDraftForClose()
+            }
+        )
     }
 
     func navigate(_ folder: UUID?, section: DriveSection = .files, selecting id: UUID? = nil) {

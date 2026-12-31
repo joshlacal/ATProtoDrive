@@ -109,6 +109,11 @@ public struct RecordDocumentStudio: View {
                 Divider()
             }
 
+            if let recovered = session.pendingRecoverySnapshot {
+                recoveryDraftBanner(recovered)
+                Divider()
+            }
+
             if let conflict = session.conflictMessage {
                 conflictBanner(message: conflict)
                 Divider()
@@ -139,7 +144,13 @@ public struct RecordDocumentStudio: View {
                 session.requestClose(onClose: onClose)
             }
         }
+        .onAppear {
+            session.saveHandler = {
+                await commitRecord()
+            }
+        }
         .onDisappear {
+            session.saveHandler = nil
             session.cancelPendingDiff()
         }
         .fileImporter(
@@ -306,7 +317,7 @@ public struct RecordDocumentStudio: View {
 
                 Button(session.isEditing ? "Save Record" : "Create Record") {
                     Task {
-                        await commitRecord()
+                        _ = await commitRecord()
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -1197,12 +1208,37 @@ public struct RecordDocumentStudio: View {
         }
     }
 
-    private func commitRecord() async {
+    @ViewBuilder
+    private func recoveryDraftBanner(_ snapshot: StudioRecoveryDraftSnapshot) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "clock.arrow.circlepath")
+                .foregroundStyle(DriveTheme.systemAccent)
+            Text("Recovered unsaved draft from \(snapshot.updatedAt.formatted(date: .abbreviated, time: .shortened)).")
+                .font(.callout)
+            Spacer(minLength: 0)
+            Button("Discard") {
+                session.discardRecoveredDraft()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            Button("Restore Draft") {
+                session.restoreRecoveredDraft()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
+        .padding(.vertical, 8)
+        .background(DriveTheme.subtleSurfaceFill)
+    }
+
+    @discardableResult
+    private func commitRecord() async -> Bool {
         session.conflictMessage = nil
         session.apiError = nil
         session.revalidate()
         await session.flushPendingDiff()
-        guard session.canSave else { return }
+        guard session.canSave else { return false }
 
         session.isSubmitting = true
         defer { session.isSubmitting = false }
@@ -1289,18 +1325,21 @@ public struct RecordDocumentStudio: View {
             if !session.isEditing {
                 onClose()
             }
+            return true
         } catch let mutationError as PublicRecordMutationError {
             if case .conflictDetected(let message) = mutationError {
                 session.conflictMessage = message
             } else {
                 session.apiError = mutationError.localizedDescription
             }
+            return false
         } catch {
             if let xrpc = error as? ATProtoXRPCError {
                 session.apiError = xrpc.errorDescription ?? xrpc.error
             } else {
                 session.apiError = error.localizedDescription
             }
+            return false
         }
     }
 

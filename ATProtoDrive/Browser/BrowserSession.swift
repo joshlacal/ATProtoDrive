@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Observation
 import SwiftUI
@@ -132,6 +133,8 @@ public final class BrowserSession {
     public var pendingStudioRecord: RecordLocator?
     @ObservationIgnored public private(set) weak var activeStudioSession: RecordStudioSession?
     @ObservationIgnored private var onCloseActiveStudio: (@MainActor () -> Void)?
+    @ObservationIgnored private var onSaveActiveStudio: (@MainActor () async -> Bool)?
+    private var activeStudioRegistrationToken = 0
     public var history: [BrowserPath]
     public private(set) var historyIndex: Int?
     public var openedPublicRepositories: [OpenedRepositorySummary]
@@ -151,6 +154,58 @@ public final class BrowserSession {
     struct NavigationGuard {
         let ownerID: UUID
         let shouldAllow: @MainActor (NavigationTransition) -> Bool
+    }
+
+    public enum UnsavedEditsCloseReason: Equatable, Sendable {
+        case closeWindow
+        case terminateApplication
+    }
+
+    public enum UnsavedEditsPromptChoice: Equatable, Sendable {
+        case save
+        case discard
+        case cancel
+    }
+
+    public enum UnsavedEditsDecisionOutcome: Equatable, Sendable {
+        case proceed
+        case cancelled
+    }
+
+    public struct UnsavedStudioDraftDescriptor: Equatable, Sendable {
+        public let title: String
+        public let isNewDocument: Bool
+        public let canSave: Bool
+        public let isRecordStudio: Bool
+
+        public init(
+            title: String,
+            isNewDocument: Bool,
+            canSave: Bool,
+            isRecordStudio: Bool
+        ) {
+            self.title = title
+            self.isNewDocument = isNewDocument
+            self.canSave = canSave
+            self.isRecordStudio = isRecordStudio
+        }
+    }
+
+    public typealias UnsavedEditsPromptHandler = @MainActor (
+        UnsavedStudioDraftDescriptor,
+        UnsavedEditsCloseReason,
+        NSWindow?
+    ) async -> UnsavedEditsPromptChoice
+
+    @MainActor
+    struct DocumentStudioHook {
+        let ownerID: UUID
+        let isDirty: @MainActor () -> Bool
+        let canSave: @MainActor () -> Bool
+        let displayTitle: @MainActor () -> String
+        let isNewDocument: @MainActor () -> Bool
+        let save: @MainActor () async -> Bool
+        let discard: @MainActor () -> Void
     }
 
     struct DrivePendingAction: Equatable, Sendable {
@@ -196,6 +251,7 @@ public final class BrowserSession {
     var isOpenSpaceSheetPresented = false
     var activeDriveDropTarget: DriveSidebarDropTarget?
     var navigationGuard: NavigationGuard?
+    var documentStudioHook: DocumentStudioHook?
     var activeDriveLens: DriveWorkspaceLens?
     var requestedDriveLens: DriveWorkspaceLens?
     private(set) var requestedDriveLensToken = 0
@@ -559,23 +615,202 @@ public final class BrowserSession {
 
     public func registerActiveStudio(
         _ studioSession: RecordStudioSession,
+        onSave: (@MainActor () async -> Bool)? = nil,
         onClose: @escaping @MainActor () -> Void
     ) {
         activeStudioSession = studioSession
+        onSaveActiveStudio = onSave
         onCloseActiveStudio = onClose
+        activeStudioRegistrationToken &+= 1
     }
 
     public func unregisterActiveStudio(_ studioSession: RecordStudioSession) {
         guard activeStudioSession === studioSession else { return }
         activeStudioSession = nil
+        onSaveActiveStudio = nil
         onCloseActiveStudio = nil
+        activeStudioRegistrationToken &+= 1
     }
 
     public func closeActiveStudio() {
         let close = onCloseActiveStudio
         activeStudioSession = nil
+        onSaveActiveStudio = nil
         onCloseActiveStudio = nil
+        activeStudioRegistrationToken &+= 1
         close?()
+    }
+
+    /// Unified dirty-state signal across both Record Studio and Document Studio
+    /// for synchronizing `NSWindow.isDocumentEdited` and close/quit guards.
+    public var hasUnsavedStudioEdits: Bool {
+        _ = activeStudioRegistrationToken
+        if let studio = activeStudioSession, studio.isDirty {
+            return true
+        }
+        if let hook = documentStudioHook, hook.isDirty() {
+            return true
+        }
+        return false
+    }
+
+    /// Resolves any pending debounced Record Studio diff and returns a descriptor
+    /// for the currently dirty studio draft, or `nil` if the window is clean.
+    public func unsavedStudioDraftDescriptor() -> UnsavedStudioDraftDescriptor? {
+        _ = activeStudioRegistrationToken
+        if let studio = activeStudioSession {
+            studio.flushPendingDiffIfNeeded()
+            if studio.isDirty {
+                let hasSavePath = onSaveActiveStudio != nil || studio.saveHandler != nil
+                return UnsavedStudioDraftDescriptor(
+                    title: studio.displayTitle,
+                    isNewDocument: !studio.isEditing,
+                    canSave: studio.canSave && hasSavePath,
+                    isRecordStudio: true
+                )
+            }
+        }
+        if let hook = documentStudioHook, hook.isDirty() {
+            return UnsavedStudioDraftDescriptor(
+                title: hook.displayTitle(),
+                isNewDocument: hook.isNewDocument(),
+                canSave: hook.canSave(),
+                isRecordStudio: false
+            )
+        }
+        return nil
+    }
+
+    /// Coordinates an unsaved-changes Save / Cancel / Discard decision for window close
+    /// or application termination across both Record Studio and Document Studio.
+    public func requestUnsavedEditsDecision(
+        reason: UnsavedEditsCloseReason,
+        window: NSWindow? = nil,
+        prompt: UnsavedEditsPromptHandler? = nil,
+        onProceed: @escaping @MainActor () -> Void,
+        onCancel: @escaping @MainActor () -> Void = {}
+    ) {
+        Task { @MainActor in
+            let outcome = await requestUnsavedEditsDecision(
+                reason: reason,
+                window: window,
+                prompt: prompt
+            )
+            switch outcome {
+            case .proceed:
+                onProceed()
+            case .cancelled:
+                onCancel()
+            }
+        }
+    }
+
+    public func requestUnsavedEditsDecision(
+        reason: UnsavedEditsCloseReason,
+        window: NSWindow? = nil,
+        prompt: UnsavedEditsPromptHandler? = nil
+    ) async -> UnsavedEditsDecisionOutcome {
+        guard let descriptor = unsavedStudioDraftDescriptor() else {
+            return .proceed
+        }
+
+        let promptHandler = prompt ?? Self.presentUnsavedEditsAlert
+        let choice = await promptHandler(descriptor, reason, window)
+
+        switch choice {
+        case .cancel:
+            return .cancelled
+
+        case .discard:
+            if descriptor.isRecordStudio {
+                activeStudioSession?.revertDraft()
+                closeActiveStudio()
+            } else {
+                documentStudioHook?.discard()
+            }
+            return .proceed
+
+        case .save:
+            guard descriptor.canSave else {
+                return .cancelled
+            }
+            let saved: Bool
+            if descriptor.isRecordStudio {
+                if let handler = onSaveActiveStudio ?? activeStudioSession?.saveHandler {
+                    saved = await handler()
+                } else {
+                    saved = false
+                }
+            } else if let hook = documentStudioHook {
+                saved = await hook.save()
+            } else {
+                saved = false
+            }
+            guard saved, unsavedStudioDraftDescriptor() == nil else {
+                return .cancelled
+            }
+            return .proceed
+        }
+    }
+
+    private static func presentUnsavedEditsAlert(
+        _ descriptor: UnsavedStudioDraftDescriptor,
+        reason: UnsavedEditsCloseReason,
+        window: NSWindow?
+    ) async -> UnsavedEditsPromptChoice {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Do you want to save the changes made to “\(descriptor.title)”?"
+        switch reason {
+        case .closeWindow:
+            alert.informativeText = descriptor.canSave
+                ? "Your changes will be lost if you close this window without saving."
+                : "This draft cannot be saved right now. Keep editing to fix any validation issues, or discard your unsaved changes."
+        case .terminateApplication:
+            alert.informativeText = descriptor.canSave
+                ? "Your changes will be lost if you quit ATProtoDrive without saving."
+                : "This draft cannot be saved right now. Cancel quitting to keep editing, or discard your unsaved changes."
+        }
+
+        if descriptor.canSave {
+            alert.addButton(withTitle: "Save")
+            alert.addButton(withTitle: "Cancel")
+            let discardButton = alert.addButton(withTitle: "Discard Changes")
+            discardButton.hasDestructiveAction = true
+        } else {
+            alert.addButton(withTitle: "Keep Editing")
+            let discardButton = alert.addButton(withTitle: "Discard Changes")
+            discardButton.hasDestructiveAction = true
+        }
+
+        let response: NSApplication.ModalResponse
+        if let window {
+            response = await withCheckedContinuation { continuation in
+                alert.beginSheetModal(for: window) { modalResponse in
+                    continuation.resume(returning: modalResponse)
+                }
+            }
+        } else {
+            response = alert.runModal()
+        }
+
+        if descriptor.canSave {
+            switch response {
+            case .alertFirstButtonReturn:
+                return .save
+            case .alertThirdButtonReturn:
+                return .discard
+            default:
+                return .cancel
+            }
+        } else {
+            switch response {
+            case .alertSecondButtonReturn:
+                return .discard
+            default:
+                return .cancel
+            }
+        }
     }
 
     /// Routes navigation out of an active inline RecordDocumentStudio through its

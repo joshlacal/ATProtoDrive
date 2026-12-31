@@ -548,6 +548,30 @@ struct DriveDocumentStudio: View {
                 DriveHairline(.horizontal)
             }
 
+            if !model.readOnly, let recovered = draft.pendingRecoverySnapshot {
+                HStack(spacing: 10) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .foregroundStyle(DriveTheme.systemAccent)
+                    Text("Recovered unsaved draft from \(recovered.updatedAt.formatted(date: .abbreviated, time: .shortened)).")
+                        .font(.callout)
+                    Spacer(minLength: 0)
+                    Button("Discard") {
+                        draft.discardRecoveredDraft()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Button("Restore Draft") {
+                        draft.restoreRecoveredDraft()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(DriveTheme.subtleSurfaceFill)
+                DriveHairline(.horizontal)
+            }
+
             if finding && !showingDiff {
                 findBar
                 DriveHairline(.horizontal)

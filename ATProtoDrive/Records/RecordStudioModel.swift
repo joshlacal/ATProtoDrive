@@ -694,9 +694,25 @@ public final class RecordStudioSession {
     public var isUploadingBlob: Bool = false
     public var conflictMessage: String?
     public var apiError: String?
+    public let recoveryKey: String
+    public private(set) var pendingRecoverySnapshot: StudioRecoveryDraftSnapshot?
+    @ObservationIgnored public var saveHandler: (@MainActor () async -> Bool)?
+    @ObservationIgnored private let recoveryStore: StudioDraftRecoveryStore?
 
     public var pendingCloseConfirmation: Bool {
         pendingTransition != nil
+    }
+
+    public var displayTitle: String {
+        if isEditing {
+            if !rkey.isEmpty && !collection.isEmpty {
+                return "\(collection)/\(rkey)"
+            }
+            if !rkey.isEmpty { return rkey }
+            if !collection.isEmpty { return collection }
+            return "Record"
+        }
+        return collection.isEmpty ? "New Record" : "New \(collection)"
     }
 
     @ObservationIgnored private var blobFilenames: [String: String] = [:]
@@ -711,14 +727,28 @@ public final class RecordStudioSession {
         baseCID: String? = nil,
         recordURI: String? = nil,
         initialJSON: String? = nil,
-        diffDebounceNanoseconds: UInt64 = 120_000_000
+        diffDebounceNanoseconds: UInt64 = 120_000_000,
+        recoveryStore: StudioDraftRecoveryStore? = nil
     ) {
         let trimmedCollection = collection.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedStore = recoveryStore ?? (
+            DriveSharedContainer.isTestingOrFixtureEnvironment() ? nil : StudioDraftRecoveryStore.shared
+        )
+        let key: String
+        if let recordURI, !recordURI.isEmpty {
+            key = "record:\(recordURI)"
+        } else if isEditing {
+            key = "record:edit:\(trimmedCollection):\(rkey)"
+        } else {
+            key = "record:new:\(trimmedCollection)"
+        }
         self.collection = trimmedCollection
         self.rkey = rkey
         self.isEditing = isEditing
         self.baseCID = baseCID
         self.recordURI = recordURI
+        self.recoveryKey = key
+        self.recoveryStore = resolvedStore
         self.diffDebounceNanoseconds = diffDebounceNanoseconds
 
         let startingRaw = initialJSON ?? RecordStudioDocumentSync.defaultTemplateJSON(for: trimmedCollection)
@@ -727,12 +757,18 @@ public final class RecordStudioSession {
         self.workingJSON = canonical
         self.fields = RecordStudioDocumentSync.extractFields(from: canonical, collection: trimmedCollection)
         self.cachedDiff = RecordStudioDiffEngine.unchangedDiff(for: canonical)
+        if let snapshot = resolvedStore?.loadSnapshot(forKey: key),
+           snapshot.kind == .recordStudio,
+           snapshot.content != canonical {
+            self.pendingRecoverySnapshot = snapshot
+        }
         revalidate()
     }
 
     public static func forEditing(
         record: RecordRow,
-        diffDebounceNanoseconds: UInt64 = 120_000_000
+        diffDebounceNanoseconds: UInt64 = 120_000_000,
+        recoveryStore: StudioDraftRecoveryStore? = nil
     ) -> RecordStudioSession {
         RecordStudioSession(
             collection: record.collection,
@@ -741,13 +777,15 @@ public final class RecordStudioSession {
             baseCID: record.cid,
             recordURI: record.uri,
             initialJSON: record.json,
-            diffDebounceNanoseconds: diffDebounceNanoseconds
+            diffDebounceNanoseconds: diffDebounceNanoseconds,
+            recoveryStore: recoveryStore
         )
     }
 
     public static func forCreating(
         defaultCollection: String? = nil,
-        diffDebounceNanoseconds: UInt64 = 120_000_000
+        diffDebounceNanoseconds: UInt64 = 120_000_000,
+        recoveryStore: StudioDraftRecoveryStore? = nil
     ) -> RecordStudioSession {
         RecordStudioSession(
             collection: defaultCollection ?? "",
@@ -756,7 +794,8 @@ public final class RecordStudioSession {
             baseCID: nil,
             recordURI: nil,
             initialJSON: nil,
-            diffDebounceNanoseconds: diffDebounceNanoseconds
+            diffDebounceNanoseconds: diffDebounceNanoseconds,
+            recoveryStore: recoveryStore
         )
     }
 
@@ -907,6 +946,8 @@ public final class RecordStudioSession {
         conflictMessage = nil
         apiError = nil
         pendingTransition = nil
+        pendingRecoverySnapshot = nil
+        clearRecoveryDraft()
         revalidate()
         resetCleanDiff()
     }
@@ -932,8 +973,41 @@ public final class RecordStudioSession {
         conflictMessage = nil
         apiError = nil
         pendingTransition = nil
+        pendingRecoverySnapshot = nil
+        clearRecoveryDraft()
         revalidate()
         resetCleanDiff()
+    }
+
+    public func restoreRecoveredDraft() {
+        guard let snapshot = pendingRecoverySnapshot else { return }
+        pendingRecoverySnapshot = nil
+        updateRawJSON(snapshot.content)
+    }
+
+    public func discardRecoveredDraft() {
+        pendingRecoverySnapshot = nil
+        clearRecoveryDraft()
+    }
+
+    public func clearRecoveryDraft() {
+        recoveryStore?.removeSnapshot(forKey: recoveryKey)
+    }
+
+    private func scheduleRecoverySnapshotIfNeeded() {
+        guard let recoveryStore else { return }
+        if workingJSON == baseJSON {
+            recoveryStore.removeSnapshot(forKey: recoveryKey)
+            return
+        }
+        pendingRecoverySnapshot = nil
+        recoveryStore.scheduleSave(StudioRecoveryDraftSnapshot(
+            kind: .recordStudio,
+            key: recoveryKey,
+            title: displayTitle,
+            content: workingJSON,
+            baseFingerprint: StudioDraftRecoveryStore.contentFingerprint(baseJSON)
+        ))
     }
 
     /// Cancels any pending debounced diff computation (for example when the studio view disappears).
@@ -996,9 +1070,11 @@ public final class RecordStudioSession {
         if workingJSON == baseJSON {
             cachedDiff = RecordStudioDiffEngine.unchangedDiff(for: baseJSON)
             isDiffPending = false
+            scheduleRecoverySnapshotIfNeeded()
             return
         }
 
+        scheduleRecoverySnapshotIfNeeded()
         isDiffPending = true
         let expectedGeneration = diffGeneration
         let base = baseJSON
@@ -1085,6 +1161,7 @@ public final class RecordStudioSession {
     public func confirmPendingTransition() {
         guard let transition = pendingTransition else { return }
         pendingTransition = nil
+        clearRecoveryDraft()
         transition.action()
     }
 

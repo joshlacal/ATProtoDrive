@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import SwiftUI
 
 /// Build once from the snapshot held by the sheet, including siblings hidden
@@ -405,14 +406,186 @@ struct DriveDialogView: View {
     }
 }
 
+/// Lightweight local snapshot of an unsaved Document Studio or Record Studio draft
+/// used to protect against unexpected termination.
+public struct StudioRecoveryDraftSnapshot: Codable, Equatable, Sendable {
+    public enum Kind: String, Codable, Sendable {
+        case driveDocument
+        case recordStudio
+    }
+
+    public let kind: Kind
+    public let key: String
+    public let title: String
+    public let content: String
+    public let baseFingerprint: String
+    public let updatedAt: Date
+
+    public init(
+        kind: Kind,
+        key: String,
+        title: String,
+        content: String,
+        baseFingerprint: String,
+        updatedAt: Date = Date()
+    ) {
+        self.kind = kind
+        self.key = key
+        self.title = title
+        self.content = content
+        self.baseFingerprint = baseFingerprint
+        self.updatedAt = updatedAt
+    }
+}
+
+/// Persists debounced local recovery drafts under Application Support and clears
+/// them immediately on explicit save, revert, or confirmed discard.
+/// Disabled automatically in test and fixture environments unless an explicit
+/// directory is provided.
+@MainActor
+public final class StudioDraftRecoveryStore {
+    public static let shared = StudioDraftRecoveryStore.makeDefault()
+    public static let disabled = StudioDraftRecoveryStore(directory: nil)
+    nonisolated public static let maximumContentBytes = 4 * 1024 * 1024
+
+    public let directory: URL?
+    public let debounceNanoseconds: UInt64
+    private var pendingWrites: [String: Task<Void, Never>] = [:]
+
+    public var isEnabled: Bool { directory != nil }
+
+    public init(directory: URL?, debounceNanoseconds: UInt64 = 400_000_000) {
+        self.directory = directory
+        self.debounceNanoseconds = debounceNanoseconds
+    }
+
+    public static func makeDefault(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> StudioDraftRecoveryStore {
+        if DriveSharedContainer.isTestingOrFixtureEnvironment(environment: environment) {
+            return StudioDraftRecoveryStore(directory: nil)
+        }
+        let dir = URL.applicationSupportDirectory
+            .appending(path: "ATProtoDrive/RecoveryDrafts", directoryHint: .isDirectory)
+        return StudioDraftRecoveryStore(directory: dir)
+    }
+
+    public func scheduleSave(_ snapshot: StudioRecoveryDraftSnapshot) {
+        pendingWrites.removeValue(forKey: snapshot.key)?.cancel()
+        guard let directory, snapshot.content.utf8.count <= Self.maximumContentBytes else { return }
+        if debounceNanoseconds == 0 {
+            Self.writeSnapshot(snapshot, into: directory)
+            return
+        }
+        let delay = debounceNanoseconds
+        let key = snapshot.key
+        pendingWrites[key] = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: delay)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            await Task.detached(priority: .utility) {
+                Self.writeSnapshot(snapshot, into: directory)
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.pendingWrites.removeValue(forKey: key)
+        }
+    }
+
+    public func saveNow(_ snapshot: StudioRecoveryDraftSnapshot) {
+        pendingWrites.removeValue(forKey: snapshot.key)?.cancel()
+        guard let directory, snapshot.content.utf8.count <= Self.maximumContentBytes else { return }
+        Self.writeSnapshot(snapshot, into: directory)
+    }
+
+    public func loadSnapshot(forKey key: String) -> StudioRecoveryDraftSnapshot? {
+        guard let directory else { return nil }
+        let url = Self.fileURL(forKey: key, in: directory)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? Self.decoder().decode(StudioRecoveryDraftSnapshot.self, from: data)
+    }
+
+    public func removeSnapshot(forKey key: String) {
+        pendingWrites.removeValue(forKey: key)?.cancel()
+        guard let directory else { return }
+        let url = Self.fileURL(forKey: key, in: directory)
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    public func allSnapshots() -> [StudioRecoveryDraftSnapshot] {
+        guard let directory,
+              let entries = try? FileManager.default.contentsOfDirectory(
+                  at: directory,
+                  includingPropertiesForKeys: nil,
+                  options: [.skipsHiddenFiles]
+              ) else {
+            return []
+        }
+        let decoder = Self.decoder()
+        return entries
+            .filter { $0.pathExtension == "json" }
+            .compactMap { url -> StudioRecoveryDraftSnapshot? in
+                guard let data = try? Data(contentsOf: url) else { return nil }
+                return try? decoder.decode(StudioRecoveryDraftSnapshot.self, from: data)
+            }
+            .sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    nonisolated public static func contentFingerprint(_ content: String) -> String {
+        let digest = SHA256.hash(data: Data(content.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    nonisolated public static func fileURL(forKey key: String, in directory: URL) -> URL {
+        let digest = SHA256.hash(data: Data(key.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return directory.appendingPathComponent("\(hex).json", isDirectory: false)
+    }
+
+    nonisolated private static func writeSnapshot(_ snapshot: StudioRecoveryDraftSnapshot, into directory: URL) {
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            let data = try encoder().encode(snapshot)
+            let url = fileURL(forKey: snapshot.key, in: directory)
+            try data.write(to: url, options: [.atomic])
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        } catch {
+            // Recovery drafts are best-effort; never block editing on local disk errors.
+        }
+    }
+
+    nonisolated private static func encoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }
+
+    nonisolated private static func decoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }
+}
+
 /// Lives for one sheet presentation. Changing focus or presenting an alert
 /// must never re-seed the editor with the original file contents.
 @MainActor @Observable
 final class DriveTextDraft {
     private(set) var item: DriveItem?
     let targetFolder: UUID?
+    let recoveryKey: String
+    @ObservationIgnored private let recoveryStore: StudioDraftRecoveryStore?
+    private(set) var pendingRecoverySnapshot: StudioRecoveryDraftSnapshot?
     private(set) var original: String
-    var name: String
+    var name: String {
+        didSet {
+            guard oldValue != name else { return }
+            scheduleRecoverySnapshotIfNeeded()
+        }
+    }
     var text: String {
         didSet {
             guard !Self.utf8Equal(oldValue, text) else { return }
@@ -421,6 +594,7 @@ final class DriveTextDraft {
             wordCount = Self.countWords(in: text)
             hasTextChanges = !Self.utf8Equal(text, original)
             if !query.isEmpty { resetFind() }
+            scheduleRecoverySnapshotIfNeeded()
         }
     }
     private(set) var textRevision = 0
@@ -455,15 +629,36 @@ final class DriveTextDraft {
         return count == 1 ? "1 match" : "\(count.formatted()) matches"
     }
 
-    init(item: DriveItem?, value: String, targetFolder: UUID? = nil) {
+    init(
+        item: DriveItem?,
+        value: String,
+        targetFolder: UUID? = nil,
+        recoveryStore: StudioDraftRecoveryStore? = nil
+    ) {
+        let resolvedFolder = targetFolder ?? item?.parent
+        let resolvedStore = recoveryStore ?? (
+            DriveSharedContainer.isTestingOrFixtureEnvironment() ? nil : StudioDraftRecoveryStore.shared
+        )
+        let key = if let item {
+            "drive:item:\(item.id.uuidString)"
+        } else {
+            "drive:new:\(resolvedFolder?.uuidString ?? "root")"
+        }
         self.item = item
-        self.targetFolder = targetFolder ?? item?.parent
+        self.targetFolder = resolvedFolder
+        self.recoveryKey = key
+        self.recoveryStore = resolvedStore
         original = value
         text = value
         name = item?.name ?? "Untitled.txt"
         lineCount = Self.countLines(in: value)
         wordCount = Self.countWords(in: value)
         hasTextChanges = false
+        if let snapshot = resolvedStore?.loadSnapshot(forKey: key),
+           snapshot.kind == .driveDocument,
+           !Self.utf8Equal(snapshot.content, value) || (item == nil && snapshot.title != (item?.name ?? "Untitled.txt")) {
+            pendingRecoverySnapshot = snapshot
+        }
     }
 
     // Swift String equality treats different UTF-8 representations of the
@@ -496,11 +691,49 @@ final class DriveTextDraft {
         if let item { self.name = item.name }
         savedRevision &+= 1
         hasTextChanges = !Self.utf8Equal(text, original)
+        pendingRecoverySnapshot = nil
+        clearRecoveryDraft()
     }
 
     func revert() {
         text = original
         if let item { name = item.name }
+        pendingRecoverySnapshot = nil
+        clearRecoveryDraft()
+    }
+
+    func restoreRecoveredDraft() {
+        guard let snapshot = pendingRecoverySnapshot else { return }
+        pendingRecoverySnapshot = nil
+        if item == nil && !snapshot.title.isEmpty {
+            name = snapshot.title
+        }
+        text = snapshot.content
+    }
+
+    func discardRecoveredDraft() {
+        pendingRecoverySnapshot = nil
+        clearRecoveryDraft()
+    }
+
+    func clearRecoveryDraft() {
+        recoveryStore?.removeSnapshot(forKey: recoveryKey)
+    }
+
+    private func scheduleRecoverySnapshotIfNeeded() {
+        guard let recoveryStore else { return }
+        if changed {
+            pendingRecoverySnapshot = nil
+            recoveryStore.scheduleSave(StudioRecoveryDraftSnapshot(
+                kind: .driveDocument,
+                key: recoveryKey,
+                title: filename,
+                content: text,
+                baseFingerprint: StudioDraftRecoveryStore.contentFingerprint(original)
+            ))
+        } else {
+            recoveryStore.removeSnapshot(forKey: recoveryKey)
+        }
     }
 
     private nonisolated static func countLines(in value: String) -> Int {
