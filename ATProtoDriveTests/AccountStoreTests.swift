@@ -1932,4 +1932,230 @@ struct AccountStoreTests {
         )
         #expect(fixtureCalls == ["recents"])
     }
+
+    @MainActor
+    @Test("retryRestore promotes disconnected account on success and keeps updated failure on error")
+    func testRetryRestoreSuccessAndFailure() async throws {
+        let suiteName = "AccountStoreTests.retryRestore.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        final class AttemptBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var shouldSucceed = false
+
+            func setSucceed(_ value: Bool) {
+                lock.withLock { shouldSucceed = value }
+            }
+
+            func getSucceed() -> Bool {
+                lock.withLock { shouldSucceed }
+            }
+        }
+
+        let aliceDID = "did:plc:alice_retry_restore"
+        let dummyClient = await ATProtoClient(baseURL: try #require(URL(string: "https://bsky.social")))
+        let attempt = AttemptBox()
+        let store = AccountStore.makeForTesting(
+            userDefaults: defaults,
+            sessionLoader: { entry, _ in
+                if attempt.getSucceed() {
+                    return AccountStore.RestoredSession(
+                        client: dummyClient,
+                        storedDID: entry.id,
+                        storedHandle: entry.handle
+                    )
+                }
+                throw NSError(
+                    domain: "AccountStoreTests",
+                    code: 503,
+                    userInfo: [NSLocalizedDescriptionKey: "Keychain temporarily unavailable"]
+                )
+            }
+        )
+        store.setDisconnectedAccountsForTesting([
+            AccountStore.DisconnectedAccount(
+                id: aliceDID,
+                handle: "alice.test",
+                authMode: .cab,
+                reason: .initializationFailed("Initial launch error")
+            )
+        ])
+
+        // 1. Failing retry keeps account disconnected with updated transient failure reason.
+        let failedResult = await store.retryRestore(did: aliceDID)
+        #expect(!failedResult)
+        #expect(store.account(for: aliceDID) == nil)
+        let stillDisconnected = try #require(store.disconnectedAccount(for: aliceDID))
+        #expect(stillDisconnected.reason.isPotentiallyTransient)
+
+        // 2. Succeeding retry promotes the account to connected and removes it from disconnectedAccounts.
+        attempt.setSucceed(true)
+        let succeededResult = await store.retryRestore(did: aliceDID)
+        #expect(succeededResult)
+        #expect(store.account(for: aliceDID)?.handle == "alice.test")
+        #expect(store.disconnectedAccount(for: aliceDID) == nil)
+    }
+
+    @MainActor
+    @Test("reconnect records failure details in oauthAttemptState for startup errors and user cancellation")
+    func testReconnectFailureReportingInOAuthAttemptState() async throws {
+        @MainActor
+        final class CancelingPresenter: OAuthSessionPresenting {
+            func authenticate(url: URL, callbackScheme: String) async throws -> URL {
+                throw DriveOAuthError.userCancelled
+            }
+        }
+
+        let suiteName = "AccountStoreTests.reconnectFailure.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let aliceDID = "did:plc:alice_reconnect_fail"
+        let dummyClient = await ATProtoClient(baseURL: try #require(URL(string: "https://bsky.social")))
+
+        // 1. Error during OAuth flow start records .failed(targetDID: aliceDID, message: ...).
+        let failingStartStore = AccountStore.makeForTesting(
+            userDefaults: defaults,
+            oauthFlowStarter: { _, _, _ in
+                throw NSError(
+                    domain: "AccountStoreTests",
+                    code: 500,
+                    userInfo: [NSLocalizedDescriptionKey: "Authorization server unreachable"]
+                )
+            }
+        )
+        failingStartStore.setDisconnectedAccountsForTesting([
+            AccountStore.DisconnectedAccount(
+                id: aliceDID,
+                handle: "alice.test",
+                authMode: .cab,
+                reason: .missingSession
+            )
+        ])
+
+        await #expect(throws: Error.self) {
+            try await failingStartStore.reconnect(did: aliceDID, using: CancelingPresenter())
+        }
+        if case .failed(let targetDID, let message) = failingStartStore.oauthAttemptState {
+            #expect(targetDID == aliceDID)
+            #expect(message.contains("Authorization server unreachable"))
+        } else {
+            Issue.record("Expected oauthAttemptState.failed when reconnect flow start fails")
+        }
+
+        // 2. User cancellation during interactive presentation records .failed(targetDID: aliceDID, message: ...).
+        let cancelingStore = AccountStore.makeForTesting(
+            userDefaults: defaults,
+            oauthFlowStarter: { _, _, _ in
+                let state = "reconnect_cancel_state"
+                let authURL = URL(string: "https://bsky.social/oauth/authorize?state=\(state)")!
+                return (client: dummyClient, authURL: authURL, state: state, authMode: .cab)
+            }
+        )
+        cancelingStore.setDisconnectedAccountsForTesting([
+            AccountStore.DisconnectedAccount(
+                id: aliceDID,
+                handle: "alice.test",
+                authMode: .cab,
+                reason: .missingSession
+            )
+        ])
+
+        await #expect(throws: DriveOAuthError.userCancelled) {
+            try await cancelingStore.reconnect(did: aliceDID, using: CancelingPresenter())
+        }
+        if case .failed(let targetDID, let message) = cancelingStore.oauthAttemptState {
+            #expect(targetDID == aliceDID)
+            #expect(!message.isEmpty)
+        } else {
+            Issue.record("Expected oauthAttemptState.failed when reconnect is canceled")
+        }
+    }
+
+    @MainActor
+    @Test("removeAccountSafely parks exact-account transfers before removing the account")
+    func testRemoveAccountSafelyParksTransfers() async throws {
+        actor StartSignal {
+            private var started = false
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+
+            func signal() {
+                started = true
+                let pending = waiters
+                waiters.removeAll()
+                for waiter in pending {
+                    waiter.resume()
+                }
+            }
+
+            func wait() async {
+                guard !started else { return }
+                await withCheckedContinuation { continuation in
+                    waiters.append(continuation)
+                }
+            }
+        }
+
+        let suiteName = "AccountStoreTests.removeSafely.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let aliceDID = "did:plc:alice_safe_remove"
+        let bobDID = "did:plc:bob_safe_remove"
+        let dummyClient = await ATProtoClient(baseURL: try #require(URL(string: "https://bsky.social")))
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: dummyClient))
+        let creds = SpaceCredentialManager(client: dummyClient, resolver: resolver)
+
+        let store = AccountStore.makeForTesting(userDefaults: defaults)
+        store.setAccountsForTesting([
+            AccountStore.Account(id: aliceDID, handle: "alice.test", client: dummyClient, credentials: creds, authMode: .cab),
+            AccountStore.Account(id: bobDID, handle: "bob.test", client: dummyClient, credentials: creds, authMode: .cab),
+        ])
+
+        let queue = TransferQueue.inMemory()
+        let aliceStarted = StartSignal()
+        let bobStarted = StartSignal()
+
+        let aliceJobID = queue.enqueueAndRun(
+            kind: .backupExport,
+            title: "alice-export",
+            requiredAccountDIDs: [aliceDID]
+        ) { _ in
+            await aliceStarted.signal()
+            try? await Task.sleep(for: .seconds(60))
+            return nil
+        }
+
+        let bobJobID = queue.enqueueAndRun(
+            kind: .backupExport,
+            title: "bob-export",
+            requiredAccountDIDs: [bobDID]
+        ) { _ in
+            await bobStarted.signal()
+            try? await Task.sleep(for: .seconds(60))
+            return nil
+        }
+
+        await aliceStarted.wait()
+        await bobStarted.wait()
+
+        var parkedDIDs: Set<String> = []
+        var accountStillPresentDuringParking = false
+
+        await store.removeAccountSafely(did: aliceDID) { accountDIDs in
+            parkedDIDs = accountDIDs
+            accountStillPresentDuringParking = store.account(for: aliceDID) != nil
+            _ = await queue.markAccountsUnavailable(accountDIDs)
+        }
+
+        #expect(parkedDIDs == Set([aliceDID]))
+        #expect(accountStillPresentDuringParking)
+        #expect(store.account(for: aliceDID) == nil)
+        #expect(store.account(for: bobDID) != nil)
+        #expect(queue.job(id: aliceJobID)?.state == .interrupted)
+        #expect(queue.job(id: bobJobID)?.state.isActive == true)
+
+        _ = await queue.markAccountsUnavailable([bobDID])
+    }
 }

@@ -376,14 +376,7 @@ public struct ContentBrowserView: View {
                                     try await accountStore.reconnect(did: targetDID)
                                 },
                                 onRemoveAccount: { targetDID in
-                                    let queue = activeTransferQueue
-                                    await accountStore.removeAccountSafely(did: targetDID) { accountDIDs in
-                                        _ = await queue.markAccountsUnavailable(accountDIDs)
-                                    }
-                                    if case .account(let selectedDID, _) = session.selectedSource,
-                                       selectedDID == targetDID {
-                                        session.selectSource(nil)
-                                    }
+                                    await removeAccount(did: targetDID)
                                 }
                             )
                         }
@@ -511,6 +504,32 @@ public struct ContentBrowserView: View {
             )
             .environment(accountStore)
         }
+        .onChange(of: accountStore.accounts.map(\.id)) { oldIDs, newIDs in
+            reconcileAfterAccountListChange(oldIDs: oldIDs, newIDs: newIDs)
+        }
+        .onChange(of: accountStore.disconnectedAccounts.map(\.id)) { oldIDs, newIDs in
+            reconcileAfterAccountListChange(oldIDs: oldIDs, newIDs: newIDs)
+        }
+    }
+
+    private func removeAccount(did targetDID: String) async {
+        let queue = activeTransferQueue
+        await accountStore.removeAccountSafely(did: targetDID) { accountDIDs in
+            _ = await queue.markAccountsUnavailable(accountDIDs)
+        }
+        session.reconcileSelectedSourceAfterAccountRemoval(
+            removedDID: targetDID,
+            remainingAccountDIDs: accountStore.accounts.map(\.id),
+            remainingDisconnectedDIDs: accountStore.disconnectedAccounts.map(\.id)
+        )
+    }
+
+    private func reconcileAfterAccountListChange(oldIDs: [String], newIDs: [String]) {
+        guard !Set(oldIDs).subtracting(newIDs).isEmpty else { return }
+        session.reconcileSelectedSourceAfterAccountRemoval(
+            remainingAccountDIDs: accountStore.accounts.map(\.id),
+            remainingDisconnectedDIDs: accountStore.disconnectedAccounts.map(\.id)
+        )
     }
 
     @ViewBuilder
@@ -524,14 +543,7 @@ public struct ContentBrowserView: View {
                 try await accountStore.reconnect(did: targetDID)
             },
             onRemoveAccount: { targetDID in
-                let queue = activeTransferQueue
-                await accountStore.removeAccountSafely(did: targetDID) { accountDIDs in
-                    _ = await queue.markAccountsUnavailable(accountDIDs)
-                }
-                if case .account(let selectedDID, _) = session.selectedSource,
-                   selectedDID == targetDID {
-                    session.selectSource(nil)
-                }
+                await removeAccount(did: targetDID)
             }
         )
     }

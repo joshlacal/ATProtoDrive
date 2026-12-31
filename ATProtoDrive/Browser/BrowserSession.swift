@@ -834,6 +834,56 @@ public final class BrowserSession {
             }
         }
     }
+
+    /// Computes a deterministic fallback source after an account is removed:
+    /// prefer another connected account's Drive, else a remaining disconnected
+    /// account's Server & Account view, else On My Mac (`.global(.localDrive)`).
+    public static func fallbackSourceAfterAccountRemoval(
+        removedDID: String,
+        remainingAccountDIDs: [String],
+        remainingDisconnectedDIDs: [String]
+    ) -> BrowserSource {
+        if let nextConnected = remainingAccountDIDs.first(where: { $0 != removedDID }) {
+            return .account(did: nextConnected, destination: .drive)
+        }
+        if let nextDisconnected = remainingDisconnectedDIDs.first(where: { $0 != removedDID }) {
+            return .account(did: nextDisconnected, destination: .serverAndAccount)
+        }
+        return .global(.localDrive)
+    }
+
+    /// Reconciles `selectedSource` after an account removal so the detail pane
+    /// never remains stranded on a deleted DID or `nil`.
+    @discardableResult
+    public func reconcileSelectedSourceAfterAccountRemoval(
+        removedDID: String? = nil,
+        remainingAccountDIDs: [String],
+        remainingDisconnectedDIDs: [String]
+    ) -> Bool {
+        guard case .account(let selectedDID, _) = selectedSource else {
+            return false
+        }
+        let shouldFallback: Bool
+        if let removedDID {
+            shouldFallback = selectedDID == removedDID
+        } else {
+            shouldFallback = !remainingAccountDIDs.contains(selectedDID)
+                && !remainingDisconnectedDIDs.contains(selectedDID)
+        }
+        guard shouldFallback else {
+            return false
+        }
+        let fallback = Self.fallbackSourceAfterAccountRemoval(
+            removedDID: selectedDID,
+            remainingAccountDIDs: remainingAccountDIDs,
+            remainingDisconnectedDIDs: remainingDisconnectedDIDs
+        )
+        if activeStudioSession != nil {
+            closeActiveStudio()
+        }
+        selectSourceUnchecked(fallback)
+        return true
+    }
 }
 
 extension BrowserPath {
