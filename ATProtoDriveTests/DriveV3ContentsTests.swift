@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Petrel
 import Testing
@@ -564,6 +565,249 @@ struct DriveV3ContentsTests {
             // Expected cancellation propagation.
         }
         #expect(await host.startedReads <= DriveBlockRunner.defaultMaxConcurrency)
+    }
+
+    @Test func appendOnlyJournalAppendsPerPartRecoversTruncatedTailAndCompactsOnFinish() async throws {
+        let (store, state) = try await created()
+        let keys = try await store.keys()
+        let data = Self.bytes(24_000_000) // 7 parts (6 x 10 blocks + 1 partial)
+        let version = UUID()
+        let journal = try DriveV3Journal(file: journalFile)
+
+        await host.setUploadsLeft(4)
+        await #expect(throws: URLError.self) {
+            try await save(data, version: version, journal: journal, store, on: state)
+        }
+        #expect(await journal.appendCountForTesting == 4)
+        #expect(await journal.compactionCountForTesting == 0)
+
+        let fileMode = try FileManager.default.attributesOfItem(atPath: journalFile.path)[.posixPermissions] as? Int
+        let dirMode = try FileManager.default.attributesOfItem(atPath: folder.path)[.posixPermissions] as? Int
+        let fileExcluded = try journalFile.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+        #expect(fileMode == 0o600)
+        #expect(dirMode == 0o700)
+        #expect(fileExcluded == true)
+
+        // Simulate a crash leaving a truncated trailing NDJSON record.
+        let handle = try FileHandle(forWritingTo: journalFile)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("{\"schema\":2,\"version\":\"truncated".utf8))
+        try handle.close()
+
+        let reloaded = try DriveV3Journal(file: journalFile)
+        #expect(await reloaded.compactionCountForTesting == 1)
+        #expect(await reloaded.recent(keys: keys).count == 4)
+
+        await host.setUploadsLeft(.max)
+        await host.clearRequests()
+        let (_, saved) = try await save(data, version: version, journal: reloaded, mac.store(host), on: state)
+        #expect(await uploads() == 3)
+        #expect(await reloaded.appendCountForTesting == 3)
+        #expect(await reloaded.compactionCountForTesting == 2)
+        #expect(try await read(saved, store) == data)
+        #expect(try await DriveV3Journal(file: journalFile).recent(keys: keys).isEmpty)
+    }
+
+    @Test func journalReadsLegacyJSONArrayFormatAndCompactsToNDJSON() async throws {
+        let (store, _) = try await created()
+        let keys = try await store.keys()
+        let version = UUID()
+        let partKey = Data(repeating: 0x5A, count: 32)
+        let sealedKey = try keys.sealJournal(partKey, version: version)
+        let blob = Blob(type: "blob", ref: nil, mimeType: "application/octet-stream", size: 64)
+        struct LegacyEntry: Encodable {
+            let schema: Int
+            let version: UUID
+            let firstBlock: Int
+            let hashes: Data
+            let sealedKey: Data
+            let blob: Blob
+            let createdAt: Date
+        }
+        let legacyFile = folder.appending(path: "legacy-array.json")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let encoded = try JSONEncoder().encode([
+            LegacyEntry(
+                schema: 2,
+                version: version,
+                firstBlock: 0,
+                hashes: Data(repeating: 0x11, count: 32),
+                sealedKey: sealedKey,
+                blob: blob,
+                createdAt: Date()
+            ),
+        ])
+        try encoded.write(to: legacyFile)
+
+        let journal = try DriveV3Journal(file: legacyFile)
+        #expect(await journal.compactionCountForTesting == 1)
+        let loaded = await journal.uploads(for: version, keys: keys)
+        #expect(loaded.count == 1)
+        #expect(loaded.first?.key == partKey)
+
+        let compacted = try Data(contentsOf: legacyFile)
+        #expect(compacted.first != UInt8(ascii: "["))
+        #expect(compacted.last == 0x0A)
+        #expect(try await DriveV3Journal(file: legacyFile).uploads(for: version, keys: keys).count == 1)
+    }
+
+    @Test func journalCachesUnwrappedKeysAcrossPrepareRetriesAndClearsOnCacheReset() async throws {
+        let (store, state) = try await created()
+        let keys = try await store.keys()
+        let data = Self.bytes(12_000_000)
+        let version = UUID()
+        let journal = try DriveV3Journal(file: journalFile)
+
+        // Entries added in the same session are cached immediately and require 0 AEAD decryptions.
+        await host.setUploadsLeft(2)
+        await #expect(throws: URLError.self) {
+            try await save(data, version: version, journal: journal, store, on: state)
+        }
+        #expect(await journal.recent(keys: keys).count == 2)
+        #expect(await journal.uploads(for: version, keys: keys).count == 2)
+        #expect(await journal.openJournalCountForTesting == 0)
+
+        // Reloading from disk decrypts each entry at most once across repeated reads and size-reduction retries.
+        let reloaded = try DriveV3Journal(file: journalFile)
+        #expect(await reloaded.recent(keys: keys).count == 2)
+        #expect(await reloaded.recent(keys: keys).count == 2)
+        #expect(await reloaded.openJournalCountForTesting == 2)
+
+        await host.setUploadsLeft(.max)
+        await host.setMaximumBlobBytes(2_000_000)
+        _ = try await store.prepare(
+            version: UUID(), date: Date(), size: Int64(data.count), reusing: [], journal: reloaded,
+            progress: { _, _ in }, block: Self.reader(data)
+        )
+        let expectedCount = await reloaded.recent(keys: keys).count
+        #expect(expectedCount > 2)
+        #expect(await reloaded.openJournalCountForTesting == 2)
+
+        await reloaded.clearCache()
+        #expect(await reloaded.cachedUnwrappedCountForTesting == 0)
+        #expect(await reloaded.recent(keys: keys).count == expectedCount)
+        #expect(await reloaded.openJournalCountForTesting == 2 + expectedCount)
+    }
+
+    @Test func reusedBlockConfirmationRunsConcurrentlyFailsFastAndPropagatesCancellation() async throws {
+        let (store, state) = try await created()
+        let id = UUID()
+        var data = Self.bytes(30 * Self.block)
+        let (_, version) = try await save(data, as: id, store, on: state)
+        let earlier = try await store.content(of: version)
+        // Change only the last block so the first two 10-block parts (20 blocks) are reused and confirmed.
+        data[data.count - 1] ^= 1
+        let modified = data
+        let hashes = Data((0..<30).flatMap { index -> Data in
+            let chunk = modified.subdata(in: index * Self.block..<(index + 1) * Self.block)
+            return Data(SHA256.hash(data: chunk))
+        })
+
+        actor ConfirmProbe {
+            private let data: Data
+            private var active = 0
+            private(set) var peak = 0
+            private(set) var started = 0
+            private var overlapTarget: Int
+            private var waiters: [AsyncThrowingStream<Void, any Error>.Continuation] = []
+            private var startWaitTarget = 0
+            private var startWaiter: CheckedContinuation<Void, Never>?
+            private var delay: Duration?
+            private var corruptIndex: Int?
+
+            init(data: Data, overlapTarget: Int = 0, delay: Duration? = nil, corruptIndex: Int? = nil) {
+                self.data = data
+                self.overlapTarget = overlapTarget
+                self.delay = delay
+                self.corruptIndex = corruptIndex
+            }
+
+            func waitForStarted(_ target: Int) async {
+                if started >= target { return }
+                startWaitTarget = target
+                await withCheckedContinuation { continuation in
+                    if started >= target {
+                        continuation.resume()
+                    } else {
+                        startWaiter = continuation
+                    }
+                }
+            }
+
+            func read(_ index: Int) async throws -> Data {
+                started += 1
+                active += 1
+                peak = max(peak, active)
+                if startWaitTarget > 0, started >= startWaitTarget, let waiter = startWaiter {
+                    startWaiter = nil
+                    startWaitTarget = 0
+                    waiter.resume()
+                }
+                if overlapTarget > 0, active >= overlapTarget {
+                    overlapTarget = 0
+                    for waiter in waiters { waiter.finish() }
+                    waiters.removeAll()
+                }
+                defer { active -= 1 }
+                if overlapTarget > 0 {
+                    let (stream, signal) = AsyncThrowingStream<Void, any Error>.makeStream()
+                    waiters.append(signal)
+                    let timeout = Task {
+                        try await Task.sleep(for: .seconds(15))
+                        signal.finish(throwing: URLError(.timedOut))
+                    }
+                    defer { timeout.cancel() }
+                    var iterator = stream.makeAsyncIterator()
+                    _ = try await iterator.next()
+                }
+                if let delay {
+                    try await Task.sleep(for: delay)
+                }
+                try Task.checkCancellation()
+                var chunk = data.subdata(in: index * DriveFormat.blockSize..<(index + 1) * DriveFormat.blockSize)
+                if corruptIndex == index {
+                    chunk[0] ^= 0xFF
+                }
+                return chunk
+            }
+        }
+
+        // Concurrent confirmation bounded by DriveBlockRunner.defaultMaxConcurrency.
+        let probe = ConfirmProbe(data: modified, overlapTarget: 2, delay: .milliseconds(10))
+        let journal = try DriveV3Journal(file: journalFile)
+        _ = try await store.prepare(
+            version: UUID(), date: Date(), size: Int64(modified.count), reusing: earlier, journal: journal,
+            hashes: hashes, progress: { _, _ in }, block: { try await probe.read($0) }
+        )
+        #expect(await probe.peak > 1)
+        #expect(await probe.peak <= DriveBlockRunner.defaultMaxConcurrency)
+
+        // Mismatch fails fast with DriveError.fileChanged.
+        let mismatchProbe = ConfirmProbe(data: modified, corruptIndex: 1)
+        await #expect(throws: DriveError.fileChanged) {
+            _ = try await store.prepare(
+                version: UUID(), date: Date(), size: Int64(modified.count), reusing: earlier, journal: journal,
+                hashes: hashes, progress: { _, _ in }, block: { try await mismatchProbe.read($0) }
+            )
+        }
+
+        // Cancellation stops queued block confirmations promptly.
+        let cancelProbe = ConfirmProbe(data: modified, delay: .seconds(5))
+        let task = Task {
+            try await store.prepare(
+                version: UUID(), date: Date(), size: Int64(modified.count), reusing: earlier, journal: journal,
+                hashes: hashes, progress: { _, _ in }, block: { try await cancelProbe.read($0) }
+            )
+        }
+        await cancelProbe.waitForStarted(2)
+        task.cancel()
+        do {
+            _ = try await task.value
+            Issue.record("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected cancellation propagation.
+        }
+        #expect(await cancelProbe.started <= DriveBlockRunner.defaultMaxConcurrency)
     }
 }
 

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Petrel
 
@@ -45,10 +46,37 @@ actor DriveV3Journal {
         let blob: Blob
         let createdAt: Date
     }
+
+    private enum CachedKey: Sendable {
+        case unknown
+        case opened(Data)
+        case invalid
+    }
+
+    private struct Entry: Sendable {
+        let sealed: SealedUpload
+        var cachedKey: CachedKey
+    }
+
     private let file: URL
     private let ttl: TimeInterval
     private let now: @Sendable () -> Date
-    private var entries: [SealedUpload]
+    private var entries: [Entry]
+    private var cachedKeyFingerprint: Data?
+    private var filePrepared = false
+    private var needsCompaction = false
+
+#if DEBUG
+    private(set) var appendCountForTesting = 0
+    private(set) var compactionCountForTesting = 0
+    private(set) var openJournalCountForTesting = 0
+    var cachedUnwrappedCountForTesting: Int {
+        entries.reduce(0) { count, entry in
+            if case .opened = entry.cachedKey { return count + 1 }
+            return count
+        }
+    }
+#endif
 
     init(
         file: URL,
@@ -58,88 +86,117 @@ actor DriveV3Journal {
         self.file = file
         self.ttl = ttl
         self.now = now
-        var loaded: [SealedUpload]
+        var loaded: [Entry]
+        var repaired = false
         do {
             let data = try Data(contentsOf: file)
             // A damaged or legacy plaintext journal only costs uploading again.
-            let decoded = (try? JSONDecoder().decode([SealedUpload].self, from: data)) ?? []
-            loaded = decoded.filter { $0.schema == Self.schemaVersion }
+            (loaded, repaired) = Self.parse(data)
         } catch CocoaError.fileReadNoSuchFile {
             loaded = []
         }
         let pruned = Self.prune(&loaded, ttl: ttl, now: now())
         self.entries = loaded
-        if pruned {
-            try? Self.write(loaded, to: file)
+        if pruned || repaired {
+            do {
+                try Self.compact(loaded.map(\.sealed), to: file)
+                self.filePrepared = true
+#if DEBUG
+                self.compactionCountForTesting += 1
+#endif
+            } catch {
+                self.needsCompaction = true
+            }
+        }
+    }
+
+    func clearCache() {
+        cachedKeyFingerprint = nil
+        for index in entries.indices {
+            entries[index].cachedKey = .unknown
         }
     }
 
     func uploads(for version: UUID, keys: DriveV3Keys) -> [DriveV3Upload] {
         if Self.prune(&entries, ttl: ttl, now: now()) {
-            try? Self.write(entries, to: file)
+            try? compactNow()
         }
-        return entries.compactMap { entry in
-            guard entry.version == version,
-                  let key = try? keys.openJournal(entry.sealedKey, version: entry.version),
-                  key.count == 32 else {
-                return nil
-            }
-            return DriveV3Upload(
-                version: entry.version,
-                firstBlock: entry.firstBlock,
-                hashes: entry.hashes,
-                key: key,
-                blob: entry.blob,
-                createdAt: entry.createdAt
+        ensureCacheKey(keys)
+        var result: [DriveV3Upload] = []
+        for index in entries.indices where entries[index].sealed.version == version {
+            guard let key = unwrappedKey(at: index, keys: keys) else { continue }
+            let sealed = entries[index].sealed
+            result.append(
+                DriveV3Upload(
+                    version: sealed.version,
+                    firstBlock: sealed.firstBlock,
+                    hashes: sealed.hashes,
+                    key: key,
+                    blob: sealed.blob,
+                    createdAt: sealed.createdAt
+                )
             )
         }
+        return result
     }
 
     /// For any version, because importing the same file again gives it new IDs.
     func recent(now: Date? = nil, keys: DriveV3Keys) -> [DriveV3Upload] {
         let current = now ?? self.now()
         if Self.prune(&entries, ttl: ttl, now: current) {
-            try? Self.write(entries, to: file)
+            try? compactNow()
         }
-        return entries.compactMap { entry in
-            guard let key = try? keys.openJournal(entry.sealedKey, version: entry.version),
-                  key.count == 32 else {
-                return nil
-            }
-            return DriveV3Upload(
-                version: entry.version,
-                firstBlock: entry.firstBlock,
-                hashes: entry.hashes,
-                key: key,
-                blob: entry.blob,
-                createdAt: entry.createdAt
+        ensureCacheKey(keys)
+        var result: [DriveV3Upload] = []
+        result.reserveCapacity(entries.count)
+        for index in entries.indices {
+            guard let key = unwrappedKey(at: index, keys: keys) else { continue }
+            let sealed = entries[index].sealed
+            result.append(
+                DriveV3Upload(
+                    version: sealed.version,
+                    firstBlock: sealed.firstBlock,
+                    hashes: sealed.hashes,
+                    key: key,
+                    blob: sealed.blob,
+                    createdAt: sealed.createdAt
+                )
             )
         }
+        return result
     }
 
     func add(_ upload: DriveV3Upload, keys: DriveV3Keys) throws {
-        _ = Self.prune(&entries, ttl: ttl, now: now())
+        let pruned = Self.prune(&entries, ttl: ttl, now: now())
+        ensureCacheKey(keys)
         let sealedKey = try keys.sealJournal(upload.key, version: upload.version)
-        entries.append(
-            SealedUpload(
-                schema: Self.schemaVersion,
-                version: upload.version,
-                firstBlock: upload.firstBlock,
-                hashes: upload.hashes,
-                sealedKey: sealedKey,
-                blob: upload.blob,
-                createdAt: upload.createdAt
-            )
+        let sealed = SealedUpload(
+            schema: Self.schemaVersion,
+            version: upload.version,
+            firstBlock: upload.firstBlock,
+            hashes: upload.hashes,
+            sealedKey: sealedKey,
+            blob: upload.blob,
+            createdAt: upload.createdAt
         )
-        try Self.write(entries, to: file)
+        let cached: CachedKey = upload.key.count == 32 ? .opened(upload.key) : .invalid
+        entries.append(Entry(sealed: sealed, cachedKey: cached))
+        if pruned || needsCompaction {
+            try compactNow()
+        } else {
+            try Self.append(sealed, to: file, prepared: &filePrepared)
+#if DEBUG
+            appendCountForTesting += 1
+#endif
+        }
     }
 
     func finish(_ version: UUID) throws {
         let pruned = Self.prune(&entries, ttl: ttl, now: now())
-        let hadVersion = entries.contains { $0.version == version }
+        let hadVersion = entries.contains { $0.sealed.version == version }
         guard pruned || hadVersion else { return }
-        entries.removeAll { $0.version == version }
-        try Self.write(entries, to: file)
+        entries.removeAll { $0.sealed.version == version }
+        try compactNow()
     }
 
     /// Removes journal entries whose unwrapped part key is in `partKeys`, and forgets expired entries.
@@ -147,23 +204,154 @@ actor DriveV3Journal {
         let pruned = Self.prune(&entries, ttl: ttl, now: now())
         let beforeCount = entries.count
         if !partKeys.isEmpty {
-            entries.removeAll { entry in
-                guard let key = try? v3Keys.openJournal(entry.sealedKey, version: entry.version) else { return false }
-                return partKeys.contains(key)
+            ensureCacheKey(v3Keys)
+            var kept: [Entry] = []
+            kept.reserveCapacity(entries.count)
+            for index in entries.indices {
+                if let key = unwrappedKey(at: index, keys: v3Keys), partKeys.contains(key) {
+                    continue
+                }
+                kept.append(entries[index])
             }
+            entries = kept
         }
         guard pruned || entries.count < beforeCount else { return }
-        try Self.write(entries, to: file)
+        try compactNow()
     }
 
-    private static func prune(_ entries: inout [SealedUpload], ttl: TimeInterval, now: Date) -> Bool {
+    private func ensureCacheKey(_ keys: DriveV3Keys) {
+        guard cachedKeyFingerprint != keys.journalCacheKey else { return }
+        cachedKeyFingerprint = keys.journalCacheKey
+        for index in entries.indices {
+            entries[index].cachedKey = .unknown
+        }
+    }
+
+    private func unwrappedKey(at index: Int, keys: DriveV3Keys) -> Data? {
+        switch entries[index].cachedKey {
+        case .opened(let key):
+            return key
+        case .invalid:
+            return nil
+        case .unknown:
+#if DEBUG
+            openJournalCountForTesting += 1
+#endif
+            let sealed = entries[index].sealed
+            if let key = try? keys.openJournal(sealed.sealedKey, version: sealed.version), key.count == 32 {
+                entries[index].cachedKey = .opened(key)
+                return key
+            }
+            entries[index].cachedKey = .invalid
+            return nil
+        }
+    }
+
+    private func compactNow() throws {
+        try Self.compact(entries.map(\.sealed), to: file)
+        filePrepared = true
+        needsCompaction = false
+#if DEBUG
+        compactionCountForTesting += 1
+#endif
+    }
+
+    private static func prune(_ entries: inout [Entry], ttl: TimeInterval, now: Date) -> Bool {
         let before = entries.count
-        entries.removeAll { now.timeIntervalSince($0.createdAt) >= ttl }
+        entries.removeAll { now.timeIntervalSince($0.sealed.createdAt) >= ttl }
         return entries.count != before
     }
 
-    private static func write(_ entries: [SealedUpload], to file: URL) throws {
-        let encoded = try JSONEncoder().encode(entries)
+    private static func parse(_ data: Data) -> (entries: [Entry], repaired: Bool) {
+        guard !data.isEmpty else { return ([], false) }
+        guard let firstNonWhitespace = data.first(where: { $0 != 0x20 && $0 != 0x09 && $0 != 0x0A && $0 != 0x0D }) else {
+            return ([], true)
+        }
+        if firstNonWhitespace == UInt8(ascii: "[") {
+            let decoded = (try? JSONDecoder().decode([SealedUpload].self, from: data)) ?? []
+            let valid = decoded
+                .filter { $0.schema == Self.schemaVersion }
+                .map { Entry(sealed: $0, cachedKey: .unknown) }
+            return (valid, true)
+        }
+
+        let decoder = JSONDecoder()
+        var entries: [Entry] = []
+        var repaired = data.last != 0x0A
+        let lines = data.split(separator: 0x0A, omittingEmptySubsequences: false)
+        for (index, rawLine) in lines.enumerated() {
+            let line = rawLine.last == 0x0D ? rawLine.dropLast() : rawLine
+            if line.isEmpty {
+                if index != lines.count - 1 {
+                    repaired = true
+                }
+                continue
+            }
+            if let decoded = try? decoder.decode(SealedUpload.self, from: Data(line)),
+               decoded.schema == Self.schemaVersion {
+                entries.append(Entry(sealed: decoded, cachedKey: .unknown))
+            } else {
+                repaired = true
+            }
+        }
+        return (entries, repaired)
+    }
+
+    private static func append(_ entry: SealedUpload, to file: URL, prepared: inout Bool) throws {
+        var line = try JSONEncoder().encode(entry)
+        line.append(0x0A)
+        let folder = file.deletingLastPathComponent()
+        if !prepared {
+            try PrivateFileStorage.createPrivateDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let mode = mode_t(PrivateFileStorage.filePermissions)
+        var fd = open(file.path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, mode)
+        if fd < 0 && errno == ENOENT && prepared {
+            prepared = false
+            try PrivateFileStorage.createPrivateDirectory(at: folder, withIntermediateDirectories: true)
+            fd = open(file.path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, mode)
+        }
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer { close(fd) }
+        if !prepared {
+            guard fchmod(fd, mode) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            try PrivateFileStorage.excludeFromBackup(file)
+            prepared = true
+        }
+        try writeAll(line, to: fd)
+    }
+
+    private static func compact(_ entries: [SealedUpload], to file: URL) throws {
+        var encoded = Data()
+        if !entries.isEmpty {
+            let encoder = JSONEncoder()
+            for entry in entries {
+                encoded.append(try encoder.encode(entry))
+                encoded.append(0x0A)
+            }
+        }
         try PrivateFileStorage.writePrivateFile(encoded, to: file)
+    }
+
+    private static func writeAll(_ data: Data, to fd: Int32) throws {
+        try data.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return }
+            var written = 0
+            while written < rawBuffer.count {
+                let count = write(fd, base.advanced(by: written), rawBuffer.count - written)
+                if count < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                if count == 0 {
+                    throw POSIXError(.EIO)
+                }
+                written += count
+            }
+        }
     }
 }

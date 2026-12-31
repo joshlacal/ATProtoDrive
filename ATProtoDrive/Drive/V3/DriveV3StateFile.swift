@@ -34,15 +34,27 @@ struct DriveV3StateFile: Sendable {
 }
 
 extension Data {
-    /// Replaces the file in one step. Only this user can read it.
+    /// Replaces the file in one step. Only this user can read it, and it is excluded from backups.
     func writePrivately(to file: URL) throws {
         let folder = file.deletingLastPathComponent()
-        try FileManager.default.createDirectory(
-            at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
-        )
+        try PrivateFileStorage.createPrivateDirectory(at: folder, withIntermediateDirectories: true)
         let stage = folder.appending(path: ".\(file.lastPathComponent).\(UUID().uuidString)")
-        guard FileManager.default.createFile(atPath: stage.path, contents: self, attributes: [.posixPermissions: 0o600]) else {
+        guard FileManager.default.createFile(
+            atPath: stage.path,
+            contents: self,
+            attributes: [.posixPermissions: PrivateFileStorage.filePermissions]
+        ) else {
             throw DriveError.cannotWrite
+        }
+        do {
+            try FileManager.default.setAttributes(
+                [.posixPermissions: PrivateFileStorage.filePermissions],
+                ofItemAtPath: stage.path
+            )
+            try PrivateFileStorage.excludeFromBackup(stage)
+        } catch {
+            unlink(stage.path)
+            throw error
         }
         guard rename(stage.path, file.path) == 0 else {
             unlink(stage.path)

@@ -35,6 +35,7 @@ actor DriveV3Storage: DriveCloudStorage, SpaceVaultLockParticipant {
     private var versions: [UUID: DriveV3Version] = [:]
     /// Recently used contents records, oldest first.
     private var contents: [(version: UUID, records: [DriveV3Content])] = []
+    private var pendingStateSnapshot: DriveV3State?
     private var stateLocalEpoch: UInt64 = 0
     private var stateRegistryEpoch: UInt64 = 0
 
@@ -107,7 +108,8 @@ actor DriveV3Storage: DriveCloudStorage, SpaceVaultLockParticipant {
         cacheEpoch.bump()
         lockRegistry.lockSpace(spaceURI)
         await store.lock()
-        (state, versions, contents) = (nil, [:], [])
+        await journal.clearCache()
+        (state, versions, contents, pendingStateSnapshot) = (nil, [:], [], nil)
         // It holds names.
         let stateFileError: (any Error)?
         do {
@@ -134,15 +136,16 @@ actor DriveV3Storage: DriveCloudStorage, SpaceVaultLockParticipant {
         invalidateUnlockedCache()
     }
 
-    private func evictUnlockedMemory() {
+    private func evictUnlockedMemory() async {
         purgeStaleCachedMetadataIfNeeded()
+        await journal.clearCache()
     }
 
     private func purgeStaleCachedMetadataIfNeeded() {
         let currentLocal = cacheEpoch.current()
         let currentRegistry = lockRegistry.currentEpoch(for: spaceURI)
         if stateLocalEpoch != currentLocal || stateRegistryEpoch != currentRegistry {
-            (state, versions, contents) = (nil, [:], [])
+            (state, versions, contents, pendingStateSnapshot) = (nil, [:], [], nil)
         }
     }
 
@@ -153,13 +156,14 @@ actor DriveV3Storage: DriveCloudStorage, SpaceVaultLockParticipant {
     private func rememberIfUnlocked(
         _ next: DriveV3State,
         unchanged: Bool = false,
+        persist: Bool = true,
         epochs: (local: UInt64, registry: UInt64)
     ) throws {
         guard cacheEpoch.current() == epochs.local,
               lockRegistry.currentEpoch(for: spaceURI) == epochs.registry else {
             throw DriveError.vaultLocked
         }
-        remember(next, unchanged: unchanged, localEpoch: epochs.local, registryEpoch: epochs.registry)
+        remember(next, unchanged: unchanged, persist: persist, localEpoch: epochs.local, registryEpoch: epochs.registry)
     }
 
     private func current() async throws -> DriveV3State {
@@ -184,6 +188,7 @@ actor DriveV3Storage: DriveCloudStorage, SpaceVaultLockParticipant {
     func remember(
         _ next: DriveV3State,
         unchanged: Bool = false,
+        persist: Bool = true,
         localEpoch: UInt64? = nil,
         registryEpoch: UInt64? = nil
     ) {
@@ -199,13 +204,37 @@ actor DriveV3Storage: DriveCloudStorage, SpaceVaultLockParticipant {
         stateLocalEpoch = localEpoch ?? currentLocal
         stateRegistryEpoch = registryEpoch ?? currentRegistry
         // Without the file, the next launch reads the whole list again.
-        if !unchanged { try? known?.write(next) }
+        if !unchanged {
+            if persist {
+                writeStateSnapshot(next)
+            } else {
+                pendingStateSnapshot = next
+            }
+        }
+    }
+
+    private func flushPendingStateSnapshot() {
+        purgeStaleCachedMetadataIfNeeded()
+        guard let pending = pendingStateSnapshot else { return }
+        writeStateSnapshot(pending)
+    }
+
+    private func writeStateSnapshot(_ next: DriveV3State) {
+        pendingStateSnapshot = nil
+        guard let known else { return }
+        if (try? known.write(next)) != nil {
+#if DEBUG
+            stateFileWriteCountForTesting += 1
+#endif
+        }
     }
 
 #if DEBUG
     var hasCachedStateForTesting: Bool { state != nil }
     var cachedVersionCountForTesting: Int { versions.count }
     var cachedContentCountForTesting: Int { contents.count }
+    private(set) var stateFileWriteCountForTesting = 0
+    var hasPendingStateSnapshotForTesting: Bool { pendingStateSnapshot != nil }
 #endif
 
     // MARK: Cleaning up
@@ -285,11 +314,12 @@ actor DriveV3Storage: DriveCloudStorage, SpaceVaultLockParticipant {
         var stored = state.storedVersions
         var edits = DriveV3Edits(put: try (changes.folders + changes.items).map { try Self.item($0, stored) },
                                  remove: [], contents: [], dropContents: [])
+        defer { flushPendingStateSnapshot() }
         if !changes.uploads.isEmpty {
             if !edits.put.isEmpty {
                 let epochs = currentCacheEpochs()
                 state = try await store.commit(edits, on: state)
-                try rememberIfUnlocked(state, epochs: epochs)
+                try rememberIfUnlocked(state, persist: false, epochs: epochs)
                 edits.put = []
             }
             let originals = Dictionary(catalog.items.values.flatMap(\.versions).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -316,7 +346,7 @@ actor DriveV3Storage: DriveCloudStorage, SpaceVaultLockParticipant {
                     return DriveV3Edits(put: try group.map { try Self.item($0.item, known) }, remove: [],
                                         contents: prepared.flatMap(\.contents), dropContents: [])
                 })
-                try rememberIfUnlocked(next, epochs: epochs)
+                try rememberIfUnlocked(next, persist: false, epochs: epochs)
                 state = next
                 stored = next.storedVersions
                 done += versions.reduce(0) { $0 + $1.size }
@@ -327,7 +357,7 @@ actor DriveV3Storage: DriveCloudStorage, SpaceVaultLockParticipant {
         if !edits.put.isEmpty || !edits.remove.isEmpty || !edits.dropContents.isEmpty {
             let epochs = currentCacheEpochs()
             state = try await store.commit(edits, on: state)
-            try rememberIfUnlocked(state, epochs: epochs)
+            try rememberIfUnlocked(state, persist: false, epochs: epochs)
         }
         return try state.catalog()
     }

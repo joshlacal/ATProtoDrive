@@ -157,7 +157,7 @@ actor TeamDriveStorage: DriveCloudStorage {
     // MARK: - Policy & Vault Lifecycle
 
     func checkPolicy() async throws {
-        try await store.host.checkPolicy()
+        try await store.verifyPolicy(forceRefresh: true)
     }
 
     func isEncrypted() async throws -> Bool {
@@ -170,12 +170,12 @@ actor TeamDriveStorage: DriveCloudStorage {
 
     /// Initializes the Labyrinth vault and empty sequence-1 head for a newly created Team Shared Drive Space.
     func initializeVault(recoveryCode: String) async throws -> DriveCatalog {
-        try await store.host.checkPolicy()
+        try await store.verifyPolicy(forceRefresh: true)
         return try await v3Storage.create(recoveryCode: recoveryCode)
     }
 
     func unlock(with recoveryCode: String) async throws {
-        try await store.host.checkPolicy()
+        try await store.verifyPolicy()
         try await v3Storage.unlock(with: recoveryCode)
     }
 
@@ -199,13 +199,13 @@ actor TeamDriveStorage: DriveCloudStorage {
 
     func load() async throws -> DriveCatalog {
         try Task.checkCancellation()
-        try await store.host.checkPolicy()
+        try await store.verifyPolicy()
         return try await v3Storage.load()
     }
 
     func latestRevision() async throws -> Int {
         try Task.checkCancellation()
-        try await store.host.checkPolicy()
+        try await store.verifyPolicy()
         return try await v3Storage.latestRevision()
     }
 
@@ -224,7 +224,7 @@ actor TeamDriveStorage: DriveCloudStorage {
         progress: @escaping DriveProgress
     ) async throws -> DriveCatalog {
         try Task.checkCancellation()
-        try await store.host.checkPolicy()
+        try await store.verifyPolicy()
         return try await v3Storage.commit(catalog, replacing: before, from: source, progress: progress)
     }
 }

@@ -112,6 +112,21 @@ actor DriveV3Store: SpaceVaultLockParticipant {
         let registryEpoch: UInt64
     }
 
+    private struct VerifiedPolicy {
+        let instant: ContinuousClock.Instant
+        let localEpoch: UInt64
+        let registryEpoch: UInt64
+    }
+
+    private struct InFlightPolicyCheck {
+        let id: UUID
+        let localEpoch: UInt64
+        let registryEpoch: UInt64
+        let task: Task<Void, any Error>
+        var waiters: Set<UUID>
+    }
+
+    static let defaultPolicyCacheTTL: Duration = .seconds(30)
     private static let attempts = 3
     private static let maximumSingleReads = 50
     private static let maximumOpenedParts = 4
@@ -121,11 +136,14 @@ actor DriveV3Store: SpaceVaultLockParticipant {
     let marks: any DriveV3MarkStore
     let lockRegistry: SpaceVaultLockRegistry
     private let vaultStore: any DriveVaultKeyStore
+    private let policyCacheTTL: Duration
     private let unlockedEpoch = AtomicEpoch()
     private let activePartsBox = ActivePartTasksBox()
     /// How long to wait, each time, for a server too busy for even one upload.
     let busyWaits: [Duration]
     private var unlocked: UnlockedKeys?
+    private var policyVerified: VerifiedPolicy?
+    private var inFlightPolicy: InFlightPolicyCheck?
     /// Blocks in each new part. It shrinks when the server refuses a blob as too large.
     var partBlocks = DriveV3Content.maximumPartBlocks
     /// Recently opened parts, oldest first. Neighboring blocks share one download.
@@ -137,7 +155,8 @@ actor DriveV3Store: SpaceVaultLockParticipant {
         vaultStore: any DriveVaultKeyStore,
         marks: any DriveV3MarkStore,
         busyWaits: [Duration] = [.seconds(1), .seconds(2), .seconds(4)],
-        lockRegistry: SpaceVaultLockRegistry = .shared
+        lockRegistry: SpaceVaultLockRegistry = .shared,
+        policyCacheTTL: Duration = DriveV3Store.defaultPolicyCacheTTL
     ) {
         self.busyWaits = busyWaits
         self.space = space
@@ -145,6 +164,7 @@ actor DriveV3Store: SpaceVaultLockParticipant {
         self.vaultStore = vaultStore
         self.marks = marks
         self.lockRegistry = lockRegistry
+        self.policyCacheTTL = policyCacheTTL
         lockRegistry.register(self, for: space)
     }
 
@@ -194,6 +214,9 @@ actor DriveV3Store: SpaceVaultLockParticipant {
         unlockedEpoch.bump()
         activePartsBox.cancelAll()
         unlocked = nil
+        policyVerified = nil
+        inFlightPolicy?.task.cancel()
+        inFlightPolicy = nil
         for entry in openedParts {
             entry.bytes.cancel()
         }
@@ -216,6 +239,15 @@ actor DriveV3Store: SpaceVaultLockParticipant {
         if let unlocked, unlocked.localEpoch != localEpoch || unlocked.registryEpoch != registryEpoch {
             self.unlocked = nil
         }
+        if let verified = policyVerified,
+           verified.localEpoch != localEpoch || verified.registryEpoch != registryEpoch {
+            policyVerified = nil
+        }
+        if let current = inFlightPolicy,
+           current.localEpoch != localEpoch || current.registryEpoch != registryEpoch {
+            current.task.cancel()
+            inFlightPolicy = nil
+        }
         if !openedParts.isEmpty {
             let stale = openedParts.filter { $0.localEpoch != localEpoch || $0.registryEpoch != registryEpoch }
             for entry in stale {
@@ -223,6 +255,134 @@ actor DriveV3Store: SpaceVaultLockParticipant {
                 entry.bytes.cancel()
             }
             openedParts.removeAll { $0.localEpoch != localEpoch || $0.registryEpoch != registryEpoch }
+        }
+    }
+
+    // MARK: Policy
+
+    func verifyPolicy(forceRefresh: Bool = false) async throws {
+        try Task.checkCancellation()
+        purgeStaleUnlocked()
+        let localEpoch = unlockedEpoch.current()
+        let registryEpoch = lockRegistry.currentEpoch(for: space)
+        if !forceRefresh,
+           let verified = policyVerified,
+           verified.localEpoch == localEpoch,
+           verified.registryEpoch == registryEpoch,
+           policyCacheTTL > .zero,
+           ContinuousClock.now < verified.instant.advanced(by: policyCacheTTL) {
+            return
+        }
+        if forceRefresh {
+            policyVerified = nil
+        }
+        let checkID: UUID
+        let task: Task<Void, any Error>
+        let waiterID = UUID()
+        if !forceRefresh,
+           var current = inFlightPolicy,
+           current.localEpoch == localEpoch,
+           current.registryEpoch == registryEpoch {
+            checkID = current.id
+            task = current.task
+            current.waiters.insert(waiterID)
+            inFlightPolicy = current
+        } else {
+            let id = UUID()
+            let host = host
+            let created = Task {
+                try await host.checkPolicy()
+            }
+            checkID = id
+            task = created
+            if !forceRefresh {
+                inFlightPolicy = InFlightPolicyCheck(
+                    id: id,
+                    localEpoch: localEpoch,
+                    registryEpoch: registryEpoch,
+                    task: created,
+                    waiters: [waiterID]
+                )
+            }
+        }
+        do {
+            try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                if forceRefresh {
+                    task.cancel()
+                } else {
+                    Task { await self.cancelPolicyWaiter(waiterID, for: checkID) }
+                }
+            }
+        } catch {
+            if !forceRefresh {
+                finishPolicyWaiter(waiterID, for: checkID)
+            }
+            if policyVerified?.localEpoch == localEpoch && policyVerified?.registryEpoch == registryEpoch {
+                policyVerified = nil
+            }
+            throw error
+        }
+        if !forceRefresh {
+            finishPolicyWaiter(waiterID, for: checkID)
+        }
+        try Task.checkCancellation()
+        guard unlockedEpoch.current() == localEpoch,
+              lockRegistry.currentEpoch(for: space) == registryEpoch else {
+            policyVerified = nil
+            return
+        }
+        if policyCacheTTL > .zero {
+            policyVerified = VerifiedPolicy(
+                instant: ContinuousClock.now,
+                localEpoch: localEpoch,
+                registryEpoch: registryEpoch
+            )
+        }
+    }
+
+    func invalidatePolicyCacheIfNeeded(for error: any Error) {
+        if let driveError = error as? DriveError {
+            switch driveError {
+            case .wrongPolicy, .uploadPermissionMissing, .readOnly, .notConfigured, .groupAuthorityRequired, .vaultLocked:
+                policyVerified = nil
+                inFlightPolicy?.task.cancel()
+                inFlightPolicy = nil
+            default:
+                break
+            }
+            return
+        }
+        if let serverError = error as? any DriveV3ServerError {
+            if serverError.statusCode == 401
+                || serverError.statusCode == 403
+                || ["SpaceNotFound", "ScopeMissingError", "Unauthorized", "Forbidden"].contains(serverError.name) {
+                policyVerified = nil
+                inFlightPolicy?.task.cancel()
+                inFlightPolicy = nil
+            }
+        }
+    }
+
+    private func cancelPolicyWaiter(_ waiterID: UUID, for checkID: UUID) {
+        guard var current = inFlightPolicy, current.id == checkID else { return }
+        current.waiters.remove(waiterID)
+        if current.waiters.isEmpty {
+            current.task.cancel()
+            inFlightPolicy = nil
+        } else {
+            inFlightPolicy = current
+        }
+    }
+
+    private func finishPolicyWaiter(_ waiterID: UUID, for checkID: UUID) {
+        guard var current = inFlightPolicy, current.id == checkID else { return }
+        current.waiters.remove(waiterID)
+        if current.waiters.isEmpty {
+            inFlightPolicy = nil
+        } else {
+            inFlightPolicy = current
         }
     }
 
@@ -391,6 +551,7 @@ actor DriveV3Store: SpaceVaultLockParticipant {
         for attempt in 0...Self.attempts {
             // Read before the head, because another process may move it forward meanwhile.
             let mark = try marks.mark(for: space)
+            var fetchedHead: DriveV3Head?
             if let base = cached {
                 guard let head = try await acceptedHead(after: mark, keys, &failure) else { continue }
                 guard head.sequence >= base.sequence else { throw DriveError.rolledBack }
@@ -398,9 +559,16 @@ actor DriveV3Store: SpaceVaultLockParticipant {
                     if matches(base, head) { return base }
                     cached = nil
                 }
+                fetchedHead = head
             }
             let rev = try await host.latestRev()
-            guard let head = try await acceptedHead(after: mark, keys, &failure) else { continue }
+            let head: DriveV3Head
+            if let existing = fetchedHead {
+                head = existing
+            } else {
+                guard let current = try await acceptedHead(after: mark, keys, &failure) else { continue }
+                head = current
+            }
             guard var state = try await items(from: attempt < Self.attempts ? cached : nil, keys) else { continue }
             guard matches(state, head) else {
                 failure = .invalidData
