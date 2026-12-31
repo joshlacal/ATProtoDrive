@@ -550,6 +550,7 @@ private enum ActiveSpaceSyncPass {
 struct SpaceDriveStorage: DriveBlockStorage {
     static let personalType = "blue.catbird.drive.library"
     static let shareType = "blue.catbird.drive.share"
+    static let publicLinkType = "blue.catbird.drive.link"
     static let vaultCollection = DriveSpaceVaultDescriptor.collection
     static let revisionCollection = "blue.catbird.drive.revision"
     static let blockCollection = "blue.catbird.drive.block"
@@ -592,7 +593,7 @@ struct SpaceDriveStorage: DriveBlockStorage {
         }
     }
 
-    enum Access: Sendable { case personal, outgoing, reader }
+    enum Access: Sendable { case personal, outgoing, publicLink, reader }
     let access: Access
     let wire: Transport
     let spaceURI: String
@@ -692,8 +693,12 @@ struct SpaceDriveStorage: DriveBlockStorage {
             fetch: fetch,
             validate: { summary in
                 switch (access, summary) {
-                case (.personal, .personal), (.outgoing, .memberList(false, false, _, false, false)): return
-                default: throw DriveError.wrongPolicy
+                case (.personal, .personal),
+                     (.outgoing, .memberList(false, false, _, false, false)),
+                     (.publicLink, .memberList(true, false, _, _, _)):
+                    return
+                default:
+                    throw DriveError.wrongPolicy
                 }
             }
         )

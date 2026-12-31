@@ -384,6 +384,7 @@ extension DriveWorkspace {
                         }
                     }
                 }
+                Button("Share Link…", systemImage: "link.badge.plus") { model.selection = ids; model.dialog = .shareLink }
                 Button("Share a Copy…", systemImage: "person.badge.plus") { model.selection = ids; model.dialog = .share }
             }
             Divider()

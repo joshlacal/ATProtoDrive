@@ -754,6 +754,10 @@ public final class SpaceDetailModel {
             policyUnion = .comAtprotoPersonalspacePolicy(ComAtprotoPersonalspacePolicy())
         case .memberList:
             policyUnion = .comAtprotoMemberspacePolicy(ComAtprotoMemberspacePolicy())
+        case .publicRead:
+            policyUnion = .comAtprotoMemberspacePolicy(
+                ComAtprotoMemberspacePolicy(publicRead: true, publicWrite: false)
+            )
         case .public:
             policyUnion = .comAtprotoMemberspacePolicy(
                 ComAtprotoMemberspacePolicy(publicRead: true, publicWrite: true)

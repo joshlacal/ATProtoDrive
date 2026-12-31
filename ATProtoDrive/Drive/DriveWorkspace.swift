@@ -1319,6 +1319,11 @@ struct DriveWorkspace: View {
                 Spacer(minLength: 4)
                 if !model.selection.isEmpty {
                     if !compactControls && model.query.section != .trash {
+                        if !model.readOnly && !accounts.accounts.isEmpty {
+                            Button("Share Link…", systemImage: "link.badge.plus") { model.dialog = .shareLink }
+                                .labelStyle(.iconOnly)
+                                .help("Create an encrypted zero-knowledge share link")
+                        }
                         if !model.readOnly {
                             Button("Move to…", systemImage: "folder") { model.movePopoverPresented = true }
                                 .labelStyle(.iconOnly)
