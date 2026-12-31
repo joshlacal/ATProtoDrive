@@ -327,6 +327,28 @@ actor DriveDomainStateStore {
         return catalog.ancestors(of: item).contains { hiddenIDs.contains($0.id) }
     }
 
+    nonisolated static func isPinned(item: DriveItem, pinnedIDs: Set<UUID>, in catalog: DriveCatalog) -> Bool {
+        guard !pinnedIDs.isEmpty else { return false }
+        if pinnedIDs.contains(item.id) { return true }
+        return catalog.ancestors(of: item).contains { pinnedIDs.contains($0.id) }
+    }
+
+    nonisolated static func descendantItemIDs(
+        of item: DriveItem,
+        in catalog: DriveCatalog,
+        includeFolders: Bool
+    ) -> Set<UUID> {
+        guard item.isFolder else { return [] }
+        return Set(
+            catalog.items.values.compactMap { candidate in
+                guard !catalog.isTrashed(candidate) else { return nil }
+                if !includeFolders && candidate.isFolder { return nil }
+                guard catalog.ancestors(of: candidate).contains(where: { $0.id == item.id }) else { return nil }
+                return candidate.id
+            }
+        )
+    }
+
     func mappedUUID(forClientID clientID: String) -> UUID? {
         reloadFromDisk().clientIDEntries.first(where: { $0.clientID == clientID })?.itemID
     }

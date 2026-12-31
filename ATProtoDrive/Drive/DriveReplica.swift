@@ -361,8 +361,9 @@ actor DriveReplica: DriveBlockStorage {
         version.blocks == nil ? list(of: version) != nil : await disk.contains(version)
     }
 
-    /// Returns the IDs of non-trashed items in `catalog` whose current contents are available locally.
-    /// Folders are considered pinned when all non-trashed descendant files (if any) are cached locally.
+    /// Returns the IDs of non-trashed items in `catalog` whose current contents are cached locally on disk.
+    /// Folders are included when all non-trashed descendant files (if any) have their current blocks cached locally.
+    /// Explicit user pin intent is tracked separately in `DriveDomainStateStore.pinnedItemIDs`.
     func offlineItemAvailability(for catalog: DriveCatalog) async -> Set<UUID> {
         guard (try? state()) != nil else { return [] }
         var cachedFiles = Set<UUID>()

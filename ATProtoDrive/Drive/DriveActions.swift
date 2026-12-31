@@ -355,6 +355,24 @@ extension DriveWorkspace {
                     revealInFinderOrSave(ids)
                 }
             }
+            if model.supportsOfflinePinning {
+                let offlineState = model.offlineSelectionState(for: ids)
+                if offlineState.canKeepOffline || offlineState.canFreeUpSpace {
+                    Divider()
+                    if offlineState.canKeepOffline {
+                        Button("Keep Offline", systemImage: "pin") {
+                            model.setOfflinePinned(true, for: ids)
+                        }
+                        .disabled(model.busy != nil)
+                    }
+                    if offlineState.canFreeUpSpace {
+                        Button("Free Up Space", systemImage: "icloud.and.arrow.down") {
+                            model.setOfflinePinned(false, for: ids)
+                        }
+                        .disabled(model.busy != nil)
+                    }
+                }
+            }
             Button(isMountedInFinder ? "Save Copy to Finder…" : "Save to Finder…", systemImage: "square.and.arrow.down") {
                 model.selection = ids
                 saveToFinder()

@@ -157,6 +157,7 @@ struct DriveOfflineSyncLensView: View {
     enum AvailabilityFilter: String, CaseIterable, Identifiable, Sendable {
         case all = "All"
         case pinned = "Pinned"
+        case cached = "Cached"
         case cloudOnly = "Cloud Only"
 
         var id: String { rawValue }
@@ -205,6 +206,7 @@ struct DriveOfflineSyncLensView: View {
     nonisolated static func filterItems(
         _ items: [DriveItem],
         pinnedIDs: Set<UUID>,
+        cachedIDs: Set<UUID> = [],
         availability: AvailabilityFilter,
         query: String
     ) -> [DriveItem] {
@@ -213,7 +215,8 @@ struct DriveOfflineSyncLensView: View {
             switch availability {
             case .all: break
             case .pinned: guard pinnedIDs.contains(item.id) else { return false }
-            case .cloudOnly: guard !pinnedIDs.contains(item.id) else { return false }
+            case .cached: guard !pinnedIDs.contains(item.id) && cachedIDs.contains(item.id) else { return false }
+            case .cloudOnly: guard !pinnedIDs.contains(item.id) && !cachedIDs.contains(item.id) else { return false }
             }
             if trimmed.isEmpty { return true }
             return item.name.localizedStandardContains(trimmed)
@@ -230,13 +233,8 @@ struct DriveOfflineSyncLensView: View {
             }
     }
 
-    private var filteredItems: [DriveItem] {
-        Self.filterItems(
-            allNonTrashedItems,
-            pinnedIDs: model.pinnedOfflineItemIDs,
-            availability: availabilityFilter,
-            query: filterText
-        )
+    private func effectivePinnedIDs(for items: [DriveItem]) -> Set<UUID> {
+        Set(items.filter { model.isItemPinnedOffline($0) }.map(\.id))
     }
 
     private var isFiltered: Bool {
@@ -245,10 +243,19 @@ struct DriveOfflineSyncLensView: View {
 
     var body: some View {
         let allItems = allNonTrashedItems
-        let visibleItems = filteredItems
+        let pinnedIDs = effectivePinnedIDs(for: allItems)
+        let cachedIDs = model.cachedOfflineItemIDs
+        let visibleItems = Self.filterItems(
+            allItems,
+            pinnedIDs: pinnedIDs,
+            cachedIDs: cachedIDs,
+            availability: availabilityFilter,
+            query: filterText
+        )
         let folderSizes = Self.folderLogicalSizes(in: model.catalog)
-        let totalPinnedCount = allItems.filter { model.pinnedOfflineItemIDs.contains($0.id) }.count
-        let totalCloudOnlyCount = max(0, allItems.count - totalPinnedCount)
+        let totalPinnedCount = allItems.filter { pinnedIDs.contains($0.id) }.count
+        let totalCachedCount = allItems.filter { !pinnedIDs.contains($0.id) && cachedIDs.contains($0.id) }.count
+        let totalCloudOnlyCount = max(0, allItems.count - totalPinnedCount - totalCachedCount)
 
         VStack(spacing: 0) {
             DriveWorkspaceLensHeaderBar(
@@ -266,6 +273,7 @@ struct DriveOfflineSyncLensView: View {
                         allItems: allItems,
                         visibleItems: visibleItems,
                         totalPinnedCount: totalPinnedCount,
+                        totalCachedCount: totalCachedCount,
                         totalCloudOnlyCount: totalCloudOnlyCount,
                         folderSizes: folderSizes
                     )
@@ -296,6 +304,7 @@ struct DriveOfflineSyncLensView: View {
         allItems: [DriveItem],
         visibleItems: [DriveItem],
         totalPinnedCount: Int,
+        totalCachedCount: Int,
         totalCloudOnlyCount: Int,
         folderSizes: [UUID: Int64]
     ) -> some View {
@@ -306,6 +315,7 @@ struct DriveOfflineSyncLensView: View {
                     totalCount: allItems.count,
                     visibleCount: visibleItems.count,
                     pinnedCount: totalPinnedCount,
+                    cachedCount: totalCachedCount,
                     cloudOnlyCount: totalCloudOnlyCount
                 )
                 Divider()
@@ -370,6 +380,7 @@ struct DriveOfflineSyncLensView: View {
         totalCount: Int,
         visibleCount: Int,
         pinnedCount: Int,
+        cachedCount: Int,
         cloudOnlyCount: Int
     ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -424,6 +435,7 @@ struct DriveOfflineSyncLensView: View {
             HStack(spacing: 8) {
                 filterPill(.all, count: totalCount)
                 filterPill(.pinned, count: pinnedCount)
+                filterPill(.cached, count: cachedCount)
                 filterPill(.cloudOnly, count: cloudOnlyCount)
 
                 Spacer(minLength: 12)
@@ -556,17 +568,27 @@ struct DriveOfflineSyncLensView: View {
         .padding(.vertical, 8)
     }
 
+    private func offlineAvailabilityLabel(for availability: DriveOfflineAvailability) -> String {
+        switch availability {
+        case .pinned: "Pinned"
+        case .cached: "Cached"
+        case .cloudOnly: "Cloud Only"
+        }
+    }
+
     private func offlineItemRow(
         _ item: DriveItem,
         status: DriveReplica.Status,
         folderSizes: [UUID: Int64]
     ) -> some View {
-        let isPinned = model.pinnedOfflineItemIDs.contains(item.id)
+        let availability = model.offlineAvailability(for: item)
+        let isPinned = availability == .pinned
         let isToggling = model.togglingOfflineItemIDs.contains(item.id)
         let isHovered = hoveredItemID == item.id
         let parents = model.catalog.ancestors(of: item).map(\.name)
         let subtitlePath = parents.isEmpty ? nil : parents.joined(separator: " › ")
         let itemSize = item.isFolder ? (folderSizes[item.id] ?? 0) : (item.current?.size ?? 0)
+        let availabilityLabel = offlineAvailabilityLabel(for: availability)
 
         return HStack(spacing: 12) {
             HStack(spacing: 10) {
@@ -593,6 +615,16 @@ struct DriveOfflineSyncLensView: View {
                 }
                 Spacer(minLength: 4)
                 if isHovered {
+                    if availability == .cached && !isToggling && !model.isItemPendingUpload(item) {
+                        Button("Free Space") {
+                            model.setOfflinePinned(false, for: item)
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .disabled(model.busy != nil)
+                        .help("Remove local cached copy of \(item.name)")
+                    }
                     Button("Reveal") {
                         reveal(item)
                     }
@@ -624,7 +656,7 @@ struct DriveOfflineSyncLensView: View {
                     .controlSize(.mini)
                     .disabled(model.busy != nil)
                 }
-                Text(isPinned ? "Pinned" : "Cloud Only")
+                Text(availabilityLabel)
                     .font(.caption)
                     .foregroundStyle(isPinned ? .primary : .secondary)
             }

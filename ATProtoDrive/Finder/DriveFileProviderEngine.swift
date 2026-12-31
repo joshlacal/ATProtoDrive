@@ -2032,7 +2032,13 @@ actor DriveFileProviderEngine {
                 }
             }
             if !evictedIDs.isEmpty {
-                let unpinned = try await stateStore.setPinned(evictedIDs, pinned: false)
+                var idsToUnpin = evictedIDs
+                for item in targetItems where evictedIDs.contains(item.id) && item.isFolder {
+                    idsToUnpin.formUnion(
+                        DriveDomainStateStore.descendantItemIDs(of: item, in: snapshot.catalog, includeFolders: true)
+                    )
+                }
+                let unpinned = try await stateStore.setPinned(idsToUnpin, pinned: false)
                 if !unpinned {
                     try? await stateStore.bumpStateVersion()
                 }

@@ -718,6 +718,18 @@ struct DriveWorkspace: View {
                     try await finderController.unmountAccountForOfflineRemoval(account: account)
                 }
             }
+            model.onEvictFinderItems = { [weak finderController] itemIDs in
+                guard let finderController, !finderController.isDisabled else { return }
+                let domainID: String
+                if let teamDrive {
+                    domainID = finderController.domainID(forTeamSpaceURI: teamDrive.spaceURI)
+                } else if let account {
+                    domainID = finderController.domainID(for: account.id)
+                } else {
+                    return
+                }
+                await finderController.evictItemsInFinder(domainID: domainID, itemIDs: itemIDs)
+            }
             model.onLocalChange = { [weak finderController] accountID in
                 finderController?.notifyLocalChange(accountID: accountID)
             }

@@ -2521,6 +2521,88 @@ struct DriveBackgroundSyncTests {
         #expect(!evictedIDs.contains(pendingID))
     }
 
+    @MainActor @Test func evictDownloadedCopiesSkipsExplicitlyPinnedFilesAndPinnedFolderDescendants() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let stateRoot = dir.root.appendingPathComponent("SyncState", isDirectory: true)
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        let ledger = DriveSignalLedger(root: stateRoot, useDarwinWakeup: false)
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+
+        let v3Host = DriveV3FakeHost()
+        let v3Storage = try DriveV3Desk(v3Host, in: dir.root).storage()
+        _ = try await v3Storage.create(recoveryCode: DriveSpaceCipher.generateRecoveryCode())
+
+        let initialCatalog = try await v3Storage.load()
+        var draft = initialCatalog
+        let pinnedFolderID = try draft.createFolder(named: "PinnedFolder", parent: nil)
+        _ = try await v3Storage.save(draft, replacing: initialCatalog)
+
+        let pinnedFileImport = try await DriveFiles.text(
+            "explicitly pinned file",
+            named: "PinnedDoc.txt",
+            parent: nil,
+            catalog: try await v3Storage.load(),
+            storage: v3Storage
+        )
+        let pinnedFileID = try #require(pinnedFileImport.selection.first)
+
+        let folderChildImport = try await DriveFiles.text(
+            "file inside pinned folder",
+            named: "ChildInPinnedFolder.txt",
+            parent: pinnedFolderID,
+            catalog: try await v3Storage.load(),
+            storage: v3Storage
+        )
+        let folderChildID = try #require(folderChildImport.selection.first)
+
+        let unpinnedFileImport = try await DriveFiles.text(
+            "unpinned cached file",
+            named: "TempCache.txt",
+            parent: nil,
+            catalog: try await v3Storage.load(),
+            storage: v3Storage
+        )
+        let unpinnedFileID = try #require(unpinnedFileImport.selection.first)
+
+        let library = DriveLibrary(root: dir.root.appendingPathComponent("Library", isDirectory: true))
+        let replica = library.replica(for: owner)
+        _ = try await replica.sync(with: v3Storage, owner: owner, enable: true, downloadAllBlocks: true)
+
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: stateRoot)
+        _ = try await stateStore.setPinned([pinnedFileID, pinnedFolderID], pinned: true)
+
+        let mock = MockBridgeState()
+        mock.withLock { state in
+            state.domains = [
+                DriveFinderDomainInfo(rawID: domainID, displayName: "My Drive - owner.test", userEnabled: true)
+            ]
+        }
+        let controller = DriveFinderController(
+            library: library,
+            configStore: configStore,
+            signalLedger: ledger,
+            isDisabled: false,
+            bridge: mock.makeBridge()
+        )
+        await controller.refresh()
+
+        let result = await controller.evictDownloadedCopies(accountID: owner)
+        #expect(result.evictedItemCount == 1)
+        #expect(result.skippedPendingCount == 0)
+        #expect(result.skippedPinnedCount == 2)
+
+        let evictedIDs = mock.withLock { $0.evictedItems.map(\.itemID) }
+        #expect(evictedIDs == [unpinnedFileID])
+        #expect(!evictedIDs.contains(pinnedFileID))
+        #expect(!evictedIDs.contains(folderChildID))
+
+        // Pin records remain intact after bulk eviction.
+        let remainingPins = await stateStore.pinnedItemIDs()
+        #expect(remainingPins == [pinnedFileID, pinnedFolderID])
+    }
+
     @Test func backgroundSyncRunnerNetworkGatingLowPowerModeWakeAndMissingAccountAuth() async throws {
         let dir = try DriveTestDirectory()
         defer { dir.cleanUp() }

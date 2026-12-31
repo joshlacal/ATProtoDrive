@@ -31,6 +31,51 @@ enum DriveSort: String, CaseIterable, Identifiable, Sendable {
     var id: Self { self }
 }
 
+enum DriveOfflineAvailability: Equatable, Sendable {
+    case pinned
+    case cached
+    case cloudOnly
+
+    var label: String {
+        switch self {
+        case .pinned: "Pinned Offline"
+        case .cached: "Cached Locally"
+        case .cloudOnly: "Cloud Only"
+        }
+    }
+}
+
+struct DriveOfflineSelectionState: Equatable, Sendable {
+    let totalCount: Int
+    let pinnedCount: Int
+    let cachedCount: Int
+    let cloudOnlyCount: Int
+    let pendingCount: Int
+    let hasEvictableItem: Bool
+
+    var canKeepOffline: Bool {
+        totalCount > 0 && pinnedCount < totalCount
+    }
+
+    var canFreeUpSpace: Bool {
+        hasEvictableItem
+    }
+
+    var summaryText: String {
+        var parts: [String] = []
+        if pinnedCount > 0 {
+            parts.append("\(pinnedCount.formatted()) pinned")
+        }
+        if cachedCount > 0 {
+            parts.append("\(cachedCount.formatted()) cached")
+        }
+        if cloudOnlyCount > 0 {
+            parts.append("\(cloudOnlyCount.formatted()) cloud only")
+        }
+        return parts.isEmpty ? "Cloud Only" : parts.joined(separator: " · ")
+    }
+}
+
 enum DriveFilter: String, CaseIterable, Identifiable, Sendable {
     case all = "All types", folders = "Folders", images = "Images", documents = "Documents", media = "Audio & video", archives = "Archives"
     var id: Self { self }
@@ -391,6 +436,7 @@ final class DriveBrowser {
     var onTeamVaultLocked: (@MainActor (_ spaceURI: String) async -> Void)?
     var isFinderMounted: (@MainActor () -> Bool)?
     var onUnmountFromFinder: (@MainActor () async throws -> Void)?
+    var onEvictFinderItems: (@MainActor (_ itemIDs: Set<UUID>) async -> Void)?
     var onOpenFolder: (@MainActor (_ folder: DriveItem) -> Void)?
 
     var isMountedInFinder: Bool {
@@ -562,6 +608,8 @@ final class DriveBrowser {
         }
     }
     private(set) var pinnedOfflineItemIDs: Set<UUID> = []
+    private(set) var cachedOfflineItemIDs: Set<UUID> = []
+    private(set) var pendingOfflineItemIDs: Set<UUID> = []
     private(set) var togglingOfflineItemIDs: Set<UUID> = []
     @ObservationIgnored private var offlineAvailabilityTask: Task<Void, Never>?
     private(set) var usage: DriveUsage?
@@ -802,7 +850,7 @@ final class DriveBrowser {
         if isShowingStorageLens {
             refreshUsage()
         }
-        if activeLens == .offlineSync {
+        if loaded && offlineStatus != nil {
             refreshOfflineAvailability()
         }
     }
@@ -1149,6 +1197,7 @@ final class DriveBrowser {
             install(latest, index: builtIndex)
             loaded = true
             vaultLocked = false
+            refreshOfflineAvailability()
             if snapshot == nil { (rolledBack, repairPlan) = (false, nil) }
             selectDestination()
             setupRequired = false
@@ -1452,6 +1501,8 @@ final class DriveBrowser {
         offlineConflicts = []
         catalogLevelOfflineConflict = false
         pinnedOfflineItemIDs = []
+        cachedOfflineItemIDs = []
+        pendingOfflineItemIDs = []
         togglingOfflineItemIDs = []
         dropped = []
         syncAfterWrite = false
@@ -1893,47 +1944,228 @@ final class DriveBrowser {
         }
     }
 
+    var supportsOfflinePinning: Bool {
+        !readOnly && replica != nil && (account != nil || teamDrive != nil) && !vaultLocked
+    }
+
+    var finderDomainID: String? {
+        if let teamDrive {
+            return DriveDomainDescriptor.domainRawID(forTeamSpaceURI: teamDrive.spaceURI)
+        }
+        if let account, !readOnly {
+            return DriveDomainDescriptor.domainRawID(forAccountDID: account.id)
+        }
+        return nil
+    }
+
+    func isItemPinnedOffline(_ item: DriveItem) -> Bool {
+        DriveDomainStateStore.isPinned(item: item, pinnedIDs: pinnedOfflineItemIDs, in: catalog)
+    }
+
+    func isItemCachedOffline(_ item: DriveItem) -> Bool {
+        cachedOfflineItemIDs.contains(item.id)
+    }
+
+    func isItemPendingUpload(_ item: DriveItem) -> Bool {
+        guard !pendingOfflineItemIDs.isEmpty else { return false }
+        if pendingOfflineItemIDs.contains(item.id) { return true }
+        guard item.isFolder else { return false }
+        let descendants = DriveDomainStateStore.descendantItemIDs(of: item, in: catalog, includeFolders: false)
+        return !descendants.isDisjoint(with: pendingOfflineItemIDs)
+    }
+
+    func offlineAvailability(for item: DriveItem) -> DriveOfflineAvailability {
+        if isItemPinnedOffline(item) {
+            return .pinned
+        }
+        if isItemCachedOffline(item) {
+            return .cached
+        }
+        return .cloudOnly
+    }
+
+    func offlineSelectionState(for ids: Set<UUID>) -> DriveOfflineSelectionState {
+        let items = ids.compactMap { catalog.items[$0] }.filter { !catalog.isTrashed($0) }
+        var pinnedCount = 0
+        var cachedCount = 0
+        var cloudOnlyCount = 0
+        var pendingCount = 0
+        var hasEvictableItem = false
+
+        for item in items {
+            let availability = offlineAvailability(for: item)
+            let isPending = isItemPendingUpload(item)
+            if isPending {
+                pendingCount += 1
+            }
+            switch availability {
+            case .pinned:
+                pinnedCount += 1
+                if offlineStatus != nil && !isPending {
+                    hasEvictableItem = true
+                }
+            case .cached:
+                cachedCount += 1
+                if offlineStatus != nil && !isPending {
+                    hasEvictableItem = true
+                }
+            case .cloudOnly:
+                cloudOnlyCount += 1
+            }
+        }
+
+        return DriveOfflineSelectionState(
+            totalCount: items.count,
+            pinnedCount: pinnedCount,
+            cachedCount: cachedCount,
+            cloudOnlyCount: cloudOnlyCount,
+            pendingCount: pendingCount,
+            hasEvictableItem: hasEvictableItem
+        )
+    }
+
+    private func notifyFinderLocalChange() {
+        if let teamDrive {
+            onTeamLocalChange?(teamDrive.spaceURI)
+        } else {
+            onLocalChange?(account?.id)
+        }
+    }
+
     func refreshOfflineAvailability() {
-        guard loaded, let replica, offlineStatus != nil else {
+        guard loaded, let replica, offlineStatus != nil, let domainID = finderDomainID else {
             pinnedOfflineItemIDs = []
+            cachedOfflineItemIDs = []
+            pendingOfflineItemIDs = []
             return
         }
         offlineAvailabilityTask?.cancel()
         let snapshot = catalog
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: syncStateRoot)
         offlineAvailabilityTask = Task {
-            let available = await replica.offlineItemAvailability(for: snapshot)
+            let pinned = (try? await stateStore.prunePinned(against: snapshot)) ?? []
+            let cached = await replica.offlineItemAvailability(for: snapshot)
+            let pending = (try? await replica.pendingItemIDs()) ?? []
             guard !Task.isCancelled, !self.vaultLocked else { return }
-            self.pinnedOfflineItemIDs = available
+            self.pinnedOfflineItemIDs = pinned
+            self.cachedOfflineItemIDs = cached
+            self.pendingOfflineItemIDs = pending
         }
     }
 
     func setOfflinePinned(_ pinned: Bool, for item: DriveItem) {
-        guard loaded, let replica, !readOnly, busy == nil, !togglingOfflineItemIDs.contains(item.id) else { return }
+        setOfflinePinned(pinned, for: [item.id])
+    }
+
+    func setOfflinePinned(_ pinned: Bool, for ids: Set<UUID>) {
+        guard loaded, supportsOfflinePinning, let replica, let domainID = finderDomainID, busy == nil else { return }
+        let snapshot = catalog
+        let targets = ids
+            .compactMap { snapshot.items[$0] }
+            .filter { !snapshot.isTrashed($0) && !togglingOfflineItemIDs.contains($0.id) }
+        guard !targets.isEmpty else { return }
         guard offlineStatus != nil else {
             if pinned {
                 sync(enable: true)
             }
             return
         }
+        let targetIDs = Set(targets.map(\.id))
         let remote = source
-        let snapshot = catalog
-        togglingOfflineItemIDs.insert(item.id)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: syncStateRoot)
+        togglingOfflineItemIDs.formUnion(targetIDs)
         clearError(for: .workspace)
         Task {
-            defer { self.togglingOfflineItemIDs.remove(item.id) }
+            defer { self.togglingOfflineItemIDs.subtract(targetIDs) }
             do {
                 if pinned {
-                    try await replica.pinItem(item, in: snapshot, from: remote)
+                    for item in targets {
+                        try Task.checkCancellation()
+                        try await replica.pinItem(item, in: snapshot, from: remote)
+                    }
+                    let changed = try await stateStore.setPinned(targetIDs, pinned: true)
+                    if !changed {
+                        try? await stateStore.bumpStateVersion()
+                    }
                     guard !self.vaultLocked else { return }
-                    self.notice = "Pinned “\(item.name)” for offline use."
+                    self.notifyFinderLocalChange()
+                    if targets.count == 1, let only = targets.first {
+                        self.notice = "Pinned “\(only.name)” for offline use."
+                    } else {
+                        self.notice = "Pinned \(targets.count.formatted()) items for offline use."
+                    }
                 } else {
-                    _ = try await replica.evictItem(item, in: snapshot)
+                    let pendingIDs = (try? await replica.pendingItemIDs()) ?? []
+                    var evictedItems: [DriveItem] = []
+                    var skippedPendingCount = 0
+                    for item in targets {
+                        try Task.checkCancellation()
+                        let isPending: Bool
+                        if pendingIDs.contains(item.id) {
+                            isPending = true
+                        } else if item.isFolder {
+                            let descendants = DriveDomainStateStore.descendantItemIDs(
+                                of: item,
+                                in: snapshot,
+                                includeFolders: false
+                            )
+                            isPending = !descendants.isDisjoint(with: pendingIDs)
+                        } else {
+                            isPending = false
+                        }
+                        if isPending {
+                            skippedPendingCount += 1
+                            continue
+                        }
+                        _ = try await replica.evictItem(item, in: snapshot)
+                        evictedItems.append(item)
+                    }
                     guard !self.vaultLocked else { return }
-                    self.notice = "Evicted “\(item.name)” from local offline cache."
+                    if evictedItems.isEmpty && skippedPendingCount > 0 {
+                        throw DriveError.pendingChanges
+                    }
+                    if !evictedItems.isEmpty {
+                        var idsToUnpin = Set(evictedItems.map(\.id))
+                        var finderEvictIDs = Set<UUID>()
+                        for item in evictedItems {
+                            if item.isFolder {
+                                idsToUnpin.formUnion(
+                                    DriveDomainStateStore.descendantItemIDs(of: item, in: snapshot, includeFolders: true)
+                                )
+                                finderEvictIDs.formUnion(
+                                    DriveDomainStateStore.descendantItemIDs(of: item, in: snapshot, includeFolders: false)
+                                )
+                            } else {
+                                finderEvictIDs.insert(item.id)
+                            }
+                        }
+                        let changed = try await stateStore.setPinned(idsToUnpin, pinned: false)
+                        if !changed {
+                            try? await stateStore.bumpStateVersion()
+                        }
+                        if !finderEvictIDs.isEmpty {
+                            await self.onEvictFinderItems?(finderEvictIDs)
+                        }
+                        self.notifyFinderLocalChange()
+                        if evictedItems.count == 1, let only = evictedItems.first, skippedPendingCount == 0 {
+                            self.notice = "Freed local space for “\(only.name)”."
+                        } else if skippedPendingCount > 0 {
+                            let itemWord = evictedItems.count == 1 ? "item" : "items"
+                            let pendingWord = skippedPendingCount == 1 ? "pending item" : "pending items"
+                            self.notice = "Freed local space for \(evictedItems.count.formatted()) \(itemWord) · Kept \(skippedPendingCount.formatted()) \(pendingWord)."
+                        } else {
+                            self.notice = "Freed local space for \(evictedItems.count.formatted()) items."
+                        }
+                    }
                 }
-                let updated = await replica.offlineItemAvailability(for: self.catalog)
+                let latestCatalog = self.catalog
+                let updatedPinned = (try? await stateStore.prunePinned(against: latestCatalog)) ?? []
+                let updatedCached = await replica.offlineItemAvailability(for: latestCatalog)
+                let updatedPending = (try? await replica.pendingItemIDs()) ?? []
                 guard !self.vaultLocked else { return }
-                self.pinnedOfflineItemIDs = updated
+                self.pinnedOfflineItemIDs = updatedPinned
+                self.cachedOfflineItemIDs = updatedCached
+                self.pendingOfflineItemIDs = updatedPending
             } catch {
                 if error as? DriveError == .vaultLocked, self.isCloudVault {
                     self.handleVaultLocked()
@@ -2079,6 +2311,7 @@ final class DriveBrowser {
                 self.catalogLevelOfflineConflict = false
                 if preserve { self.comparison = nil }
                 await self.syncFinderConflictState(owner: owner, snapshot: result)
+                self.refreshOfflineAvailability()
                 if changed {
                     self.library.changed(self.libraryKey)
                     self.lastToken = self.library.token(self.libraryKey)
@@ -2283,6 +2516,8 @@ final class DriveBrowser {
             self.offlineConflicts = []
             self.catalogLevelOfflineConflict = false
             self.pinnedOfflineItemIDs = []
+            self.cachedOfflineItemIDs = []
+            self.pendingOfflineItemIDs = []
             self.comparison = nil
             self.expectedUndoRevision = nil
             self.library.changed(key)

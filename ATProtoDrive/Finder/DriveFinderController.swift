@@ -17,6 +17,19 @@ struct DriveEvictionResult: Equatable, Sendable {
     let evictedItemCount: Int
     let reclaimedBytes: Int64
     let skippedPendingCount: Int
+    let skippedPinnedCount: Int
+
+    init(
+        evictedItemCount: Int,
+        reclaimedBytes: Int64,
+        skippedPendingCount: Int,
+        skippedPinnedCount: Int = 0
+    ) {
+        self.evictedItemCount = evictedItemCount
+        self.reclaimedBytes = reclaimedBytes
+        self.skippedPendingCount = skippedPendingCount
+        self.skippedPinnedCount = skippedPinnedCount
+    }
 }
 
 /// High-level Menu Bar badge state reflecting both sync health and macOS approval gates.
@@ -1324,6 +1337,14 @@ final class DriveFinderController {
         return await evictDownloadedCopies(domainID: id, replica: replica)
     }
 
+    /// Evicts specific materialized items from Finder when the domain is user-enabled.
+    func evictItemsInFinder(domainID: String, itemIDs: Set<UUID>) async {
+        guard !isDisabled, !itemIDs.isEmpty, userEnabledDomainIDs.contains(domainID) else { return }
+        for itemID in itemIDs {
+            try? await bridge.evictItem(domainID, itemID)
+        }
+    }
+
     private func evictDownloadedCopies(domainID: String, replica: DriveReplica) async -> DriveEvictionResult {
         busyDomainIDs.insert(domainID)
         lastError = nil
@@ -1332,17 +1353,24 @@ final class DriveFinderController {
         guard let readState = try? await replica.readState(),
               (try? await replica.copiesCurrentDrive()) == false
         else {
-            return DriveEvictionResult(evictedItemCount: 0, reclaimedBytes: 0, skippedPendingCount: 0)
+            return DriveEvictionResult(evictedItemCount: 0, reclaimedBytes: 0, skippedPendingCount: 0, skippedPinnedCount: 0)
         }
         let catalog = readState.snapshot.catalog
         let pendingIDs = readState.pendingItemIDs
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: configStore.root)
+        let pinnedIDs = (try? await stateStore.prunePinned(against: catalog)) ?? []
         var evictedCount = 0
         var reclaimedBytes: Int64 = 0
         var skippedPending = 0
+        var skippedPinned = 0
 
         for item in catalog.items.values where !item.isFolder && !catalog.isTrashed(item) {
             if pendingIDs.contains(item.id) {
                 skippedPending += 1
+                continue
+            }
+            if DriveDomainStateStore.isPinned(item: item, pinnedIDs: pinnedIDs, in: catalog) {
+                skippedPinned += 1
                 continue
             }
             var itemEvicted = false
@@ -1370,7 +1398,8 @@ final class DriveFinderController {
         return DriveEvictionResult(
             evictedItemCount: evictedCount,
             reclaimedBytes: reclaimedBytes,
-            skippedPendingCount: skippedPending
+            skippedPendingCount: skippedPending,
+            skippedPinnedCount: skippedPinned
         )
     }
 
