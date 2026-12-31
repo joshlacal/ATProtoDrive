@@ -478,7 +478,7 @@ enum LabyrinthRecoveryCardExporter {
     }
 }
 
-/// Recessed revealed-code card shared across `DriveEncryptionSheet`, `DriveWorkspaceLensViews`,
+/// Recessed revealed-code card shared across `DriveWorkspaceLensViews`
 /// and `CreateTeamDriveSheet` with live Copy confirmation, 60-second clipboard auto-clear reminder,
 /// and Save/Print card export actions.
 struct LabyrinthRevealedCodeCard: View {

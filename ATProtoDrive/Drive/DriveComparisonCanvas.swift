@@ -56,6 +56,22 @@ enum DriveComparisonHelpers {
         }
         return ((active ?? -1) + 1) % count
     }
+
+    /// Predicts the sibling filename produced by `DriveReplica.applyResolution(.keepBoth)`
+    /// so conflict rows explain in plain English where the local copy will land.
+    nonisolated static func conflictedCopyPreviewName(for original: String) -> String {
+        let ext = (original as NSString).pathExtension
+        let suffix = ext.isEmpty ? "" : "." + ext
+        let stem = (original as NSString).deletingPathExtension
+        let tag = " (Conflicted Copy)"
+        let preserveExtension = stem.prefix(1).utf8.count + tag.utf8.count + suffix.utf8.count <= 255
+        let ending = tag + (preserveExtension ? suffix : "")
+        var base = preserveExtension ? stem : original
+        while !base.isEmpty && base.utf8.count + ending.utf8.count > 255 {
+            base.removeLast()
+        }
+        return (base.isEmpty ? "Conflicted Copy" : base) + ending
+    }
 }
 
 /// Unified inline desktop comparison surface operating in four modes:

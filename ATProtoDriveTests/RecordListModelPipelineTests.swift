@@ -1444,8 +1444,8 @@ struct ForeignRepoArchiveLimitTests {
 
         let recoveryCode = "ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ12-3456-7890-ABCD"
         let copyFlows: [(String, (String, any PasteboardWriting, SecurePasteboard.Scheduler) -> Int?)] = [
-            ("DriveEncryptionSheet", { code, pb, sched in
-                DriveEncryptionSheet.copyRecoveryCode(code, pasteboard: pb, schedule: sched)
+            ("LabyrinthRecoveryCardView", { code, pb, sched in
+                LabyrinthRecoveryCardView.copyRecoveryCode(code, pasteboard: pb, schedule: sched)
             }),
             ("DriveWorkspace", { code, pb, sched in
                 DriveWorkspace.copyRecoveryCode(code, pasteboard: pb, schedule: sched)

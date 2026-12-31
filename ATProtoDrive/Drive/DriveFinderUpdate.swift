@@ -207,3 +207,152 @@ struct DriveFinderUpdate: Sendable {
         return DriveChange(try await storage.save(result, replacing: original, from: incoming.content, progress: progress), roots)
     }
 }
+
+enum DriveFinderUpdateNotice: Equatable, Sendable {
+    case encrypted
+    case unencrypted
+
+    var message: String {
+        switch self {
+        case .encrypted:
+            "Files and folder names are encrypted on this Mac before upload. Check hidden files before continuing."
+        case .unencrypted:
+            "The server can read uploaded files. Check hidden files before continuing, or turn on end-to-end encryption."
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .encrypted: "lock.shield.fill"
+        case .unencrypted: "exclamationmark.triangle"
+        }
+    }
+
+    static func resolve(hasAccount: Bool, isEncrypted: Bool, isTeamDrive: Bool = false) -> Self? {
+        guard hasAccount else { return nil }
+        return (isEncrypted || isTeamDrive) ? .encrypted : .unencrypted
+    }
+}
+
+/// Pure filtering, categorization, breadcrumb, and hidden-row selection accounting
+/// for reviewed Finder Updates so UI counters remain exact under search and filter pills.
+enum DriveFinderUpdateReviewModel {
+    enum FilterCategory: String, CaseIterable, Identifiable, Sendable {
+        case all = "All"
+        case new = "New"
+        case modified = "Modified"
+        case olderCopy = "Older Copy"
+        case blocked = "Blocked"
+
+        var id: String { rawValue }
+    }
+
+    struct CategoryCounts: Equatable, Sendable {
+        let all: Int
+        let new: Int
+        let modified: Int
+        let olderCopy: Int
+        let blocked: Int
+
+        func count(for category: FilterCategory) -> Int {
+            switch category {
+            case .all: all
+            case .new: new
+            case .modified: modified
+            case .olderCopy: olderCopy
+            case .blocked: blocked
+            }
+        }
+    }
+
+    struct SelectionSummary: Equatable, Sendable {
+        let totalRows: Int
+        let visibleRows: Int
+        let totalSelected: Int
+        let visibleSelected: Int
+        let hiddenSelected: Int
+        let selectedIncomingBytes: Int64
+    }
+
+    nonisolated static func category(for row: DriveFinderUpdate.Row) -> FilterCategory {
+        switch row.action {
+        case .add:
+            return .new
+        case .blocked:
+            return .blocked
+        case .version:
+            if let previous = row.previous, let incoming = row.item.current, incoming.date < previous.date {
+                return .olderCopy
+            }
+            return .modified
+        }
+    }
+
+    nonisolated static func categoryCounts(in rows: [DriveFinderUpdate.Row]) -> CategoryCounts {
+        var newCount = 0
+        var modifiedCount = 0
+        var olderCount = 0
+        var blockedCount = 0
+        for row in rows {
+            switch category(for: row) {
+            case .new: newCount += 1
+            case .modified: modifiedCount += 1
+            case .olderCopy: olderCount += 1
+            case .blocked: blockedCount += 1
+            case .all: break
+            }
+        }
+        return CategoryCounts(
+            all: rows.count,
+            new: newCount,
+            modified: modifiedCount,
+            olderCopy: olderCount,
+            blocked: blockedCount
+        )
+    }
+
+    nonisolated static func filteredRows(
+        in plan: DriveFinderUpdate,
+        category: FilterCategory,
+        query: String
+    ) -> [DriveFinderUpdate.Row] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return plan.rows.filter { row in
+            if category != .all && Self.category(for: row) != category {
+                return false
+            }
+            if trimmed.isEmpty { return true }
+            return plan.path(of: row).localizedStandardContains(trimmed)
+        }
+    }
+
+    nonisolated static func splitBreadcrumb(path: String) -> (name: String, parentBreadcrumb: String?) {
+        let parts = path.components(separatedBy: " / ").filter { !$0.isEmpty }
+        guard let name = parts.last else { return (path, nil) }
+        guard parts.count > 1 else { return (name, nil) }
+        return (name, parts.dropLast().joined(separator: " › "))
+    }
+
+    nonisolated static func selectionSummary(
+        in plan: DriveFinderUpdate,
+        visibleRows: [DriveFinderUpdate.Row],
+        selected: Set<UUID>
+    ) -> SelectionSummary {
+        let validSelected = selected.intersection(plan.selectable)
+        let visibleIDs = Set(visibleRows.map(\.id))
+        let visibleSelected = validSelected.intersection(visibleIDs).count
+        let hiddenSelected = validSelected.count - visibleSelected
+        let bytes = plan.rows.reduce(Int64(0)) { sum, row in
+            guard validSelected.contains(row.id) else { return sum }
+            return sum + (row.item.current?.size ?? 0)
+        }
+        return SelectionSummary(
+            totalRows: plan.rows.count,
+            visibleRows: visibleRows.count,
+            totalSelected: validSelected.count,
+            visibleSelected: visibleSelected,
+            hiddenSelected: hiddenSelected,
+            selectedIncomingBytes: bytes
+        )
+    }
+}

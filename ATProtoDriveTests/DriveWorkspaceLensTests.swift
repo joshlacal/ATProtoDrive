@@ -476,11 +476,11 @@ struct DriveWorkspaceLensTests {
     }
 
     @Test func conflictCopyPreviewNameAndRepairBreadcrumbFormatting() throws {
-        #expect(DriveOfflineSheet.conflictedCopyPreviewName(for: "Notes.md") == "Notes (Conflicted Copy).md")
-        #expect(DriveOfflineSheet.conflictedCopyPreviewName(for: "README") == "README (Conflicted Copy)")
+        #expect(DriveComparisonHelpers.conflictedCopyPreviewName(for: "Notes.md") == "Notes (Conflicted Copy).md")
+        #expect(DriveComparisonHelpers.conflictedCopyPreviewName(for: "README") == "README (Conflicted Copy)")
 
         let veryLong = String(repeating: "a", count: 250) + ".txt"
-        let shortened = DriveOfflineSheet.conflictedCopyPreviewName(for: veryLong)
+        let shortened = DriveComparisonHelpers.conflictedCopyPreviewName(for: veryLong)
         #expect(shortened.utf8.count <= 255)
         #expect(shortened.hasSuffix(" (Conflicted Copy).txt"))
 
@@ -492,5 +492,31 @@ struct DriveWorkspaceLensTests {
 
         #expect(DriveRepairView.parentBreadcrumb(for: doc, in: catalog) == "Projects › Alpha")
         #expect(DriveRepairView.parentBreadcrumb(for: DriveItem(parent: nil, name: "Root.txt", kind: .file, versions: []), in: catalog) == nil)
+    }
+
+    @MainActor @Test func versionHistoryOpensInlineWithoutModalDialog() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root.appendingPathComponent("Drive"), isSample: true)
+        try await DriveSample.seed(library.disk)
+
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        let brief = try #require(browser.catalog.items.values.first { $0.name == "Project brief.txt" })
+
+        browser.openLens(.storage)
+        #expect(browser.activeLens == .storage)
+
+        browser.openVersionHistory(brief)
+        #expect(browser.dialog == nil)
+        #expect(browser.activeLens == nil)
+        if case .versionHistory(let active) = browser.comparison {
+            #expect(active.id == brief.id)
+        } else {
+            Issue.record("Expected inline versionHistory comparison mode")
+        }
+
+        browser.closeComparison()
+        #expect(browser.comparison == nil)
     }
 }

@@ -1584,7 +1584,7 @@ struct DriveExperienceTests {
         let item = try #require(latest.catalog.items[id])
         let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
         await browser.load()
-        browser.dialog = .versions(item)
+        browser.openVersionHistory(item)
         browser.exportVersion(item.versions[0], of: item, to: target.root)
         let clock = ContinuousClock()
         let timeout = clock.now.advanced(by: .seconds(10))

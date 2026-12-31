@@ -381,7 +381,7 @@
                 await model.load()
                 while model.busy != nil { try await Task.sleep(for: .milliseconds(20)) }
                 XCTAssertTrue(model.rolledBack)
-                let repair = NSHostingView(rootView: DriveRepairView(model: model, isSheet: model.loaded))
+                let repair = NSHostingView(rootView: DriveRepairView(model: model))
                 window.contentView = repair
                 try await Task.sleep(for: .milliseconds(400))
                 window.setContentSize(repair.fittingSize)
@@ -440,10 +440,15 @@
                                                                  into: nil, catalog: snapshot)
             let browser = DriveBrowser(storage: library.disk, library: library, queue: queue)
             await browser.load()
-            let review = NSHostingView(rootView: DriveFinderUpdateSheet(plan: comparison, model: browser))
+            let review = NSHostingView(rootView: DriveComparisonCanvas(
+                mode: .finderUpdate(comparison),
+                location: "On My Mac · Sample",
+                model: browser,
+                onClose: {}
+            ))
             window.title = "Files"
             window.contentView = review
-            window.setContentSize(review.fittingSize)
+            window.setContentSize(NSSize(width: 960, height: 620))
             try await capture(review, name: "Update from Finder")
 
             browser.showUsage()
@@ -711,7 +716,8 @@
             try XCTSkipUnless(ProcessInfo.processInfo.environment["ATPROTODRIVE_CAPTURE_SAMPLE"] == "1")
             let folder = try DriveTestDirectory()
             defer { folder.cleanUp() }
-            let disk = folder.disk
+            let library = DriveLibrary(root: folder.root.appendingPathComponent("Drive"))
+            let disk = library.disk
             var versions: [DriveVersion] = []
             for (index, text) in [
                 "North Atlantic field guide",
@@ -724,8 +730,18 @@
                                              size: Int64(data.count), blocks: [key]))
             }
             let item = DriveItem(name: "Field guide.txt", kind: .file, versions: versions)
-            let view = NSHostingView(rootView: DriveVersionComparison(disk: disk, item: item, previous: versions[1], current: versions[2]))
-            let window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize),
+            var catalog = DriveCatalog()
+            try catalog.insert(item)
+            _ = try await disk.save(catalog)
+            let model = DriveBrowser(storage: disk, library: library, queue: .inMemory())
+            await model.load()
+            let view = NSHostingView(rootView: DriveComparisonCanvas(
+                mode: .versionHistory(item),
+                location: "On My Mac",
+                model: model,
+                onClose: {}
+            ))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 620),
                                   styleMask: [.titled, .closable], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             defer { window.close() }

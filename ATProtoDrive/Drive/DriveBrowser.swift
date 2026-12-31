@@ -170,14 +170,12 @@ struct DriveQuery: Equatable, Sendable {
 }
 
 enum DriveDialog: Identifiable {
-    case newFolder, rename(DriveItem), move, document(DriveItem?, String), versions(DriveItem)
+    case newFolder, rename(DriveItem), move, document(DriveItem?, String)
     case group(Set<UUID>, parent: UUID?)
     case goToFolder
-    case compare(DriveItem)
     case share, shareFolder(DriveItem), manageSharedFolder(DriveItem), sharingIdentitySetup
     case safetyNumber(did: String, handle: String?, localKey: DriveSharingPublicKey, remoteKey: DriveSharingPublicKey)
-    case backup, backupSelection(DriveCatalog), recover, openBackup(DriveItem), offline, encryption
-    case finderUpdate(DriveFinderUpdate), repair
+    case backup, backupSelection(DriveCatalog), recover, openBackup(DriveItem)
     var id: String {
         switch self {
         case .newFolder: "newFolder"
@@ -185,21 +183,15 @@ enum DriveDialog: Identifiable {
         case .rename: "rename"
         case .move: "move"
         case .document: "document"
-        case .versions: "versions"
         case .goToFolder: "goToFolder"
-        case .compare: "compare"
         case .share: "share"
         case .shareFolder(let item): "shareFolder-\(item.id.uuidString)"
         case .manageSharedFolder(let item): "manageSharedFolder-\(item.id.uuidString)"
         case .sharingIdentitySetup: "sharingIdentitySetup"
         case .safetyNumber(let did, _, _, _): "safetyNumber-\(did)"
-        case .offline: "offline"
-        case .encryption: "encryption"
         case .backup: "backup"
         case .backupSelection: "backupSelection"
-        case .finderUpdate: "finderUpdate"
         case .recover: "recover"
-        case .repair: "repair"
         case .openBackup: "openBackup"
         }
     }
@@ -2207,7 +2199,6 @@ final class DriveBrowser {
                 self.onLocalChange?(self.account?.id)
             }
             if result.status.conflicts.isEmpty {
-                if case .offline = self.dialog { self.dialog = nil }
                 if case .offlineConflicts = self.comparison { self.comparison = nil }
                 self.notice = resolutions.count == 1 ? "Conflict resolved." : "Resolved \(resolutions.count) conflicts."
             } else if case .offlineConflicts = self.comparison {
