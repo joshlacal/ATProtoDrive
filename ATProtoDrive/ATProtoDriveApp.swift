@@ -801,7 +801,10 @@ struct ATProtoDriveApp: App {
         }
         .defaultSize(width: 1280, height: 800)
         .commands {
-            BrowserCommands()
+            BrowserCommands(
+                accountStore: accountStore,
+                recentRepositoryStore: recentRepositoryStore
+            )
         }
 
         Settings {

@@ -152,6 +152,7 @@ struct DriveWorkspace: View {
     @State var compactControls = false
     @State var lastSelection: UUID?
     @State var selectionAnchor: UUID?
+    @State var pasteboardChangeCount = NSPasteboard.general.changeCount
     @State var showTransfersPopover = false
     @State private var representedFinderURL: URL?
     @State private var setupRecoveryCode: LabyrinthRecoveryCode?

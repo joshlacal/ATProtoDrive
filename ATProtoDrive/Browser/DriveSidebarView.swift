@@ -79,7 +79,76 @@ public struct DriveSidebarRow: Identifiable, Hashable, Sendable {
     }
 }
 
+public struct DriveSidebarSectionGroup: Identifiable, Hashable, Sendable {
+    public let section: DriveSidebarSection
+    public let title: String
+    public let rows: [DriveSidebarRow]
+
+    public var id: DriveSidebarSection { section }
+
+    public init(section: DriveSidebarSection, title: String, rows: [DriveSidebarRow]) {
+        self.section = section
+        self.title = title
+        self.rows = rows
+    }
+}
+
 public enum DriveSidebarProjection {
+    @MainActor
+    public static func accountSummaries(from accountStore: AccountStore) -> [SidebarAccountSummary] {
+        accountSummaries(
+            connected: accountStore.accounts.map { (id: $0.id, handle: $0.handle) },
+            disconnected: accountStore.disconnectedAccounts
+        )
+    }
+
+    public static func accountSummaries(
+        connected: [(id: String, handle: String)],
+        disconnected: [AccountStore.DisconnectedAccount]
+    ) -> [SidebarAccountSummary] {
+        let connectedSummaries = connected.map {
+            SidebarAccountSummary(did: $0.id, handle: $0.handle)
+        }
+        let connectedIDs = Set(connectedSummaries.map(\.did))
+        let disconnectedSummaries = disconnected
+            .filter { !connectedIDs.contains($0.id) }
+            .map {
+                SidebarAccountSummary(
+                    did: $0.id,
+                    handle: $0.handle,
+                    isDisconnected: true,
+                    disconnectSummary: $0.reason.summaryTitle,
+                    needsReconnect: true
+                )
+            }
+        return connectedSummaries + disconnectedSummaries
+    }
+
+    public static func groupedRows(from rows: [DriveSidebarRow]) -> [DriveSidebarSectionGroup] {
+        var groups: [DriveSidebarSectionGroup] = []
+        var indices: [DriveSidebarSection: Int] = [:]
+        for row in rows {
+            if let index = indices[row.section] {
+                let existing = groups[index]
+                groups[index] = DriveSidebarSectionGroup(
+                    section: existing.section,
+                    title: existing.title,
+                    rows: existing.rows + [row]
+                )
+            } else {
+                indices[row.section] = groups.count
+                groups.append(
+                    DriveSidebarSectionGroup(
+                        section: row.section,
+                        title: row.locationName,
+                        rows: [row]
+                    )
+                )
+            }
+        }
+        return groups
+    }
+
     public static func accountGroup(for destination: AccountDestination) -> AccountSidebarGroup {
         switch destination {
         case .drive, .driveRecent, .driveStarred, .driveTrash, .sharedDrive, .teamDrives, .backups, .activity:
@@ -323,22 +392,7 @@ public struct DriveSidebarView: View {
     }
 
     private var accountSummaries: [SidebarAccountSummary] {
-        let connected = accountStore.accounts.map {
-            SidebarAccountSummary(did: $0.id, handle: $0.handle)
-        }
-        let connectedIDs = Set(connected.map(\.did))
-        let disconnected = accountStore.disconnectedAccounts
-            .filter { !connectedIDs.contains($0.id) }
-            .map {
-                SidebarAccountSummary(
-                    did: $0.id,
-                    handle: $0.handle,
-                    isDisconnected: true,
-                    disconnectSummary: $0.reason.summaryTitle,
-                    needsReconnect: true
-                )
-            }
-        return connected + disconnected
+        DriveSidebarProjection.accountSummaries(from: accountStore)
     }
 
     private var rows: [DriveSidebarRow] {

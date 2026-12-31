@@ -299,7 +299,10 @@ extension DriveWorkspace {
             Button(model.account == nil ? "Import…" : "Upload…", systemImage: "arrow.up.doc") { chooseFiles() }
             if model.canPasteFromPasteboard() {
                 Divider()
-                Button("Paste", systemImage: "doc.on.clipboard") { model.pasteFromPasteboard() }
+                Button("Paste", systemImage: "doc.on.clipboard") {
+                    _ = model.pasteFromPasteboard()
+                    refreshPasteboardChangeCount()
+                }
             }
         }
         if isMountedInFinder {
@@ -414,9 +417,16 @@ extension DriveWorkspace {
                     Button("New Folder with Selection…", systemImage: "folder.badge.plus") { model.prepareGroup(ids) }
                 }
                 Button("Move to…", systemImage: "folder") { model.selection = ids; model.movePopoverPresented = true }
-                Button("Copy", systemImage: "doc.on.doc") { model.selection = ids; model.copySelectionToPasteboard() }
+                Button("Copy", systemImage: "doc.on.doc") {
+                    model.selection = ids
+                    _ = model.copySelectionToPasteboard()
+                    refreshPasteboardChangeCount()
+                }
                 if model.canAdd && model.canPasteFromPasteboard() {
-                    Button("Paste", systemImage: "doc.on.clipboard") { model.pasteFromPasteboard() }
+                    Button("Paste", systemImage: "doc.on.clipboard") {
+                        _ = model.pasteFromPasteboard()
+                        refreshPasteboardChangeCount()
+                    }
                 }
                 Button("Duplicate", systemImage: "plus.square.on.square") { model.selection = ids; model.duplicate() }
                 Divider()

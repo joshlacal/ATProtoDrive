@@ -1099,8 +1099,16 @@ extension DriveWorkspace {
         return window
     }
 
+    func refreshPasteboardChangeCount() {
+        let current = NSPasteboard.general.changeCount
+        if pasteboardChangeCount != current {
+            pasteboardChangeCount = current
+        }
+    }
+
     var itemsArea: some View {
         let items = model.visible
+        _ = pasteboardChangeCount
         let openSelection = searching ? nil : DriveOpenAction(model: model, session: session, open: open)
         let isInteractiveCanvas = !(searching || model.inlineRename != nil || model.dialog != nil || model.comparison != nil
             || model.activeLens != nil || model.preview != nil || session.isLocationPickerPresented)
@@ -1126,7 +1134,8 @@ extension DriveWorkspace {
                 singleItemIsArchive: selected?.fileExtension == DriveArchive.fileExtension,
                 canInlineRenameSingle: selected.map { model.canInlineRename($0) } ?? false,
                 isMountedInFinder: mounted,
-                canPasteFromPasteboard: model.canPasteFromPasteboard()
+                canPasteFromPasteboard: model.canPasteFromPasteboard(),
+                visibleCount: items.count
             )
 
             fileCommands = DriveFileCommands(
@@ -1176,9 +1185,17 @@ extension DriveWorkspace {
                 moveToTrashTitle: eligibility.moveToTrashTitle,
                 copy: eligibility.canCopy ? { @MainActor @Sendable in
                     _ = model.copySelectionToPasteboard()
+                    refreshPasteboardChangeCount()
                 } : nil,
                 paste: eligibility.canPaste ? { @MainActor @Sendable in
                     _ = model.pasteFromPasteboard()
+                    refreshPasteboardChangeCount()
+                } : nil,
+                selectAll: eligibility.canSelectAll ? { @MainActor @Sendable in
+                    let visibleItems = model.visible
+                    model.selection = Set(visibleItems.map(\.id))
+                    selectionAnchor = visibleItems.first?.id
+                    lastSelection = visibleItems.last?.id
                 } : nil
             )
             viewCommands = DriveViewCommands(
@@ -1224,6 +1241,15 @@ extension DriveWorkspace {
         .focusedValue(\.driveOpen, openSelection)
         .focusedValue(\.driveFileCommands, fileCommands)
         .focusedValue(\.driveViewCommands, viewCommands)
+        .onAppear {
+            refreshPasteboardChangeCount()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshPasteboardChangeCount()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            refreshPasteboardChangeCount()
+        }
         .onDeleteCommand {
             guard !searching, model.inlineRename == nil, !model.readOnly, !model.selection.isEmpty else { return }
             guard model.query.section != .trash else {
@@ -2208,13 +2234,6 @@ private struct DriveGridCanvasView<ContextMenuContent: View>: View {
                     let next = current.map { min(max(0, $0 + delta), items.count - 1) } ?? 0
                     selectItem(items[next], items, press.modifiers.contains(.shift), false)
                     scroll.scrollTo(items[next].id)
-                    return .handled
-                }
-                .onKeyPress(keys: ["a"]) { press in
-                    guard press.modifiers.contains(.command), !searching, model.inlineRename == nil else { return .ignored }
-                    model.selection = Set(items.map(\.id))
-                    selectionAnchor = items.first?.id
-                    lastSelection = items.last?.id
                     return .handled
                 }
                 .onExitCommand {

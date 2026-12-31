@@ -292,7 +292,218 @@ struct DriveClipboardPayload: Codable, Equatable, Sendable {
 
     let windowID: UUID
     let libraryKey: String?
+    let driveIdentity: String?
     let ids: Set<UUID>
+    let token: UUID?
+
+    init(
+        windowID: UUID,
+        libraryKey: String?,
+        driveIdentity: String? = nil,
+        ids: Set<UUID>,
+        token: UUID? = nil
+    ) {
+        self.windowID = windowID
+        self.libraryKey = libraryKey
+        self.driveIdentity = driveIdentity
+        self.ids = ids
+        self.token = token
+    }
+}
+
+struct DriveClipboardSession: @unchecked Sendable {
+    let windowID: UUID
+    let libraryKey: String?
+    let driveIdentity: String
+    let ids: Set<UUID>
+    let snapshot: DriveCatalog
+    let storage: any DriveReadable
+    let sourceAccounts: Set<String>
+    let createdAt: Date
+    let expiresAt: Date
+}
+
+final class DriveClipboardCoordinator: @unchecked Sendable {
+    static let shared = DriveClipboardCoordinator()
+    static let defaultSessionTTL: TimeInterval = 900
+    static let defaultMaxSessionCount = 4
+
+    private let lock = NSLock()
+    private var sessions: [UUID: DriveClipboardSession] = [:]
+    private let maxSessionCount: Int
+    private let sessionTTL: TimeInterval
+    private let makeSleepTask: @Sendable (Duration, UInt64, DriveClipboardCoordinator) -> Task<Void, Never>
+    private let now: @Sendable () -> Date
+    private var expirationTask: Task<Void, Never>?
+    private var scheduledExpirationDate: Date?
+    private var expirationGeneration: UInt64 = 0
+
+    init<C: Clock>(
+        maxSessionCount: Int = DriveClipboardCoordinator.defaultMaxSessionCount,
+        sessionTTL: TimeInterval = DriveClipboardCoordinator.defaultSessionTTL,
+        clock: C,
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) where C.Duration == Duration {
+        self.maxSessionCount = maxSessionCount
+        self.sessionTTL = sessionTTL
+        self.makeSleepTask = { delay, generation, coordinator in
+            let deadline = clock.now.advanced(by: delay)
+            return Task.detached(priority: .utility) { [weak coordinator] in
+                do {
+                    try await clock.sleep(until: deadline, tolerance: nil)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                coordinator?.expireSessions(generation: generation)
+            }
+        }
+        self.now = now
+    }
+
+    convenience init(
+        maxSessionCount: Int = DriveClipboardCoordinator.defaultMaxSessionCount,
+        sessionTTL: TimeInterval = DriveClipboardCoordinator.defaultSessionTTL,
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.init(
+            maxSessionCount: maxSessionCount,
+            sessionTTL: sessionTTL,
+            clock: ContinuousClock(),
+            now: now
+        )
+    }
+
+    deinit {
+        expirationTask?.cancel()
+    }
+
+    var activeSessionCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return sessions.count
+    }
+
+    func register(
+        windowID: UUID,
+        libraryKey: String?,
+        driveIdentity: String,
+        ids: Set<UUID>,
+        snapshot: DriveCatalog,
+        storage: any DriveReadable,
+        sourceAccounts: Set<String> = [],
+        now: Date? = nil
+    ) -> DriveClipboardPayload {
+        let currentTime = now ?? self.now()
+        let token = UUID()
+        let session = DriveClipboardSession(
+            windowID: windowID,
+            libraryKey: libraryKey,
+            driveIdentity: driveIdentity,
+            ids: ids,
+            snapshot: snapshot,
+            storage: storage,
+            sourceAccounts: sourceAccounts,
+            createdAt: currentTime,
+            expiresAt: currentTime.addingTimeInterval(sessionTTL)
+        )
+        let taskToCancel: Task<Void, Never>? = {
+            lock.lock()
+            defer { lock.unlock() }
+            pruneExpiredLocked(now: currentTime)
+            enforceCapacityLocked(reserving: 1)
+            if session.expiresAt > currentTime {
+                sessions[token] = session
+            }
+            return rescheduleExpirationLocked(now: currentTime)
+        }()
+        taskToCancel?.cancel()
+        return DriveClipboardPayload(
+            windowID: windowID,
+            libraryKey: libraryKey,
+            driveIdentity: driveIdentity,
+            ids: ids,
+            token: token
+        )
+    }
+
+    func session(for token: UUID) -> DriveClipboardSession? {
+        let result: (session: DriveClipboardSession?, taskToCancel: Task<Void, Never>?) = {
+            lock.lock()
+            defer { lock.unlock() }
+            let currentTime = now()
+            pruneExpiredLocked(now: currentTime)
+            let taskToCancel = rescheduleExpirationLocked(now: currentTime)
+            return (sessions[token], taskToCancel)
+        }()
+        result.taskToCancel?.cancel()
+        return result.session
+    }
+
+    func removeSession(for token: UUID) {
+        let taskToCancel: Task<Void, Never>? = {
+            lock.lock()
+            defer { lock.unlock() }
+            let currentTime = now()
+            let removed = sessions.removeValue(forKey: token) != nil
+            let countBeforePrune = sessions.count
+            pruneExpiredLocked(now: currentTime)
+            guard removed || sessions.count != countBeforePrune else { return nil }
+            return rescheduleExpirationLocked(now: currentTime)
+        }()
+        taskToCancel?.cancel()
+    }
+
+    private func pruneExpiredLocked(now: Date) {
+        sessions = sessions.filter { $0.value.expiresAt > now }
+    }
+
+    private func enforceCapacityLocked(reserving slots: Int) {
+        let limit = max(0, maxSessionCount - slots)
+        guard sessions.count > limit else { return }
+        let overflow = sessions.count - limit
+        let oldestKeys = sessions
+            .sorted { $0.value.createdAt < $1.value.createdAt }
+            .prefix(overflow)
+            .map(\.key)
+        for key in oldestKeys {
+            sessions.removeValue(forKey: key)
+        }
+    }
+
+    private func rescheduleExpirationLocked(now: Date) -> Task<Void, Never>? {
+        guard let nextExpiry = sessions.values.map(\.expiresAt).min() else {
+            let previous = expirationTask
+            expirationTask = nil
+            scheduledExpirationDate = nil
+            expirationGeneration &+= 1
+            return previous
+        }
+        if expirationTask != nil, scheduledExpirationDate == nextExpiry {
+            return nil
+        }
+        let previous = expirationTask
+        expirationGeneration &+= 1
+        let generation = expirationGeneration
+        scheduledExpirationDate = nextExpiry
+        let delay = max(0, nextExpiry.timeIntervalSince(now))
+        expirationTask = makeSleepTask(.seconds(delay), generation, self)
+        return previous
+    }
+
+    private func expireSessions(generation: UInt64) {
+        let taskToCancel: Task<Void, Never>? = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard generation == expirationGeneration else { return nil }
+            let currentTime = now()
+            expirationTask = nil
+            scheduledExpirationDate = nil
+            pruneExpiredLocked(now: currentTime)
+            return rescheduleExpirationLocked(now: currentTime)
+        }()
+        taskToCancel?.cancel()
+    }
 }
 
 enum PendingStageTransition: Equatable {
@@ -2568,11 +2779,34 @@ final class DriveBrowser {
         }
     }
 
+    private func isSameLibraryPayload(_ payload: DriveClipboardPayload) -> Bool {
+        if let payloadIdentity = payload.driveIdentity {
+            return payloadIdentity == driveIdentity && payload.libraryKey == libraryKey
+        }
+        return payload.libraryKey == libraryKey
+    }
+
     @discardableResult
-    func copySelectionToPasteboard(pasteboard: NSPasteboard = .general) -> Bool {
+    func copySelectionToPasteboard(
+        pasteboard: NSPasteboard = .general,
+        coordinator: DriveClipboardCoordinator = .shared
+    ) -> Bool {
         guard loaded, query.section != .trash, !selection.isEmpty else { return false }
-        let payload = DriveClipboardPayload(windowID: windowID, libraryKey: libraryKey, ids: selection)
-        guard let data = try? JSONEncoder().encode(payload) else { return false }
+        let payload = coordinator.register(
+            windowID: windowID,
+            libraryKey: libraryKey,
+            driveIdentity: driveIdentity,
+            ids: selection,
+            snapshot: catalog,
+            storage: storage,
+            sourceAccounts: accounts
+        )
+        guard let data = try? JSONEncoder().encode(payload) else {
+            if let token = payload.token {
+                coordinator.removeSession(for: token)
+            }
+            return false
+        }
         pasteboard.clearContents()
         pasteboard.setData(data, forType: DriveClipboardPayload.pasteboardType)
         let names = selection.compactMap { catalog.items[$0]?.name }.sorted()
@@ -2582,13 +2816,22 @@ final class DriveBrowser {
         return true
     }
 
-    func canPasteFromPasteboard(pasteboard: NSPasteboard = .general) -> Bool {
+    func canPasteFromPasteboard(
+        pasteboard: NSPasteboard = .general,
+        coordinator: DriveClipboardCoordinator = .shared
+    ) -> Bool {
         guard canAdd else { return false }
         if let data = pasteboard.data(forType: DriveClipboardPayload.pasteboardType),
            let payload = try? JSONDecoder().decode(DriveClipboardPayload.self, from: data),
-           payload.libraryKey == libraryKey,
            !payload.ids.isEmpty {
-            return true
+            if isSameLibraryPayload(payload) {
+                return true
+            }
+            if let token = payload.token,
+               let session = coordinator.session(for: token),
+               payload.driveIdentity == nil || session.driveIdentity == payload.driveIdentity {
+                return true
+            }
         }
         if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
            !urls.isEmpty {
@@ -2598,18 +2841,44 @@ final class DriveBrowser {
     }
 
     @discardableResult
-    func pasteFromPasteboard(pasteboard: NSPasteboard = .general) -> Bool {
+    func pasteFromPasteboard(
+        pasteboard: NSPasteboard = .general,
+        coordinator: DriveClipboardCoordinator = .shared
+    ) -> Bool {
         guard canAdd else { return false }
         if let data = pasteboard.data(forType: DriveClipboardPayload.pasteboardType),
            let payload = try? JSONDecoder().decode(DriveClipboardPayload.self, from: data),
-           payload.libraryKey == libraryKey,
            !payload.ids.isEmpty {
-            let validIDs = payload.ids.filter { id in
-                guard let item = catalog.items[id] else { return false }
-                return !catalog.isTrashed(item)
+            if isSameLibraryPayload(payload) {
+                let validIDs = payload.ids.filter { id in
+                    guard let item = catalog.items[id] else { return false }
+                    return !catalog.isTrashed(item)
+                }
+                guard !validIDs.isEmpty else { return false }
+                pasteItems(validIDs, into: query.folder)
+                return true
             }
-            guard !validIDs.isEmpty else { return false }
-            pasteItems(validIDs, into: query.folder)
+            guard let token = payload.token,
+                  let session = coordinator.session(for: token),
+                  payload.driveIdentity == nil || session.driveIdentity == payload.driveIdentity else {
+                notice = "Copied items are no longer available. Copy them again to paste into this drive."
+                return false
+            }
+            let validIDs = payload.ids.filter { id in
+                guard let item = session.snapshot.items[id] else { return false }
+                return !session.snapshot.isTrashed(item)
+            }
+            guard !validIDs.isEmpty else {
+                notice = "Copied items are no longer available. Copy them again to paste into this drive."
+                return false
+            }
+            copyItems(
+                validIDs,
+                from: session.snapshot,
+                source: session.storage,
+                sourceAccounts: session.sourceAccounts,
+                into: query.folder
+            )
             return true
         }
         if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],

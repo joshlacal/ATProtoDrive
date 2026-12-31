@@ -11,22 +11,7 @@ struct OmniLocationPaletteOverlay: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let connected = accountStore.accounts.map {
-            SidebarAccountSummary(did: $0.id, handle: $0.handle)
-        }
-        let connectedIDs = Set(connected.map(\.did))
-        let disconnected = accountStore.disconnectedAccounts
-            .filter { !connectedIDs.contains($0.id) }
-            .map {
-                SidebarAccountSummary(
-                    did: $0.id,
-                    handle: $0.handle,
-                    isDisconnected: true,
-                    disconnectSummary: $0.reason.summaryTitle,
-                    needsReconnect: true
-                )
-            }
-        let accounts = connected + disconnected
+        let accounts = DriveSidebarProjection.accountSummaries(from: accountStore)
         let locations = DriveSidebarProjection.rows(
             accounts: accounts,
             openedRepositories: session.openedPublicRepositories + recentRepositoryStore.entries,
