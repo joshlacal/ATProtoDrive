@@ -513,6 +513,7 @@ actor DriveFileProviderEngine {
         let pinnedIDs: Set<UUID>
         let badgedConflictIDs: Set<UUID>
         let downloadedIDs: Set<UUID>?
+        let hierarchy: DriveCatalogHierarchy?
         let canEvictInDomain: Bool
         let domainPendingUploadError: (any Error)?
         let domainDownloadError: (any Error)?
@@ -563,18 +564,35 @@ actor DriveFileProviderEngine {
 
     private func makeItemBuildContext(
         snapshot: (catalog: DriveCatalog, pendingIDs: Set<UUID>, conflictItemIDs: Set<UUID>),
-        includeAvailabilityMap: Bool
+        includeAvailabilityMap: Bool,
+        precomputedHiddenIDs: Set<UUID>? = nil,
+        precomputedPinnedIDs: Set<UUID>? = nil
     ) async throws -> ItemBuildContext {
-        let hiddenIDs = try await stateStore.pruneHiddenTrash(against: snapshot.catalog)
-        let pinnedIDs = try await stateStore.prunePinned(against: snapshot.catalog)
+        let hiddenIDs: Set<UUID>
+        if let precomputedHiddenIDs {
+            hiddenIDs = precomputedHiddenIDs
+        } else {
+            hiddenIDs = try await stateStore.pruneHiddenTrash(against: snapshot.catalog)
+        }
+        let pinnedIDs: Set<UUID>
+        if let precomputedPinnedIDs {
+            pinnedIDs = precomputedPinnedIDs
+        } else {
+            pinnedIDs = try await stateStore.prunePinned(against: snapshot.catalog)
+        }
         let badgedConflictIDs = DriveFileProviderItem.conflictBadgedIDs(
             in: snapshot.catalog,
             conflictItemIDs: snapshot.conflictItemIDs
         )
+        let hierarchy: DriveCatalogHierarchy? = includeAvailabilityMap ? DriveCatalogHierarchy(catalog: snapshot.catalog) : nil
         let downloadedIDs: Set<UUID>?
         let canEvictInDomain: Bool
         if case .cloud(_, let replica, _, _) = backend {
-            downloadedIDs = includeAvailabilityMap ? await replica.offlineItemAvailability(for: snapshot.catalog) : nil
+            if let hierarchy {
+                downloadedIDs = await replica.offlineItemAvailability(for: snapshot.catalog, hierarchy: hierarchy)
+            } else {
+                downloadedIDs = nil
+            }
             let isLegacy = (try? await replica.copiesCurrentDrive()) ?? true
             canEvictInDomain = !isLegacy
         } else {
@@ -587,6 +605,7 @@ actor DriveFileProviderEngine {
             pinnedIDs: pinnedIDs,
             badgedConflictIDs: badgedConflictIDs,
             downloadedIDs: downloadedIDs,
+            hierarchy: hierarchy,
             canEvictInDomain: canEvictInDomain,
             domainPendingUploadError: errors.uploading,
             domainDownloadError: errors.downloading
@@ -601,16 +620,9 @@ actor DriveFileProviderEngine {
             return map.contains(item.id)
         }
         if item.isFolder {
-            let descendants = catalog.items.values.filter { candidate in
-                !candidate.isFolder && !catalog.isTrashed(candidate)
-                    && catalog.ancestors(of: candidate).contains { $0.id == item.id }
-            }
-            for file in descendants {
-                if let ver = file.current, ver.size > 0, !(await replica.contains(ver)) {
-                    return false
-                }
-            }
-            return true
+            let hierarchy = context.hierarchy ?? DriveCatalogHierarchy(catalog: catalog)
+            let descendantFiles = hierarchy.activeDescendantFiles(of: item.id)
+            return await replica.areAllAvailableOffline(descendantFiles)
         }
         guard let current = item.current, current.size > 0 else { return true }
         return await replica.contains(current)
@@ -746,7 +758,8 @@ actor DriveFileProviderEngine {
         item: DriveItem,
         catalog: DriveCatalog,
         hiddenIDs: Set<UUID>,
-        container: NSFileProviderItemIdentifier
+        container: NSFileProviderItemIdentifier,
+        hierarchy: DriveCatalogHierarchy? = nil
     ) -> Bool {
         if stateStore.isHidden(item: item, hiddenIDs: hiddenIDs, in: catalog) {
             return false
@@ -756,7 +769,7 @@ actor DriveFileProviderEngine {
         case .workingSet:
             return true
         case .rootContainer:
-            let isTrashed = item.trashedAt != nil || catalog.ancestors(of: item).contains { $0.trashedAt != nil }
+            let isTrashed = hierarchy?.isTrashed(item) ?? (item.trashedAt != nil || catalog.ancestors(of: item).contains { $0.trashedAt != nil })
             return !isTrashed && parentRawID == NSFileProviderItemIdentifier.rootContainer.rawValue
         case .trashContainer:
             return parentRawID == NSFileProviderItemIdentifier.trashContainer.rawValue
@@ -780,6 +793,7 @@ actor DriveFileProviderEngine {
         pageOffset: Int = 0,
         pageSize: Int = 500
     ) async throws -> EnumerationPage {
+        try Task.checkCancellation()
         let snapshot = try await loadLocalSnapshot()
         scheduleBackgroundRefreshIfStale()
         let context = try await makeItemBuildContext(snapshot: snapshot, includeAvailabilityMap: true)
@@ -795,18 +809,12 @@ actor DriveFileProviderEngine {
         }
 
         let anchor = await stateStore.currentAnchor(generation: snapshot.catalog.revision)
-        let shouldRecordSnapshot: Bool
-        if pageOffset <= 0 {
-            shouldRecordSnapshot = true
-        } else {
-            let hasExistingSnapshot = await stateStore.hasSnapshot(
-                forGeneration: snapshot.catalog.revision,
-                stateVersion: anchor.stateVersion
-            )
-            shouldRecordSnapshot = !hasExistingSnapshot
-        }
+        let hasExistingSnapshot = await stateStore.hasSnapshot(
+            forGeneration: snapshot.catalog.revision,
+            stateVersion: anchor.stateVersion
+        )
         let stamps: [UUID: DriveItemStamp]?
-        if shouldRecordSnapshot {
+        if !hasExistingSnapshot {
             let built = buildStamps(
                 catalog: snapshot.catalog,
                 pendingIDs: snapshot.pendingIDs,
@@ -825,10 +833,16 @@ actor DriveFileProviderEngine {
             if let stamps {
                 matches = stamps[item.id].map { matchesContainer($0, container: container) } ?? false
             } else {
-                matches = matchesContainer(item: item, catalog: snapshot.catalog, hiddenIDs: context.hiddenIDs, container: container)
+                matches = matchesContainer(
+                    item: item,
+                    catalog: snapshot.catalog,
+                    hiddenIDs: context.hiddenIDs,
+                    container: container,
+                    hierarchy: context.hierarchy
+                )
             }
             guard matches else { continue }
-            let depth = item.trashedAt != nil ? 0 : snapshot.catalog.ancestors(of: item).count
+            let depth = item.trashedAt != nil ? 0 : (context.hierarchy?.ancestors(of: item).count ?? snapshot.catalog.ancestors(of: item).count)
             entries.append((depth, item))
         }
         entries.sort { lhs, rhs in
@@ -863,15 +877,26 @@ actor DriveFileProviderEngine {
     }
 
     func currentSyncAnchor() async throws -> DriveSyncAnchor {
+        try Task.checkCancellation()
         let snapshot = try await loadLocalSnapshot()
-        let context = try await makeItemBuildContext(snapshot: snapshot, includeAvailabilityMap: isCloudDomain)
+        let hiddenIDs = try await stateStore.pruneHiddenTrash(against: snapshot.catalog)
+        let pinnedIDs = try await stateStore.prunePinned(against: snapshot.catalog)
+        let anchor = await stateStore.currentAnchor(generation: snapshot.catalog.revision)
+        if await stateStore.hasSnapshot(forGeneration: snapshot.catalog.revision, stateVersion: anchor.stateVersion) {
+            return anchor
+        }
+        let context = try await makeItemBuildContext(
+            snapshot: snapshot,
+            includeAvailabilityMap: isCloudDomain,
+            precomputedHiddenIDs: hiddenIDs,
+            precomputedPinnedIDs: pinnedIDs
+        )
         let stamps = buildStamps(
             catalog: snapshot.catalog,
             pendingIDs: snapshot.pendingIDs,
             conflictItemIDs: snapshot.conflictItemIDs,
             context: context
         )
-        let anchor = await stateStore.currentAnchor(generation: snapshot.catalog.revision)
         try await stateStore.recordSnapshot(generation: snapshot.catalog.revision, stateVersion: anchor.stateVersion, items: stamps)
         return anchor
     }
@@ -880,9 +905,11 @@ actor DriveFileProviderEngine {
         container: NSFileProviderItemIdentifier,
         from anchor: DriveSyncAnchor
     ) async throws -> ChangeSet {
+        try Task.checkCancellation()
         let snapshot = try await loadLocalSnapshot()
         scheduleBackgroundRefreshIfStale()
-        let context = try await makeItemBuildContext(snapshot: snapshot, includeAvailabilityMap: true)
+        let hiddenIDs = try await stateStore.pruneHiddenTrash(against: snapshot.catalog)
+        let pinnedIDs = try await stateStore.prunePinned(against: snapshot.catalog)
         let nextAnchor = await stateStore.currentAnchor(generation: snapshot.catalog.revision)
 
         if anchor == nextAnchor {
@@ -892,6 +919,13 @@ actor DriveFileProviderEngine {
         guard let previousStamps = await stateStore.snapshot(forGeneration: anchor.generation, stateVersion: anchor.stateVersion) else {
             throw NSFileProviderError(.syncAnchorExpired)
         }
+
+        let context = try await makeItemBuildContext(
+            snapshot: snapshot,
+            includeAvailabilityMap: true,
+            precomputedHiddenIDs: hiddenIDs,
+            precomputedPinnedIDs: pinnedIDs
+        )
 
         let currentStamps = buildStamps(
             catalog: snapshot.catalog,
@@ -908,7 +942,7 @@ actor DriveFileProviderEngine {
             let wasInContainer = previousStamp.map { matchesContainer($0, container: container) } ?? false
             if !wasInContainer || previousStamp != currentStamp {
                 if let item = snapshot.catalog.items[id] {
-                    let depth = item.trashedAt != nil ? 0 : snapshot.catalog.ancestors(of: item).count
+                    let depth = item.trashedAt != nil ? 0 : (context.hierarchy?.ancestors(of: item).count ?? snapshot.catalog.ancestors(of: item).count)
                     updatedEntries.append((depth, item))
                 }
             }
@@ -1979,22 +2013,17 @@ actor DriveFileProviderEngine {
             guard !targetItems.isEmpty else { return }
 
             let (remote, generation) = try await resolveRemoteStorage()
-            var activeRemote = remote
-            var retriedAuth = false
-            for item in targetItems {
-                try Task.checkCancellation()
-                do {
-                    try await replica.pinItem(item, in: snapshot.catalog, from: activeRemote)
-                } catch {
-                    if error is CancellationError { throw error }
-                    if !retriedAuth, DriveSharedAuthClient.isAuthError(error) {
-                        retriedAuth = true
-                        activeRemote = try await refreshRemoteStorageAfterAuthError(failedGeneration: generation)
-                        try await replica.pinItem(item, in: snapshot.catalog, from: activeRemote)
-                    } else {
-                        await noteLimit(error, replica)
-                        throw error
-                    }
+            try Task.checkCancellation()
+            do {
+                try await replica.pinItems(targetItems, in: snapshot.catalog, from: remote)
+            } catch {
+                if error is CancellationError { throw error }
+                if DriveSharedAuthClient.isAuthError(error) {
+                    let refreshedRemote = try await refreshRemoteStorageAfterAuthError(failedGeneration: generation)
+                    try await replica.pinItems(targetItems, in: snapshot.catalog, from: refreshedRemote)
+                } else {
+                    await noteLimit(error, replica)
+                    throw error
                 }
             }
             let pinnedIDs = Set(targetItems.map(\.id))
@@ -2016,30 +2045,15 @@ actor DriveFileProviderEngine {
                 .filter { !snapshot.catalog.isTrashed($0) && !stateStore.isHidden(item: $0, hiddenIDs: hiddenIDs, in: snapshot.catalog) }
             guard !targetItems.isEmpty else { return }
 
-            var evictedIDs = Set<UUID>()
-            var firstError: Error?
-            for item in targetItems {
-                if Task.isCancelled {
-                    firstError = CancellationError()
-                    break
-                }
-                do {
-                    _ = try await replica.evictItem(item, in: snapshot.catalog)
-                    evictedIDs.insert(item.id)
-                } catch {
-                    firstError = error
-                    break
-                }
-            }
+            try Task.checkCancellation()
+            _ = try await replica.evictItems(targetItems, in: snapshot.catalog)
+            let evictedIDs = Set(targetItems.map(\.id))
             if !evictedIDs.isEmpty {
                 let unpinned = try await stateStore.setPinned(evictedIDs, pinned: false)
                 if !unpinned {
                     try? await stateStore.bumpStateVersion()
                 }
                 onNotifyChange(domainID, true)
-            }
-            if let firstError {
-                throw firstError
             }
             return
         }

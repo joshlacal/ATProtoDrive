@@ -493,4 +493,270 @@ struct DriveWorkspaceLensTests {
         #expect(DriveRepairView.parentBreadcrumb(for: doc, in: catalog) == "Projects › Alpha")
         #expect(DriveRepairView.parentBreadcrumb(for: DriveItem(parent: nil, name: "Root.txt", kind: .file, versions: []), in: catalog) == nil)
     }
+
+    @Test func offlineItemAvailabilityMatchesNestedEmptyTrashedAndCopyOfAndCachesListDecodes() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let host = DriveV3FakeHost()
+        let owner = "did:plc:availability-cache"
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let desk = try DriveV3Desk(host, in: folder.root, code: code)
+        let storage = try desk.storage()
+        _ = try await storage.create(recoveryCode: code)
+
+        let before = try await storage.load()
+        var draft = before
+        let rootFolderID = try draft.createFolder(named: "RootFolder", parent: nil)
+        let nestedFolderID = try draft.createFolder(named: "Nested", parent: rootFolderID)
+        let siblingFolderID = try draft.createFolder(named: "Sibling", parent: rootFolderID)
+        let emptyFolderID = try draft.createFolder(named: "EmptyFolder", parent: nil)
+        let trashedFolderID = try draft.createFolder(named: "TrashedFolder", parent: nil)
+        _ = try await storage.save(draft, replacing: before)
+
+        let nestedFile = try await DriveFiles.text("nested payload", named: "Nested.txt", parent: nestedFolderID, catalog: storage.load(), storage: storage)
+        let nestedFileID = try #require(nestedFile.selection.first)
+        let siblingFile = try await DriveFiles.text("sibling payload", named: "Sibling.txt", parent: siblingFolderID, catalog: storage.load(), storage: storage)
+        let siblingFileID = try #require(siblingFile.selection.first)
+        let zeroFile = try await DriveFiles.text("", named: "Zero.txt", parent: nestedFolderID, catalog: storage.load(), storage: storage)
+        let zeroFileID = try #require(zeroFile.selection.first)
+        let trashedChild = try await DriveFiles.text("trashed payload", named: "Trashed.txt", parent: trashedFolderID, catalog: storage.load(), storage: storage)
+        let trashedChildID = try #require(trashedChild.selection.first)
+
+        let beforeTrash = try await storage.load()
+        var trashDraft = beforeTrash
+        try trashDraft.trash([trashedFolderID])
+        _ = try await storage.save(trashDraft, replacing: beforeTrash)
+
+        let replicaRoot = folder.root.appending(path: "Offline")
+        let replica = DriveReplica(root: replicaRoot, account: owner)
+        _ = try await replica.sync(with: storage, owner: owner, enable: true)
+
+        // Add a pending `copyOf` file relying on siblingFile's list without its own list file.
+        let syncedCatalog = try await replica.load()
+        let siblingVersion = try #require(syncedCatalog.items[siblingFileID]?.current)
+        var copyDraft = syncedCatalog
+        let copyVersion = DriveVersion(size: siblingVersion.size, blocks: nil, copyOf: siblingVersion.id)
+        let copyItem = DriveItem(parent: siblingFolderID, name: "SiblingCopy.txt", kind: .file, versions: [copyVersion])
+        try copyDraft.insert(copyItem)
+        try await replica.commit(copyDraft.atRevision(syncedCatalog.revision).nextRevision(), replacing: syncedCatalog.revision, waitForLock: nil)
+
+        let catalog = try await replica.load()
+        let initial = await replica.offlineItemAvailability(for: catalog)
+        #expect(initial.contains(rootFolderID))
+        #expect(initial.contains(nestedFolderID))
+        #expect(initial.contains(siblingFolderID))
+        #expect(initial.contains(emptyFolderID))
+        #expect(initial.contains(nestedFileID))
+        #expect(initial.contains(siblingFileID))
+        #expect(initial.contains(zeroFileID))
+        #expect(initial.contains(copyItem.id))
+        #expect(!initial.contains(trashedFolderID))
+        #expect(!initial.contains(trashedChildID))
+
+        // Repeated call on unchanged replica must hit the validated Lists/ cache with zero additional decodes.
+        let decodesAfterFirst = await replica.listDecodeCount
+        let repeated = await replica.offlineItemAvailability(for: catalog)
+        #expect(repeated == initial)
+        #expect(await replica.listDecodeCount == decodesAfterFirst)
+
+        // Evict nestedFile and verify nestedFolder + rootFolder become unavailable while siblingFolder + emptyFolder stay available.
+        let nestedItem = try #require(catalog.items[nestedFileID])
+        _ = try await replica.evictItem(nestedItem, in: catalog)
+        let afterEvict = await replica.offlineItemAvailability(for: catalog)
+        #expect(!afterEvict.contains(nestedFileID))
+        #expect(!afterEvict.contains(nestedFolderID))
+        #expect(!afterEvict.contains(rootFolderID))
+        #expect(afterEvict.contains(siblingFolderID))
+        #expect(afterEvict.contains(siblingFileID))
+        #expect(afterEvict.contains(copyItem.id))
+        #expect(afterEvict.contains(zeroFileID))
+        #expect(afterEvict.contains(emptyFolderID))
+
+        // In-place corruption of a list file must invalidate the FileStatFingerprint cache.
+        let replicaDir = replicaRoot.appending(path: DriveFormat.digest(Data(owner.utf8)), directoryHint: .isDirectory)
+        let listsDir = replicaDir.appending(path: "Lists", directoryHint: .isDirectory)
+        try Data("[".utf8).write(to: listsDir.appending(path: "\(siblingVersion.id.uuidString).json"))
+        let afterCorrupt = await replica.offlineItemAvailability(for: catalog)
+        #expect(!afterCorrupt.contains(siblingFileID))
+        #expect(!afterCorrupt.contains(copyItem.id))
+        #expect(!afterCorrupt.contains(siblingFolderID))
+    }
+
+    @Test func evictItemsBatchAcquiresSingleLockAndDecodesEachListOnce() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let host = DriveV3FakeHost()
+        let owner = "did:plc:batch-evict"
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let desk = try DriveV3Desk(host, in: folder.root, code: code)
+        let storage = try desk.storage()
+        _ = try await storage.create(recoveryCode: code)
+
+        var syncedIDs: [UUID] = []
+        for idx in 1...5 {
+            let added = try await DriveFiles.text("batch payload \(idx)", named: "File-\(idx).txt", parent: nil, catalog: storage.load(), storage: storage)
+            syncedIDs.append(try #require(added.selection.first))
+        }
+        let sharedAdded = try await DriveFiles.text("shared payload", named: "SharedSource.txt", parent: nil, catalog: storage.load(), storage: storage)
+        let sharedID = try #require(sharedAdded.selection.first)
+
+        let replicaRoot = folder.root.appending(path: "Offline")
+        let replica = DriveReplica(root: replicaRoot, account: owner)
+        _ = try await replica.sync(with: storage, owner: owner, enable: true)
+
+        // Add a pending local file and a pending duplicate relying on SharedSource.txt.
+        let syncedCatalog = try await replica.load()
+        let sharedVersion = try #require(syncedCatalog.items[sharedID]?.current)
+        var draft = syncedCatalog
+        let copyVersion = DriveVersion(size: sharedVersion.size, blocks: nil, copyOf: sharedVersion.id)
+        let copyItem = DriveItem(parent: nil, name: "SharedCopy.txt", kind: .file, versions: [copyVersion])
+        try draft.insert(copyItem)
+        try await replica.commit(draft.atRevision(syncedCatalog.revision).nextRevision(), replacing: syncedCatalog.revision, waitForLock: nil)
+
+        let pendingEdit = try await DriveFiles.text("unsynced draft", named: "Draft.txt", parent: nil, catalog: replica.load(), storage: replica)
+        let pendingID = try #require(pendingEdit.selection.first)
+
+        let catalog = try await replica.load()
+        let replicaDir = replicaRoot.appending(path: DriveFormat.digest(Data(owner.utf8)), directoryHint: .isDirectory)
+        let objectsDir = replicaDir.appending(path: "Objects", directoryHint: .isDirectory)
+        let listsDir = replicaDir.appending(path: "Lists", directoryHint: .isDirectory)
+        let day: TimeInterval = 24 * 60 * 60
+        for name in try FileManager.default.contentsOfDirectory(atPath: objectsDir.path) {
+            try FileManager.default.setAttributes(
+                [.modificationDate: Date() - 2 * day],
+                ofItemAtPath: objectsDir.appending(path: name).path
+            )
+        }
+
+        let listFileCountBefore = try FileManager.default.contentsOfDirectory(atPath: listsDir.path)
+            .filter { $0.hasSuffix(".json") }
+            .count
+        let batchTargets = (syncedIDs + [sharedID]).compactMap { catalog.items[$0] }
+        let freed = try await replica.evictItems(batchTargets, in: catalog, now: Date())
+
+        #expect(freed > 0)
+        #expect(await replica.evictLockAcquisitionCount == 1)
+        #expect(await replica.evictListDecodeCount == listFileCountBefore)
+
+        // All 5 non-shared synced files are evicted; shared source (needed by pending copy) and pending draft remain intact.
+        for id in syncedIDs {
+            let version = try #require(catalog.items[id]?.current)
+            #expect(await !replica.contains(version))
+        }
+        #expect(await replica.contains(sharedVersion))
+        let pendingVersion = try #require(catalog.items[pendingID]?.current)
+        #expect(await replica.contains(pendingVersion))
+    }
+
+    @Test func pinItemDownloadsOutsideFlockAllowingConcurrentPutCacheBlockAndCommit() async throws {
+        actor SlowPinRemoteStorage: DriveStorage {
+            private let backing: any DriveStorage
+            private var arrived = false
+            private var released = false
+            private var arrivalWaiter: CheckedContinuation<Void, Never>?
+            private var releaseWaiter: CheckedContinuation<Void, Never>?
+
+            nonisolated var v3Space: String? { backing.v3Space }
+
+            init(backing: any DriveStorage) {
+                self.backing = backing
+            }
+
+            func load() async throws -> DriveCatalog {
+                try await backing.load()
+            }
+
+            func blocks(of version: DriveVersion) async throws -> [String] {
+                try await backing.blocks(of: version)
+            }
+
+            func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
+                        progress: @escaping DriveProgress) async throws -> DriveCatalog {
+                try await backing.commit(catalog, replacing: before, from: source, progress: progress)
+            }
+
+            func get(_ block: DriveBlock) async throws -> Data {
+                arrived = true
+                if let waiter = arrivalWaiter {
+                    arrivalWaiter = nil
+                    waiter.resume()
+                }
+                if !released {
+                    await withCheckedContinuation { continuation in
+                        releaseWaiter = continuation
+                    }
+                }
+                return try await backing.get(block)
+            }
+
+            func waitForDownloadStart() async {
+                if arrived { return }
+                await withCheckedContinuation { continuation in
+                    arrivalWaiter = continuation
+                }
+            }
+
+            func releaseDownload() {
+                released = true
+                if let waiter = releaseWaiter {
+                    releaseWaiter = nil
+                    waiter.resume()
+                }
+            }
+        }
+
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let host = DriveV3FakeHost()
+        let owner = "did:plc:lockfree-pin"
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let desk = try DriveV3Desk(host, in: folder.root, code: code)
+        let storage = try desk.storage()
+        _ = try await storage.create(recoveryCode: code)
+
+        let added = try await DriveFiles.text("slow remote download payload", named: "SlowPin.txt", parent: nil, catalog: storage.load(), storage: storage)
+        let targetID = try #require(added.selection.first)
+
+        let replicaRoot = folder.root.appending(path: "Offline")
+        let replica = DriveReplica(root: replicaRoot, account: owner)
+        _ = try await replica.sync(with: storage, owner: owner, enable: true)
+
+        let catalog = try await replica.load()
+        let targetItem = try #require(catalog.items[targetID])
+        let targetVersion = try #require(targetItem.current)
+        _ = try await replica.evictItem(targetItem, in: catalog)
+        #expect(await !replica.contains(targetVersion))
+
+        // Delete the block from Objects/ so pinItem must actually fetch it over `slowRemote.get(_:)`.
+        let replicaDir = replicaRoot.appending(path: DriveFormat.digest(Data(owner.utf8)), directoryHint: .isDirectory)
+        let objectsDir = replicaDir.appending(path: "Objects", directoryHint: .isDirectory)
+        for name in try FileManager.default.contentsOfDirectory(atPath: objectsDir.path) {
+            try FileManager.default.removeItem(at: objectsDir.appending(path: name))
+        }
+
+        let slowRemote = SlowPinRemoteStorage(backing: storage)
+        let pinTask = Task {
+            try await replica.pinItem(targetItem, in: catalog, from: slowRemote)
+        }
+        await slowRemote.waitForDownloadStart()
+
+        // While pinItem is blocked inside remote download, concurrent put, cacheBlock, and commit
+        // (including from a second cross-process DriveReplica handle) must succeed without DriveError.syncInProgress.
+        let peerReplica = DriveReplica(root: replicaRoot, account: owner)
+        let putBytes = Data("concurrent put bytes".utf8)
+        let putKey = DriveFormat.digest(putBytes)
+        try await peerReplica.put(putBytes, key: putKey)
+
+        let cacheBytes = Data("concurrent cache bytes".utf8)
+        let cacheKey = DriveFormat.digest(cacheBytes)
+        try await peerReplica.cacheBlock(cacheBytes, key: cacheKey)
+
+        var nextCatalog = try await peerReplica.load()
+        _ = try nextCatalog.createFolder(named: "ConcurrentFolder", parent: nil)
+        try await peerReplica.commit(nextCatalog.nextRevision(), replacing: nextCatalog.revision, waitForLock: .milliseconds(250))
+
+        await slowRemote.releaseDownload()
+        try await pinTask.value
+        #expect(await replica.contains(targetVersion))
+    }
 }

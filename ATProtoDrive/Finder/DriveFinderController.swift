@@ -698,11 +698,23 @@ final class DriveFinderController {
             userEnabledDomainIDs = enabled
             staleDomainIDs = registered.subtracting(Self.expectedEnabledDomainIDs(for: config))
 
-            var resolvedURLs: [String: URL] = [:]
-            for domain in domains where domain.userEnabled {
-                if let url = try? await bridge.userVisibleURL(domain.rawID, nil) {
-                    resolvedURLs[domain.rawID] = url
+            let userVisibleURL = bridge.userVisibleURL
+            let enabledDomains = domains.filter(\.userEnabled)
+            let resolvedURLs = await withTaskGroup(of: (String, URL?).self, returning: [String: URL].self) { group in
+                for domain in enabledDomains {
+                    let rawID = domain.rawID
+                    group.addTask {
+                        let url = try? await userVisibleURL(rawID, nil)
+                        return (rawID, url)
+                    }
                 }
+                var urls: [String: URL] = [:]
+                for await (rawID, url) in group {
+                    if let url {
+                        urls[rawID] = url
+                    }
+                }
+                return urls
             }
             domainRootURLs = resolvedURLs
         } catch {
@@ -1336,31 +1348,53 @@ final class DriveFinderController {
         }
         let catalog = readState.snapshot.catalog
         let pendingIDs = readState.pendingItemIDs
-        var evictedCount = 0
-        var reclaimedBytes: Int64 = 0
+        let hierarchy = DriveCatalogHierarchy(catalog: catalog)
+        var evictableItems: [DriveItem] = []
         var skippedPending = 0
 
-        for item in catalog.items.values where !item.isFolder && !catalog.isTrashed(item) {
+        for item in hierarchy.activeFiles {
             if pendingIDs.contains(item.id) {
                 skippedPending += 1
-                continue
-            }
-            var itemEvicted = false
-            if userEnabledDomainIDs.contains(domainID) {
-                if (try? await bridge.evictItem(domainID, item.id)) != nil {
-                    itemEvicted = true
-                }
-            }
-            if let freed = try? await replica.evictItem(item, in: catalog) {
-                reclaimedBytes += freed
-                if freed > 0 {
-                    itemEvicted = true
-                }
-            }
-            if itemEvicted {
-                evictedCount += 1
+            } else {
+                evictableItems.append(item)
             }
         }
+
+        var bridgeEvictedIDs = Set<UUID>()
+        if userEnabledDomainIDs.contains(domainID) {
+            for item in evictableItems {
+                if Task.isCancelled { break }
+                if (try? await bridge.evictItem(domainID, item.id)) != nil {
+                    bridgeEvictedIDs.insert(item.id)
+                }
+            }
+        }
+
+        var reclaimedBytes: Int64 = 0
+        var replicaEvictedIDs = Set<UUID>()
+        if !evictableItems.isEmpty, !Task.isCancelled {
+            do {
+                let result = try await replica.evictItemsDetailed(evictableItems, in: catalog)
+                reclaimedBytes = result.reclaimedBytes
+                replicaEvictedIDs = result.evictedItemIDs
+            } catch DriveError.pendingChanges {
+                if let latestState = try? await replica.readState() {
+                    let latestPending = latestState.pendingItemIDs
+                    let retryItems = evictableItems.filter { !latestPending.contains($0.id) }
+                    skippedPending += evictableItems.count - retryItems.count
+                    if let result = try? await replica.evictItemsDetailed(retryItems, in: latestState.snapshot.catalog) {
+                        reclaimedBytes = result.reclaimedBytes
+                        replicaEvictedIDs = result.evictedItemIDs
+                    }
+                }
+            } catch {
+                // Keep any bridge evictions already recorded.
+            }
+        }
+
+        let evictedCount = reclaimedBytes > 0
+            ? bridgeEvictedIDs.union(replicaEvictedIDs).count
+            : bridgeEvictedIDs.count
 
         if evictedCount > 0 {
             await bridge.signalWorkingSet(domainID, false)

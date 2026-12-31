@@ -143,8 +143,20 @@ actor DriveReplica: DriveBlockStorage {
     private var freedFile: URL { root.appending(path: "freed") }
     private static let day: TimeInterval = 24 * 60 * 60
     private static let maxBytes = 3 * DriveFormat.maximumIndexBytes + 65536
+    private struct ValidatedListEntry {
+        let fingerprint: FileStatFingerprint
+        /// `nil` means the file at this fingerprint is damaged or invalid; otherwise the validated block count.
+        let blockCount: Int?
+    }
+
     private var cachedState: (fingerprint: FileStatFingerprint, state: State)?
+    private var listsDirectoryCache: (fingerprint: FileStatFingerprint, filenames: Set<String>)?
+    private var validatedListCache: [UUID: ValidatedListEntry] = [:]
     private(set) var stateDecodeCount = 0
+    private(set) var listDecodeCount = 0
+    private(set) var offlineAvailabilityCallCount = 0
+    private(set) var evictLockAcquisitionCount = 0
+    private(set) var evictListDecodeCount = 0
 
     init(root: URL, account: String) {
         self.ownerKey = account
@@ -334,12 +346,93 @@ actor DriveReplica: DriveBlockStorage {
 
     // MARK: Block lists
 
+    private func invalidateListCaches(removedIDs: [UUID]? = nil) {
+        listsDirectoryCache = nil
+        if let removedIDs {
+            for id in removedIDs {
+                validatedListCache.removeValue(forKey: id)
+            }
+        } else {
+            validatedListCache.removeAll()
+        }
+    }
+
+    private func listsDirectoryFilenames() -> Set<String> {
+        guard let dirFingerprint = FileStatFingerprint.captureDirectory(at: lists) else {
+            listsDirectoryCache = nil
+            if !validatedListCache.isEmpty {
+                validatedListCache.removeAll()
+            }
+            return []
+        }
+        if let cached = listsDirectoryCache, cached.fingerprint == dirFingerprint {
+            return cached.filenames
+        }
+        let entries = (try? FileManager.default.contentsOfDirectory(atPath: lists.path)) ?? []
+        let filenames = Set(entries.filter { $0.hasSuffix(".json") })
+        listsDirectoryCache = (dirFingerprint, filenames)
+        if !validatedListCache.isEmpty {
+            validatedListCache = validatedListCache.filter { id, _ in
+                filenames.contains("\(id.uuidString).json")
+            }
+        }
+        return filenames
+    }
+
+    private func hasValidList(_ id: UUID, expectedBlockCount: Int, directoryFilenames: Set<String>? = nil) -> Bool {
+        let filename = "\(id.uuidString).json"
+        if let directoryFilenames, !directoryFilenames.contains(filename) {
+            validatedListCache.removeValue(forKey: id)
+            return false
+        }
+        let file = lists.appending(path: filename)
+        guard let fingerprint = FileStatFingerprint.capture(at: file) else {
+            validatedListCache.removeValue(forKey: id)
+            return false
+        }
+        if let cached = validatedListCache[id], cached.fingerprint == fingerprint {
+            return cached.blockCount == expectedBlockCount
+        }
+        guard let readResult = try? DiskDriveStorage.readBoundedWithFingerprint(file, maximum: DriveFormat.maximumIndexBytes) else {
+            validatedListCache.removeValue(forKey: id)
+            return false
+        }
+        listDecodeCount += 1
+        if let decoded = try? JSONDecoder().decode([String].self, from: readResult.data),
+           decoded.allSatisfy(DriveFormat.isDigest) {
+            validatedListCache[id] = ValidatedListEntry(fingerprint: readResult.fingerprint, blockCount: decoded.count)
+            return decoded.count == expectedBlockCount
+        }
+        validatedListCache[id] = ValidatedListEntry(fingerprint: readResult.fingerprint, blockCount: nil)
+        return false
+    }
+
+    private func hasValidList(of version: DriveVersion, directoryFilenames: Set<String>? = nil) -> Bool {
+        let expected = version.blockCount
+        if hasValidList(version.id, expectedBlockCount: expected, directoryFilenames: directoryFilenames) {
+            return true
+        }
+        if let copyOf = version.copyOf {
+            return hasValidList(copyOf, expectedBlockCount: expected, directoryFilenames: directoryFilenames)
+        }
+        return false
+    }
+
     /// Nil when missing or damaged. A list is written after its blocks, so having it means having them.
     private func list(_ id: UUID, of version: DriveVersion) -> [String]? {
         let file = lists.appending(path: "\(id.uuidString).json")
-        guard let bytes = try? DiskDriveStorage.readBounded(file, maximum: DriveFormat.maximumIndexBytes),
-              let list = try? JSONDecoder().decode([String].self, from: bytes),
-              (try? version.validate(list: list)) != nil else { return nil }
+        guard let readResult = try? DiskDriveStorage.readBoundedWithFingerprint(file, maximum: DriveFormat.maximumIndexBytes) else {
+            validatedListCache.removeValue(forKey: id)
+            return nil
+        }
+        listDecodeCount += 1
+        guard let list = try? JSONDecoder().decode([String].self, from: readResult.data),
+              list.allSatisfy(DriveFormat.isDigest) else {
+            validatedListCache[id] = ValidatedListEntry(fingerprint: readResult.fingerprint, blockCount: nil)
+            return nil
+        }
+        validatedListCache[id] = ValidatedListEntry(fingerprint: readResult.fingerprint, blockCount: list.count)
+        guard (try? version.validate(list: list)) != nil else { return nil }
         return list
     }
 
@@ -348,7 +441,14 @@ actor DriveReplica: DriveBlockStorage {
     }
 
     private func write(_ list: [String], of version: DriveVersion) throws {
-        try JSONEncoder().encode(list).writePrivately(to: lists.appending(path: "\(version.id.uuidString).json"))
+        let file = lists.appending(path: "\(version.id.uuidString).json")
+        try JSONEncoder().encode(list).writePrivately(to: file)
+        listsDirectoryCache = nil
+        if let fingerprint = FileStatFingerprint.capture(at: file) {
+            validatedListCache[version.id] = ValidatedListEntry(fingerprint: fingerprint, blockCount: list.count)
+        } else {
+            validatedListCache.removeValue(forKey: version.id)
+        }
     }
 
     func blocks(of version: DriveVersion) async throws -> [String] {
@@ -358,34 +458,81 @@ actor DriveReplica: DriveBlockStorage {
     }
 
     func contains(_ version: DriveVersion) async -> Bool {
-        version.blocks == nil ? list(of: version) != nil : await disk.contains(version)
+        if version.blocks == nil {
+            return hasValidList(of: version)
+        }
+        return await disk.contains(version)
+    }
+
+    /// Checks whether all given files are locally available in a single actor hop,
+    /// reusing the validated `Lists/` directory and fingerprint cache.
+    func areAllAvailableOffline(_ files: [DriveItem]) async -> Bool {
+        guard !files.isEmpty else { return true }
+        guard (try? state()) != nil else { return false }
+        var directoryFilenames: Set<String>?
+        for file in files {
+            guard let current = file.current, current.size > 0 else { continue }
+            let isAvailable: Bool
+            if current.blocks == nil {
+                if directoryFilenames == nil {
+                    directoryFilenames = listsDirectoryFilenames()
+                }
+                isAvailable = hasValidList(of: current, directoryFilenames: directoryFilenames)
+            } else {
+                isAvailable = await disk.contains(current)
+            }
+            if !isAvailable {
+                return false
+            }
+        }
+        return true
     }
 
     /// Returns the IDs of non-trashed items in `catalog` whose current contents are available locally.
     /// Folders are considered pinned when all non-trashed descendant files (if any) are cached locally.
     func offlineItemAvailability(for catalog: DriveCatalog) async -> Set<UUID> {
+        let hierarchy = DriveCatalogHierarchy(catalog: catalog)
+        return await offlineItemAvailability(for: catalog, hierarchy: hierarchy)
+    }
+
+    /// Single-pass `O(N + F)` offline availability computation reusing a prebuilt `DriveCatalogHierarchy`.
+    func offlineItemAvailability(for catalog: DriveCatalog, hierarchy: DriveCatalogHierarchy) async -> Set<UUID> {
         guard (try? state()) != nil else { return [] }
+        offlineAvailabilityCallCount += 1
+
         var cachedFiles = Set<UUID>()
-        var allNonTrashedFiles: [DriveItem] = []
-        for item in catalog.items.values where !catalog.isTrashed(item) && !item.isFolder {
-            allNonTrashedFiles.append(item)
-            if let current = item.current {
-                let isAvailable = current.size == 0 ? true : await contains(current)
-                if isAvailable {
-                    cachedFiles.insert(item.id)
+        var unavailableFolders = Set<UUID>()
+        var directoryFilenames: Set<String>?
+
+        for item in hierarchy.activeFiles {
+            let isAvailable: Bool
+            if let current = item.current, current.size > 0 {
+                if current.blocks == nil {
+                    if directoryFilenames == nil {
+                        directoryFilenames = listsDirectoryFilenames()
+                    }
+                    isAvailable = hasValidList(of: current, directoryFilenames: directoryFilenames)
+                } else {
+                    isAvailable = await disk.contains(current)
                 }
             } else {
+                isAvailable = true
+            }
+            if isAvailable {
                 cachedFiles.insert(item.id)
+            } else {
+                // Propagate upward once per folder; stops immediately on already-marked ancestors.
+                var cursor = item.parent
+                while let folderID = cursor {
+                    guard unavailableFolders.insert(folderID).inserted else { break }
+                    cursor = catalog.items[folderID]?.parent
+                }
             }
         }
+
         var pinned = cachedFiles
-        for item in catalog.items.values where !catalog.isTrashed(item) && item.isFolder {
-            let descendants = allNonTrashedFiles.filter { file in
-                catalog.ancestors(of: file).contains(where: { $0.id == item.id })
-            }
-            if descendants.allSatisfy({ cachedFiles.contains($0.id) }) {
-                pinned.insert(item.id)
-            }
+        for folder in hierarchy.activeFolders where !unavailableFolders.contains(folder.id) {
+            pinned.insert(folder.id)
         }
         return pinned
     }
@@ -393,38 +540,104 @@ actor DriveReplica: DriveBlockStorage {
     /// Downloads and caches the current version of `item` (or all non-trashed descendant files for a folder) locally.
     func pinItem(_ item: DriveItem, in catalog: DriveCatalog, from remote: any DriveStorage,
                  progress: @escaping DriveProgress = { _, _ in }) async throws {
-        let fd = try await lock(wait: .seconds(10))
-        defer { close(fd) }
-        guard let current = try state() else { throw DriveError.offline }
-        let targets: [DriveItem]
-        if item.isFolder {
-            targets = catalog.items.values.filter { candidate in
-                !candidate.isFolder && !catalog.isTrashed(candidate) &&
-                catalog.ancestors(of: candidate).contains(where: { $0.id == item.id })
-            }
-        } else {
-            targets = [item]
+        try await pinItems([item], in: catalog, from: remote, progress: progress)
+    }
+
+    /// Downloads and caches the current versions of `items` (and active descendant files for folders) locally.
+    /// Fetches and verifies remote blocks and writes content-addressed blocks to `Objects/` outside `flock(2)`,
+    /// acquiring `flock(2)` only briefly to read replica state and commit each validated `Lists/<version.id>.json` marker.
+    func pinItems(_ items: [DriveItem], in catalog: DriveCatalog, from remote: any DriveStorage,
+                  progress: @escaping DriveProgress = { _, _ in }) async throws {
+        try Task.checkCancellation()
+        guard !items.isEmpty else { return }
+
+        let isV3: Bool
+        do {
+            let fd = try await lock(wait: .seconds(10))
+            defer { close(fd) }
+            guard let current = try state() else { throw DriveError.offline }
+            isV3 = current.space != nil
         }
-        let versions = targets.compactMap(\.current).filter { $0.size > 0 }
+
+        let hierarchy = items.contains(where: \.isFolder) ? DriveCatalogHierarchy(catalog: catalog) : nil
+        var seenItemIDs = Set<UUID>()
+        var targets: [DriveItem] = []
+        for item in items {
+            if item.isFolder {
+                if let hierarchy {
+                    for file in hierarchy.activeDescendantFiles(of: item.id) where seenItemIDs.insert(file.id).inserted {
+                        targets.append(file)
+                    }
+                }
+            } else if seenItemIDs.insert(item.id).inserted {
+                targets.append(item)
+            }
+        }
+
+        var seenVersionIDs = Set<UUID>()
+        let versions = targets.compactMap(\.current).filter { $0.size > 0 && seenVersionIDs.insert($0.id).inserted }
         let total = versions.reduce(Int64(0)) { $0 + $1.size }
         var done: Int64 = 0
+        let disk = self.disk
+
         for version in versions {
             try Task.checkCancellation()
-            if current.space != nil {
-                try await keep(version, from: remote) { added in
-                    done += added
-                    progress(done, total)
+            if isV3 {
+                if hasValidList(version.id, expectedBlockCount: version.blockCount) {
+                    continue
                 }
+                if let existingList = list(of: version) {
+                    let fd = try await lock(wait: .seconds(10))
+                    defer { close(fd) }
+                    guard try state() != nil else { throw DriveError.offline }
+                    try write(existingList, of: version)
+                    continue
+                }
+                // Network downloads and content-addressed disk writes execute outside `flock(2)`.
+                let parts = try await remote.parts(of: version)
+                try await DriveBlockRunner.run(
+                    parts,
+                    operation: { part in
+                        try Task.checkCancellation()
+                        let claimed = await disk.claim(part.key)
+                        if !claimed {
+                            let bytes = try await remote.verified(part)
+                            try Task.checkCancellation()
+                            try await disk.put(bytes, key: part.key)
+                        }
+                        return Int64(part.size)
+                    },
+                    onComplete: { added in
+                        done += added
+                        progress(done, total)
+                    }
+                )
+                try Task.checkCancellation()
+                let keys = parts.map(\.key)
+                try version.validate(list: keys)
+                let fd = try await lock(wait: .seconds(10))
+                defer { close(fd) }
+                guard try state() != nil else { throw DriveError.offline }
+                try write(keys, of: version)
             } else {
                 let parts = try await remote.parts(of: version)
-                for part in parts {
-                    try Task.checkCancellation()
-                    if await !disk.claim(part.key) {
-                        try await disk.put(remote.verified(part), key: part.key)
+                try await DriveBlockRunner.run(
+                    parts,
+                    operation: { part in
+                        try Task.checkCancellation()
+                        let claimed = await disk.claim(part.key)
+                        if !claimed {
+                            let bytes = try await remote.verified(part)
+                            try Task.checkCancellation()
+                            try await disk.put(bytes, key: part.key)
+                        }
+                        return Int64(part.size)
+                    },
+                    onComplete: { added in
+                        done += added
+                        progress(done, total)
                     }
-                    done += Int64(part.size)
-                    progress(done, total)
-                }
+                )
             }
         }
     }
@@ -434,37 +647,65 @@ actor DriveReplica: DriveBlockStorage {
     /// Preserves shared version or `copyOf` list references, validates all remaining lists before deleting anything,
     /// and scopes block deletion to the evicted versions while honoring the staging grace period.
     func evictItem(_ item: DriveItem, in catalog: DriveCatalog, now: Date = Date()) async throws -> Int64 {
+        try await evictItems([item], in: catalog, now: now)
+    }
+
+    /// Batch eviction for multiple items/folders in a single `flock(2)` cycle and a single `O(L)` pass over `Lists/`.
+    /// Preserves all eviction safety invariants: refuses pending edits, protects shared/copyOf list references,
+    /// validates every remaining list before removing anything, and honors the 24-hour staging grace period.
+    func evictItems(_ items: [DriveItem], in catalog: DriveCatalog, now: Date = Date()) async throws -> Int64 {
+        try await evictItemsDetailed(items, in: catalog, now: now).reclaimedBytes
+    }
+
+    /// Batch eviction returning both reclaimed bytes and the set of target item IDs whose local list file was removed.
+    func evictItemsDetailed(_ items: [DriveItem], in catalog: DriveCatalog, now: Date = Date()) async throws -> (reclaimedBytes: Int64, evictedItemIDs: Set<UUID>) {
+        try Task.checkCancellation()
+        guard !items.isEmpty else { return (0, []) }
+
         let fd = try await lock(wait: .seconds(10))
         defer { close(fd) }
+        evictLockAcquisitionCount += 1
+
         guard let current = try state(), current.space != nil else { throw DriveError.pendingChanges }
-        let pending = try pendingItemIDs()
+        let pending = Self.pendingItemIDs(in: current)
         let liveCatalog = current.snapshot.catalog
-        let targets: [DriveItem]
-        if item.isFolder {
-            let candidateIDs = Set(
-                catalog.items.values.filter { candidate in
-                    !candidate.isFolder && !catalog.isTrashed(candidate) &&
-                    catalog.ancestors(of: candidate).contains(where: { $0.id == item.id })
-                }.map(\.id)
-            ).union(
-                liveCatalog.items.values.filter { candidate in
-                    !candidate.isFolder && !liveCatalog.isTrashed(candidate) &&
-                    liveCatalog.ancestors(of: candidate).contains(where: { $0.id == item.id })
-                }.map(\.id)
-            )
-            targets = candidateIDs.compactMap { liveCatalog.items[$0] ?? catalog.items[$0] }
-        } else if let liveItem = liveCatalog.items[item.id] {
-            targets = [liveItem]
-        } else {
-            targets = [item]
+
+        let hasFolders = items.contains(where: \.isFolder)
+        let catalogHierarchy = hasFolders ? DriveCatalogHierarchy(catalog: catalog) : nil
+        let liveHierarchy = hasFolders ? DriveCatalogHierarchy(catalog: liveCatalog) : nil
+
+        var candidateIDs = Set<UUID>()
+        for item in items {
+            if pending.contains(item.id) {
+                throw DriveError.pendingChanges
+            }
+            if item.isFolder {
+                if let catalogHierarchy {
+                    for file in catalogHierarchy.activeDescendantFiles(of: item.id) {
+                        candidateIDs.insert(file.id)
+                    }
+                }
+                if let liveHierarchy {
+                    for file in liveHierarchy.activeDescendantFiles(of: item.id) {
+                        candidateIDs.insert(file.id)
+                    }
+                }
+            } else {
+                candidateIDs.insert(item.id)
+            }
         }
-        if pending.contains(item.id) || targets.contains(where: { pending.contains($0.id) }) {
+
+        let itemsByID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let targets: [DriveItem] = candidateIDs.compactMap { id in
+            liveCatalog.items[id] ?? catalog.items[id] ?? itemsByID[id]
+        }
+        if targets.contains(where: { pending.contains($0.id) }) {
             throw DriveError.pendingChanges
         }
-        guard FileManager.default.fileExists(atPath: lists.path) else { return 0 }
+        guard FileManager.default.fileExists(atPath: lists.path) else { return (0, []) }
 
         let selectedVersions = targets.compactMap(\.current).filter { $0.size > 0 }
-        guard !selectedVersions.isEmpty else { return 0 }
+        guard !selectedVersions.isEmpty else { return (0, []) }
 
         let targetIDs = Set(targets.map(\.id))
         let selectedVersionIDs = Set(selectedVersions.map(\.id))
@@ -489,7 +730,7 @@ actor DriveReplica: DriveBlockStorage {
 
         let candidateListIDs = Set(selectedVersions.flatMap { [$0.id, $0.copyOf].compactMap { $0 } })
         let removableListIDs = candidateListIDs.subtracting(retainedListIDs)
-        guard !removableListIDs.isEmpty else { return 0 }
+        guard !removableListIDs.isEmpty else { return (0, []) }
         let removableListNames = Set(removableListIDs.map { "\($0.uuidString).json" })
 
         var neededBlocks = Set<String>()
@@ -497,9 +738,11 @@ actor DriveReplica: DriveBlockStorage {
         var removableFiles: [URL] = []
 
         for name in try FileManager.default.contentsOfDirectory(atPath: lists.path) where name.hasSuffix(".json") {
+            try Task.checkCancellation()
             let file = lists.appending(path: name)
             if removableListNames.contains(name) {
                 removableFiles.append(file)
+                evictListDecodeCount += 1
                 if let bytes = try? DiskDriveStorage.readBounded(file, maximum: DriveFormat.maximumIndexBytes),
                    let blockList = try? JSONDecoder().decode([String].self, from: bytes),
                    blockList.allSatisfy(DriveFormat.isDigest) {
@@ -508,22 +751,43 @@ actor DriveReplica: DriveBlockStorage {
                 continue
             }
             // Without every remaining list, nobody knows which blocks are still needed.
+            evictListDecodeCount += 1
             guard let bytes = try? DiskDriveStorage.readBounded(file, maximum: DriveFormat.maximumIndexBytes),
                   let blockList = try? JSONDecoder().decode([String].self, from: bytes),
-                  blockList.allSatisfy(DriveFormat.isDigest) else { return 0 }
+                  blockList.allSatisfy(DriveFormat.isDigest) else { return (0, []) }
             neededBlocks.formUnion(blockList)
         }
 
-        guard !removableFiles.isEmpty else { return 0 }
+        guard !removableFiles.isEmpty else { return (0, []) }
 
         // Lists go first, because having one means having its blocks.
+        var removedFileNames = Set<String>()
+        var removedUUIDs: [UUID] = []
         for file in removableFiles {
             try FileManager.default.removeItem(at: file)
+            let filename = file.lastPathComponent
+            removedFileNames.insert(filename)
+            if let stem = filename.split(separator: ".").first, let uuid = UUID(uuidString: String(stem)) {
+                removedUUIDs.append(uuid)
+            }
         }
+        invalidateListCaches(removedIDs: removedUUIDs)
+
+        var evictedItemIDs = Set<UUID>()
+        for target in targets {
+            guard let version = target.current, version.size > 0 else { continue }
+            let versionName = "\(version.id.uuidString).json"
+            let copyName = version.copyOf.map { "\($0.uuidString).json" }
+            if removedFileNames.contains(versionName) || (copyName.map(removedFileNames.contains) ?? false) {
+                evictedItemIDs.insert(target.id)
+            }
+        }
+
         // Finder stores blocks before it saves the file that uses them; preserve the staging grace period
         // and only consider blocks referenced by the evicted lists.
         let date = now - Self.day
-        return try await disk.removeBlocks(candidateBlocks, except: neededBlocks, storedBefore: date)
+        let freed = try await disk.removeBlocks(candidateBlocks, except: neededBlocks, storedBefore: date)
+        return (freed, evictedItemIDs)
     }
 
     /// Records that this Mac has every block of a version.
@@ -863,6 +1127,9 @@ actor DriveReplica: DriveBlockStorage {
         }
         // Lists go first, because having one means having its blocks.
         for file in old { try FileManager.default.removeItem(at: file) }
+        if !old.isEmpty {
+            invalidateListCaches()
+        }
         return try await disk.removeBlocks(except: blocks, storedBefore: date)
     }
 
@@ -1360,6 +1627,7 @@ actor DriveReplica: DriveBlockStorage {
         guard let current = try state() else { throw DriveError.offline }
         guard current.edits == nil && current.activeConflicts.isEmpty else { throw DriveError.pendingChanges }
         cachedState = nil
+        invalidateListCaches()
         try FileManager.default.trashItem(at: root, resultingItemURL: nil)
     }
 
@@ -1382,6 +1650,7 @@ actor DriveReplica: DriveBlockStorage {
         }
         try await beforeRemove?()
         cachedState = nil
+        invalidateListCaches()
         if FileManager.default.fileExists(atPath: root.path) {
             try FileManager.default.removeItem(at: root)
         }

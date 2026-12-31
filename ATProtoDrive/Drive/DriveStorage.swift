@@ -250,6 +250,15 @@ struct FileStatFingerprint: Equatable, Sendable {
         }
         return Self(info)
     }
+
+    static func captureDirectory(at url: URL) -> Self? {
+        guard url.isFileURL else { return nil }
+        var info = stat()
+        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else {
+            return nil
+        }
+        return Self(info)
+    }
 }
 
 actor DiskDriveStorage: DriveBlockStorage {
