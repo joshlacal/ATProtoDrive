@@ -255,6 +255,13 @@ private struct DecodedImagePreview: Sendable {
     let hasAlpha: Bool
 }
 
+/// Transfers a freshly parsed `PDFDocument` from background decoding to `@MainActor`
+/// with exclusive ownership and no further off-main mutations after return.
+struct DecodedPDFPreview: @unchecked Sendable {
+    let document: PDFDocument
+    let pageCount: Int
+}
+
 struct DecodedTextPreview: Sendable, Equatable {
     let text: String
     let lines: [String]
@@ -350,7 +357,7 @@ enum DriveQuickPreviewText {
 private enum PreparedPreviewContent {
     case loading
     case image(DecodedImagePreview)
-    case pdf(PDFDocument)
+    case pdf(DecodedPDFPreview)
     case text(DecodedTextPreview)
     case quickLook(URL)
 }
@@ -455,8 +462,8 @@ struct DriveQuickPreviewStage: View {
 
             Spacer(minLength: 8)
 
-            if case .pdf(let document) = prepared, document.pageCount > 1 {
-                pdfPageControls(pageCount: document.pageCount)
+            if case .pdf(let decoded) = prepared, decoded.pageCount > 1 {
+                pdfPageControls(pageCount: decoded.pageCount)
             }
 
             if supportsZoomControls {
@@ -663,9 +670,9 @@ struct DriveQuickPreviewStage: View {
             case .image(let decoded):
                 imagePreview(decoded)
                     .transition(reduceMotion ? .identity : .opacity)
-            case .pdf(let document):
+            case .pdf(let decoded):
                 DrivePDFPreviewRepresentable(
-                    document: document,
+                    document: decoded.document,
                     currentPageIndex: $pdfPageIndex,
                     zoom: $zoom,
                     navigationRequest: pdfNavigationRequest,
@@ -1106,8 +1113,8 @@ struct DriveQuickPreviewStage: View {
         switch prepared {
         case .image(let decoded):
             return "\(decoded.pixelWidth.formatted()) × \(decoded.pixelHeight.formatted()) px"
-        case .pdf(let document):
-            let count = document.pageCount
+        case .pdf(let decoded):
+            let count = decoded.pageCount
             return count == 1 ? "1 page" : "\(count.formatted()) pages"
         case .text(let decoded):
             return decoded.lineCount == 1 ? "1 line" : "\(decoded.lineCount.formatted()) lines"
@@ -1142,12 +1149,12 @@ struct DriveQuickPreviewStage: View {
             }
         case .pdf:
             prepared = .loading
-            let pdfData = await Task.detached(priority: .userInitiated) {
-                try? Data(contentsOf: url, options: .mappedIfSafe)
+            let decoded = await Task.detached(priority: .userInitiated) {
+                Self.decodePDF(at: url)
             }.value
             guard !Task.isCancelled else { return }
-            if let pdfData, let doc = PDFDocument(data: pdfData), !doc.isLocked, doc.pageCount > 0 {
-                prepared = .pdf(doc)
+            if let decoded {
+                prepared = .pdf(decoded)
             } else {
                 prepared = .quickLook(url)
             }
@@ -1195,6 +1202,16 @@ struct DriveQuickPreviewStage: View {
             pixelHeight: originalHeight > 0 ? originalHeight : cgImage.height,
             hasAlpha: hasAlpha
         )
+    }
+
+    nonisolated static func decodePDF(at url: URL) -> DecodedPDFPreview? {
+        guard let pdfData = try? Data(contentsOf: url, options: .mappedIfSafe),
+              let doc = PDFDocument(data: pdfData),
+              !doc.isLocked,
+              doc.pageCount > 0 else {
+            return nil
+        }
+        return DecodedPDFPreview(document: doc, pageCount: doc.pageCount)
     }
 
     nonisolated private static func decodeText(at url: URL, isMarkdown: Bool, isJSON: Bool) -> DecodedTextPreview? {

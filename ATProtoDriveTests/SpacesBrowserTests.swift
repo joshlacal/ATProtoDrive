@@ -525,6 +525,92 @@ struct SpacesBrowserTests {
         #expect(RecordTableView.filterRows(rows, query: "nonexistent-record-token").isEmpty)
     }
 
+    @Test("RecordTableView.FilteredRowsCache caches filtered rows and clears hidden selection")
+    func testRecordTableFilteredRowsCache() {
+        let postRow = RecordRow(
+            uri: "at:space/did:plc:space1/com.atproto.feed/main/did:plc:alice/app.bsky.feed.post/3l3vbfz",
+            collection: "app.bsky.feed.post",
+            rkey: "3l3vbfz",
+            cid: "bafyreih321aaa",
+            json: "{}"
+        )
+        let profileRow = RecordRow(
+            uri: "at:space/did:plc:space1/com.atproto.feed/main/did:plc:alice/app.bsky.actor.profile/self",
+            collection: "app.bsky.actor.profile",
+            rkey: "self",
+            cid: "bafyreih999zzz",
+            json: "{}"
+        )
+        let likeRow = RecordRow(
+            uri: "at:space/did:plc:space1/com.atproto.feed/main/did:plc:alice/app.bsky.feed.like/3l3vb99",
+            collection: "app.bsky.feed.like",
+            rkey: "3l3vb99",
+            cid: "bafyreih555mmm",
+            json: "{}"
+        )
+        let rows = [postRow, profileRow, likeRow]
+
+        var cache = RecordTableView.FilteredRowsCache()
+        var filterPassCount = 0
+        let countingFilter: ([RecordRow], String) -> [RecordRow] = { sourceRows, query in
+            filterPassCount += 1
+            return RecordTableView.filterRows(sourceRows, query: query)
+        }
+
+        // Initial populate computes once.
+        #expect(cache.update(sourceRows: rows, query: "", filter: countingFilter))
+        #expect(filterPassCount == 1)
+        #expect(cache.rows == rows)
+        #expect(cache.selectedRecord(id: profileRow.id) == profileRow)
+        #expect(cache.selectedRecord(id: nil) == nil)
+
+        // Identical rows and query reuse the cached result without re-filtering.
+        #expect(!cache.update(sourceRows: rows, query: "", filter: countingFilter))
+        #expect(filterPassCount == 1)
+
+        // Query change recomputes and clears selection when the selected row is filtered out.
+        #expect(cache.update(sourceRows: rows, query: "app.bsky.feed", filter: countingFilter))
+        #expect(filterPassCount == 2)
+        #expect(cache.rows.map(\.rkey) == ["3l3vbfz", "3l3vb99"])
+        #expect(cache.selectedRecord(id: profileRow.id) == nil)
+        #expect(cache.selectedRecord(id: postRow.id) == postRow)
+
+        // Repeated update with the same active filter is a cache hit.
+        #expect(!cache.update(sourceRows: rows, query: "app.bsky.feed", filter: countingFilter))
+        #expect(filterPassCount == 2)
+
+        // Reordering rows (same count, different sort order) invalidates the cache.
+        let reorderedRows = rows.sorted(using: [KeyPathComparator(\.rkey, order: .reverse)])
+        #expect(reorderedRows.count == rows.count)
+        #expect(reorderedRows != rows)
+        #expect(cache.update(sourceRows: reorderedRows, query: "app.bsky.feed", filter: countingFilter))
+        #expect(filterPassCount == 3)
+        #expect(cache.rows.map(\.rkey) == ["3l3vbfz", "3l3vb99"])
+
+        let reversedRows = Array(rows.reversed())
+        #expect(cache.update(sourceRows: reversedRows, query: "app.bsky.feed", filter: countingFilter))
+        #expect(filterPassCount == 4)
+        #expect(cache.rows.map(\.rkey) == ["3l3vb99", "3l3vbfz"])
+
+        // Restoring a matching query makes the previously filtered-out selection visible again.
+        #expect(cache.update(sourceRows: reversedRows, query: "self", filter: countingFilter))
+        #expect(filterPassCount == 5)
+        #expect(cache.selectedRecord(id: profileRow.id) == profileRow)
+
+        // Row content mutation invalidates the cache even with the same count and query.
+        let updatedProfile = RecordRow(
+            uri: profileRow.uri,
+            collection: profileRow.collection,
+            rkey: profileRow.rkey,
+            cid: "bafyreih000updated",
+            json: "{}"
+        )
+        let mutatedRows = [likeRow, updatedProfile, postRow]
+        #expect(cache.update(sourceRows: mutatedRows, query: "self", filter: countingFilter))
+        #expect(filterPassCount == 6)
+        #expect(cache.selectedRecord(id: profileRow.id)?.cid == "bafyreih000updated")
+    }
+
     @MainActor
     @Test("renders offscreen Create Space sheet and Space Detail snapshots when snapshot dir is configured")
     func captureSpacesSnapshotsIfRequested() async throws {
