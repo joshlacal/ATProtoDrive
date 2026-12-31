@@ -1,558 +1,154 @@
 <!DOCTYPE html>
-
-<html class="dark" lang="en"><head>
-<meta charset="utf-8"/>
-<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>Spaces — Permissioned Spaces Browser</title>
-<link href="https://fonts.googleapis.com" rel="preconnect"/>
-<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
-<script id="tailwind-config">
-    tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          "colors": {
-            "secondary-container": "#00a6e0",
-            "surface-tint": "#aac7ff",
-            "on-tertiary": "#003910",
-            "on-background": "#e2e2e6",
-            "inverse-surface": "#e2e2e6",
-            "surface-container-lowest": "#0c0e11",
-            "on-tertiary-container": "#00320d",
-            "primary-fixed": "#d6e3ff",
-            "on-secondary-fixed-variant": "#004c69",
-            "inverse-on-surface": "#2f3034",
-            "on-primary-fixed": "#001b3e",
-            "on-surface-variant": "#c0c6d6",
-            "tertiary": "#47e266",
-            "on-primary": "#003064",
-            "on-tertiary-fixed": "#002106",
-            "primary-fixed-dim": "#aac7ff",
-            "background": "#111317",
-            "secondary-fixed": "#c4e7ff",
-            "surface-container-highest": "#333538",
-            "on-secondary-container": "#00374d",
-            "tertiary-fixed": "#6cff82",
-            "tertiary-container": "#00a73e",
-            "surface-variant": "#333538",
-            "error": "#ffb4ab",
-            "on-primary-fixed-variant": "#00468d",
-            "primary-container": "#3e90ff",
-            "outline": "#8b91a0",
-            "error-container": "#93000a",
-            "on-secondary-fixed": "#001e2c",
-            "outline-variant": "#414754",
-            "inverse-primary": "#005db8",
-            "secondary": "#7bd0ff",
-            "on-primary-container": "#002957",
-            "surface-container-high": "#282a2d",
-            "surface": "#111317",
-            "on-error": "#690005",
-            "tertiary-fixed-dim": "#47e266",
-            "surface-bright": "#37393d",
-            "primary": "#aac7ff",
-            "secondary-fixed-dim": "#7bd0ff",
-            "surface-container": "#1e2023",
-            "on-tertiary-fixed-variant": "#00531a",
-            "surface-container-low": "#1a1c1f",
-            "on-secondary": "#00354a",
-            "surface-dim": "#111317",
-            "on-error-container": "#ffdad6",
-            "on-surface": "#e2e2e6"
-          },
-          "borderRadius": {
-            "DEFAULT": "0.125rem",
-            "lg": "0.25rem",
-            "xl": "0.5rem",
-            "full": "0.75rem"
-          },
-          "spacing": {
-            "space-sm": "0.5rem",
-            "margin": "1rem",
-            "space-lg": "1rem",
-            "space-xs": "0.25rem",
-            "space-md": "0.75rem",
-            "gutter": "0px",
-            "space-xl": "1.5rem"
-          },
-          "fontFamily": {
-            "headline-sm": ["Inter"],
-            "headline-lg": ["Inter"],
-            "body-lg": ["Inter"],
-            "headline-md": ["Inter"],
-            "body-md": ["Inter"],
-            "label-lg": ["Inter"],
-            "label-sm": ["Inter"],
-            "body-sm": ["Inter"],
-            "label-md": ["Inter"],
-            "mono-md": ["JetBrains Mono"],
-            "mono-sm": ["JetBrains Mono"]
-          },
-          "fontSize": {
-            "headline-sm": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
-            "headline-lg": ["20px", { "lineHeight": "28px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
-            "body-lg": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
-            "headline-md": ["16px", { "lineHeight": "22px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
-            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
-            "label-lg": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
-            "label-sm": ["10px", { "lineHeight": "12px", "letterSpacing": "0.04em", "fontWeight": "600" }],
-            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
-            "label-md": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
-            "mono-md": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
-            "mono-sm": ["11px", { "lineHeight": "14px", "fontWeight": "400" }]
-          }
-        }
-      }
-    }
-  </script>
-<style>
-    .material-symbols-outlined {
-      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
-      font-size: 16px;
-      line-height: 1;
-      user-select: none;
-    }
-    ::-webkit-scrollbar {
-      width: 6px;
-      height: 6px;
-    }
-    ::-webkit-scrollbar-track {
-      background: transparent;
-    }
-    ::-webkit-scrollbar-thumb {
-      background: #333538;
-      border-radius: 3px;
-    }
-    ::-webkit-scrollbar-thumb:hover {
-      background: #414754;
-    }
-  </style>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ATProtoDrive — Permissioned Spaces Browser</title>
+  <link rel="stylesheet" href="../_shared/obsidian-tokens.css" />
 </head>
-<body class="bg-surface text-on-surface font-body-md text-body-md antialiased selection:bg-primary-container selection:text-on-surface overflow-hidden">
-<!-- Desktop Window Frame (1280x800) -->
-<div class="w-screen h-screen flex flex-col bg-surface overflow-hidden">
-<!-- Top Toolbar (Finder-style) -->
-<header class="h-12 w-full bg-surface-container border-b border-outline-variant flex items-center justify-between px-space-lg shrink-0">
-<!-- Left: macOS Window Controls + Title -->
-<div class="flex items-center gap-space-lg">
-<div aria-label="Window controls" class="flex items-center gap-2">
-<span class="w-3 h-3 rounded-full bg-error inline-block"></span>
-<span class="w-3 h-3 rounded-full bg-secondary-fixed-dim inline-block"></span>
-<span class="w-3 h-3 rounded-full bg-tertiary inline-block"></span>
-</div>
-<div class="h-4 w-px bg-outline-variant"></div>
-<h1 class="font-headline-sm text-headline-sm text-on-surface tracking-tight">Spaces</h1>
-</div>
-<!-- Center/Right Actions + Capsule Search -->
-<div class="flex items-center gap-space-sm">
-<button class="flex items-center gap-space-xs px-space-md py-1.5 rounded-lg bg-primary-container text-on-surface font-label-lg text-label-lg hover:opacity-90 active:scale-95 transition-all duration-150" id="btn-new-space">
-<span class="material-symbols-outlined">add</span>
-<span>+ New Space</span>
-</button>
-<button class="flex items-center gap-space-xs px-space-md py-1.5 rounded-lg border border-outline-variant bg-transparent text-on-surface font-label-lg text-label-lg hover:bg-surface-container-high active:scale-95 transition-all duration-150" id="btn-open-uri">
-<span class="material-symbols-outlined">link</span>
-<span>Open Space by URI</span>
-</button>
-<button class="flex items-center gap-space-xs px-space-md py-1.5 rounded-lg border border-outline-variant bg-transparent text-on-surface font-label-lg text-label-lg hover:bg-surface-container-high active:scale-95 transition-all duration-150" id="btn-refresh">
-<span class="material-symbols-outlined transition-transform duration-500" id="refresh-icon">refresh</span>
-<span>Refresh</span>
-</button>
-<div class="h-4 w-px bg-outline-variant mx-space-xs"></div>
-<!-- Capsule Search Input -->
-<div class="relative flex items-center">
-<span class="material-symbols-outlined absolute left-2.5 text-on-surface-variant pointer-events-none">search</span>
-<input class="w-56 pl-8 pr-3 py-1 rounded-full bg-surface-container-lowest border border-outline-variant text-body-sm font-body-sm text-on-surface placeholder:text-outline focus:outline-none focus:border-primary-container transition-colors" id="space-search" placeholder="Search spaces..." type="text"/>
-</div>
-</div>
-</header>
-<!-- Main 3-Pane Workspace -->
-<div class="flex-1 flex min-h-0 overflow-hidden">
-<!-- Left Sidebar (Translucent Charcoal) -->
-<aside class="w-60 shrink-0 bg-surface-container-low/95 backdrop-blur-md border-r border-outline-variant flex flex-col justify-between overflow-y-auto py-space-md px-space-sm select-none">
-<div class="space-y-space-lg">
-<!-- Section: ON MY MAC -->
-<div>
-<div class="px-space-sm pb-space-xs font-label-sm text-label-sm text-outline uppercase tracking-wider">ON MY MAC</div>
-<nav class="space-y-0.5">
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
-<span class="material-symbols-outlined text-secondary">folder</span>
-<span class="font-body-md text-body-md">Files</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
-<span class="material-symbols-outlined">schedule</span>
-<span class="font-body-md text-body-md">Recent</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
-<span class="material-symbols-outlined">star</span>
-<span class="font-body-md text-body-md">Starred</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
-<span class="material-symbols-outlined">delete</span>
-<span class="font-body-md text-body-md">Trash</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
-<span class="material-symbols-outlined">backup</span>
-<span class="font-body-md text-body-md">Backups</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
-<span class="material-symbols-outlined">history</span>
-<span class="font-body-md text-body-md">Activity</span>
-</a>
-</nav>
-</div>
-<!-- Section: CONNECTED ACCOUNT -->
-<div>
-<div class="px-space-sm pb-space-xs font-label-sm text-label-sm text-outline uppercase tracking-wider">CONNECTED ACCOUNT</div>
-<nav class="space-y-0.5">
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
-<span class="material-symbols-outlined">cloud</span>
-<span class="font-body-md text-body-md">My Drive</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
-<span class="material-symbols-outlined">group</span>
-<span class="font-body-md text-body-md">Shared with Me</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
-<span class="material-symbols-outlined">dashboard</span>
-<span class="font-body-md text-body-md">Overview</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
-<span class="material-symbols-outlined">public</span>
-<span class="font-body-md text-body-md">Public Records</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
-<span class="material-symbols-outlined">folder_open</span>
-<span class="font-body-md text-body-md">Public Files</span>
-</a>
-<!-- Active Item: Spaces -->
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg bg-primary-container/20 text-primary font-medium border border-primary-container/40" href="#">
-<span class="material-symbols-outlined text-primary" style="font-variation-settings: 'FILL' 1;">workspaces</span>
-<span class="font-body-md text-body-md font-medium">Spaces</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
-<span class="material-symbols-outlined">lock</span>
-<span class="font-body-md text-body-md">Private App State</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
-<span class="material-symbols-outlined">cloud_sync</span>
-<span class="font-body-md text-body-md">Backups</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
-<span class="material-symbols-outlined">timeline</span>
-<span class="font-body-md text-body-md">Activity</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
-<span class="material-symbols-outlined">dns</span>
-<span class="font-body-md text-body-md">Server &amp; Account</span>
-</a>
-</nav>
-</div>
-<!-- Section: UTILITIES -->
-<div>
-<div class="px-space-sm pb-space-xs font-label-sm text-label-sm text-outline uppercase tracking-wider">UTILITIES</div>
-<nav class="space-y-0.5">
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
-<span class="material-symbols-outlined">build</span>
-<span class="font-body-md text-body-md">Utilities</span>
-</a>
-</nav>
-</div>
-</div>
-</aside>
-<!-- Center Pane: Inset Table of AT Protocol Spaces -->
-<main class="flex-1 min-w-0 bg-surface flex flex-col overflow-hidden">
-<!-- Breadcrumb / Path Bar -->
-<div class="h-9 px-space-lg border-b border-outline-variant flex items-center justify-between bg-surface-container-lowest shrink-0">
-<div class="flex items-center gap-space-xs font-body-sm text-body-sm text-on-surface-variant">
-<span>Connected Account</span>
-<span class="material-symbols-outlined text-outline" style="font-size: 14px;">chevron_right</span>
-<span class="text-on-surface font-medium">Spaces</span>
-</div>
-<span class="font-mono-sm text-mono-sm text-outline">at://did:plc:7k9x2m4q8v1n/</span>
-</div>
-<!-- Inset Table Container -->
-<div class="flex-1 overflow-y-auto p-space-lg">
-<div class="border border-outline-variant rounded-lg overflow-hidden bg-surface-container-lowest">
-<table class="w-full text-left border-collapse">
-<thead>
-<tr class="border-b border-outline-variant bg-surface-container-low">
-<th class="py-2 px-space-md font-label-md text-label-md text-on-surface-variant uppercase tracking-wider">Space Key</th>
-<th class="py-2 px-space-md font-label-md text-label-md text-on-surface-variant uppercase tracking-wider">Type</th>
-<th class="py-2 px-space-md font-label-md text-label-md text-on-surface-variant uppercase tracking-wider">Access Policy</th>
-<th class="py-2 px-space-md font-label-md text-label-md text-on-surface-variant uppercase tracking-wider text-right">Writers</th>
-</tr>
-</thead>
-<tbody class="divide-y divide-outline-variant" id="spaces-table-body">
-<!-- Rows populated by JS -->
-</tbody>
-</table>
-</div>
-</div>
-</main>
-<!-- Right Hairline-Divided Detail Pane -->
-<aside class="w-80 shrink-0 bg-surface-container-low border-l border-outline-variant flex flex-col overflow-y-auto" id="detail-pane">
-<!-- Header -->
-<div class="px-space-lg py-space-md border-b border-outline-variant flex items-center justify-between">
-<div>
-<div class="font-label-sm text-label-sm text-outline uppercase tracking-wider">SPACE INSPECTOR</div>
-<h2 class="font-headline-sm text-headline-sm text-on-surface mt-0.5" id="detail-title">eng-core-vault</h2>
-</div>
-<span class="px-2 py-0.5 rounded-full bg-tertiary/15 text-tertiary font-label-md text-label-md flex items-center gap-1" id="detail-badge">
-<span class="material-symbols-outlined text-tertiary" style="font-size: 12px;">verified_user</span>
-<span>Encrypted</span>
-</span>
-</div>
-<!-- Selected Space URI -->
-<div class="px-space-lg py-space-md border-b border-outline-variant">
-<div class="font-label-sm text-label-sm text-outline uppercase tracking-wider mb-space-xs">Space URI</div>
-<div class="p-space-sm rounded-lg bg-surface-container-lowest border border-outline-variant flex items-center justify-between gap-space-xs">
-<code class="font-mono-sm text-mono-sm text-primary break-all" id="detail-uri">at://did:plc:7k9x2m4q8v1n/app.labyrinth.space/eng-core-vault</code>
-<button class="text-on-surface-variant hover:text-on-surface shrink-0" id="btn-copy-uri" title="Copy URI">
-<span class="material-symbols-outlined" style="font-size: 15px;">content_copy</span>
-</button>
-</div>
-</div>
-<!-- Member Permissions -->
-<div class="px-space-lg py-space-md border-b border-outline-variant">
-<div class="flex items-center justify-between mb-space-sm">
-<div class="font-label-sm text-label-sm text-outline uppercase tracking-wider">Member Permissions</div>
-<span class="font-label-md text-label-md text-on-surface-variant" id="detail-policy">Explicit Allowlist</span>
-</div>
-<div class="border border-outline-variant rounded-lg divide-y divide-outline-variant bg-surface-container-lowest" id="member-permissions-list">
-<!-- Populated by JS -->
-</div>
-</div>
-<!-- Writer Repositories -->
-<div class="px-space-lg py-space-md flex-1 flex flex-col justify-between gap-space-md">
-<div>
-<div class="font-label-sm text-label-sm text-outline uppercase tracking-wider mb-space-sm">Writer Repositories</div>
-<div class="space-y-space-xs" id="writer-repos-list">
-<!-- Populated by JS -->
-</div>
-</div>
-<!-- Verify STAR Archive Button -->
-<div class="pt-space-sm border-t border-outline-variant">
-<button class="w-full flex items-center justify-center gap-space-xs py-2 px-space-md rounded-lg border border-outline-variant bg-surface-container text-on-surface font-label-lg text-label-lg hover:bg-surface-container-high active:scale-95 transition-all duration-150" id="btn-verify-star">
-<span class="material-symbols-outlined text-tertiary">verified</span>
-<span>Verify STAR Archive</span>
-</button>
-<div class="mt-space-xs text-center font-mono-sm text-mono-sm text-tertiary hidden" id="verify-status">
-              STAR Archive signature verified (SHA-256)
+<body>
+  <div class="app-window">
+    <header class="window-titlebar">
+      <div class="titlebar-left">
+        <div class="traffic-lights" aria-label="Window controls">
+          <span class="traffic-light traffic-light--close"></span>
+          <span class="traffic-light traffic-light--minimize"></span>
+          <span class="traffic-light traffic-light--zoom"></span>
+        </div>
+        <div class="nav-arrows">
+          <button class="icon-btn" type="button" title="Back" aria-label="Back"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5L5.5 8 10 12.5"/></svg></button>
+          <button class="icon-btn is-disabled" type="button" title="Forward" aria-label="Forward" disabled><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg></button>
+        </div>
+      </div>
+      <div class="titlebar-center">
+        <h1 class="titlebar-title">Spaces</h1>
+        <span class="titlebar-subtitle">alice.bsky.social · at://did:plc:7k9x2m4q8v1n/</span>
+      </div>
+      <div class="titlebar-right">
+        <button class="icon-btn is-active" type="button" title="Toggle Sidebar" aria-label="Toggle Sidebar"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M6 2.5v11"/></svg></button>
+        <button class="icon-btn" type="button" title="Refresh" aria-label="Refresh"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8a5 5 0 1 1-1.35-3.42"/><path d="M13 3.2v2.6h-2.6"/></svg></button>
+        <button class="icon-btn is-active" type="button" title="Toggle Inspector" aria-label="Toggle Inspector"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M10 2.5v11"/></svg></button>
+      </div>
+    </header>
+    <div class="workspace-body">
+      <aside class="sidebar" aria-label="Workspace navigation">
+        <section class="sidebar-section">
+          <div class="sidebar-section-header"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3" width="11" height="8" rx="1.4"/><path d="M1.2 12.5h13.6"/></svg><span>On My Mac</span></div>
+          <nav class="sidebar-nav">
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M2 4.5a1.5 1.5 0 0 1 1.5-1.5h2.7l1.3 1.5h5A1.5 1.5 0 0 1 14 6v6a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12V4.5z"/></svg><span class="truncate">Files</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="8" cy="8" r="5.8"/><path d="M8 4.8V8l2.2 1.4"/></svg><span class="truncate">Recent</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M8 2.2l1.8 3.6 4 .6-2.9 2.8.7 4L8 11.3l-3.6 1.9.7-4-2.9-2.8 4-.6L8 2.2z"/></svg><span class="truncate">Starred</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5"/></svg><span class="truncate">Trash</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2L3 4v3.8c0 3.2 2.1 5.9 5 7 2.9-1.1 5-3.8 5-7V4L8 2z"/><path d="M6.2 8.2L7.5 9.5 10 6.8"/></svg><span class="truncate">Backups</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 8.5h2.6l1.7-4 2.8 7 1.8-3h3.5"/></svg><span class="truncate">Activity</span></a>
+          </nav>
+        </section>
+        <section class="sidebar-section">
+          <div class="sidebar-section-header"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6"/><circle cx="8" cy="6.2" r="2"/><path d="M4.2 12.6a4.4 4.4 0 0 1 7.6 0"/></svg><span class="truncate">alice.bsky.social</span></div>
+          <nav class="sidebar-nav">
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12h7.3a2.7 2.7 0 0 0 .5-5.3A4.1 4.1 0 0 0 4.6 5.8 3 3 0 0 0 4.5 12z"/></svg><span class="truncate">My Drive</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="6" cy="5.5" r="2.2"/><path d="M2 12.5a4 4 0 0 1 8 0"/><circle cx="11.2" cy="6.2" r="1.7"/><path d="M11 9.5a3 3 0 0 1 3 3"/></svg><span class="truncate">Shared with Me</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="6" cy="5.5" r="2.2"/><path d="M2 12.5a4 4 0 0 1 8 0"/><circle cx="11.2" cy="6.2" r="1.7"/><path d="M11 9.5a3 3 0 0 1 3 3"/></svg><span class="truncate">Team Drives</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 7.5L8 2.8l5.5 4.7"/><path d="M4 6.5v6.5h8V6.5"/></svg><span class="truncate">Overview</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2.5h5.5L12.5 5.5v8H4v-11z"/><path d="M6 7.5h4M6 10h3"/></svg><span class="truncate">Public Records</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><rect x="5" y="2.5" width="7.5" height="9.5" rx="1.2"/><path d="M3.5 5v7.5a1.2 1.2 0 0 0 1.2 1.2H10"/></svg><span class="truncate">Public Files</span></a>
+          <a class="sidebar-item is-active" href="#" aria-current="page"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5L2.5 5.5 8 8.5l5.5-3L8 2.5z"/><path d="M2.5 8.5L8 11.5l5.5-3"/><path d="M2.5 11.2L8 14.2l5.5-3"/></svg><span class="truncate">Spaces</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg><span class="truncate">Private App State</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2L3 4v3.8c0 3.2 2.1 5.9 5 7 2.9-1.1 5-3.8 5-7V4L8 2z"/><path d="M6.2 8.2L7.5 9.5 10 6.8"/></svg><span class="truncate">Backups</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 8.5h2.6l1.7-4 2.8 7 1.8-3h3.5"/></svg><span class="truncate">Activity</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><rect x="2.5" y="2.8" width="11" height="4.2" rx="1"/><rect x="2.5" y="9" width="11" height="4.2" rx="1"/><path d="M5 4.9h1M5 11.1h1"/></svg><span class="truncate">Server &amp; Account</span></a>
+          </nav>
+        </section>
+        <section class="sidebar-section">
+          <div class="sidebar-section-header"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8a5 5 0 1 0 1.5-3.6L3 5.8"/><path d="M3 3.2v2.6h2.6M8 5.2V8l2 1.2"/></svg><span>Opened &amp; Recent</span></div>
+        </section>
+        <section class="sidebar-section">
+          <div class="sidebar-section-header"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M10.8 2.6a3 3 0 0 0-3.7 3.7L3 10.4a1.4 1.4 0 0 0 2 2l4.1-4.1a3 3 0 0 0 3.7-3.7l-1.7 1.7-1.9-.6-.6-1.9 1.7-1.7z"/></svg><span>Utilities</span></div>
+          <nav class="sidebar-nav">
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M2 4.5a1.5 1.5 0 0 1 1.5-1.5h2.7l1.3 1.5h5A1.5 1.5 0 0 1 14 6v6a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12V4.5z"/></svg><span class="truncate">Open Public Repository…</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M6.5 9.5l3-3"/><path d="M5.2 10.8a2.5 2.5 0 0 1 0-3.5l1.5-1.5a2.5 2.5 0 0 1 3.5 0"/><path d="M10.8 5.2a2.5 2.5 0 0 1 0 3.5l-1.5 1.5a2.5 2.5 0 0 1-3.5 0"/></svg><span class="truncate">Open Space by URI…</span></a>
+          </nav>
+        </section>
+      </aside>
+      <main class="center-pane">
+        <div class="workspace-toolbar">
+          <div class="toolbar-row">
+            <div class="toolbar-group">
+              <button class="btn btn--primary btn--pill" type="button"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg><span>New Space</span></button>
+              <button class="btn btn--pill" type="button"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M6.5 9.5l3-3"/><path d="M5.2 10.8a2.5 2.5 0 0 1 0-3.5l1.5-1.5a2.5 2.5 0 0 1 3.5 0"/><path d="M10.8 5.2a2.5 2.5 0 0 1 0 3.5l-1.5 1.5a2.5 2.5 0 0 1-3.5 0"/></svg><span>Open Space by URI…</span></button>
             </div>
-</div>
-</div>
-</aside>
-</div>
-<!-- Bottom Status Bar -->
-<footer class="h-7 w-full bg-surface-container border-t border-outline-variant px-space-lg flex items-center justify-between shrink-0 select-none">
-<div class="font-label-md text-label-md text-on-surface-variant" id="status-count">6 spaces</div>
-<div class="flex items-center gap-space-xs font-label-md text-label-md text-on-surface-variant">
-<span class="w-2 h-2 rounded-full bg-tertiary inline-block"></span>
-<span>PDS Connected</span>
-</div>
-</footer>
-</div>
-<script>
-    const spacesData = [
-      {
-        key: "eng-core-vault",
-        type: "member-list",
-        policy: "Explicit Allowlist",
-        writers: 4,
-        uri: "at://did:plc:7k9x2m4q8v1n/app.labyrinth.space/eng-core-vault",
-        members: [
-          { handle: "alice.bsky.social", read: true, write: true },
-          { handle: "bob.dev.internal", read: true, write: true },
-          { handle: "carol.sec.org", read: true, write: false }
-        ],
-        repos: [
-          "did:plc:7k9x2m4q8v1n/eng-core-vault",
-          "did:plc:3m8p1z9x4c2v/eng-core-mirror"
-        ]
-      },
-      {
-        key: "personal-notes",
-        type: "personal",
-        policy: "Owner Only",
-        writers: 1,
-        uri: "at://did:plc:7k9x2m4q8v1n/app.labyrinth.space/personal-notes",
-        members: [
-          { handle: "owner.local", read: true, write: true }
-        ],
-        repos: [
-          "did:plc:7k9x2m4q8v1n/personal-notes"
-        ]
-      },
-      {
-        key: "design-system-assets",
-        type: "member-list",
-        policy: "Org Members",
-        writers: 7,
-        uri: "at://did:plc:7k9x2m4q8v1n/app.labyrinth.space/design-system-assets",
-        members: [
-          { handle: "design-lead.bsky.social", read: true, write: true },
-          { handle: "frontend-bot.internal", read: true, write: true },
-          { handle: "qa-auditor.org", read: true, write: false }
-        ],
-        repos: [
-          "did:plc:7k9x2m4q8v1n/design-system-assets",
-          "did:plc:9x4c2v3m8p1z/design-tokens"
-        ]
-      },
-      {
-        key: "public-rfc-archive",
-        type: "public",
-        policy: "Public Read / Maintainer Write",
-        writers: 2,
-        uri: "at://did:plc:7k9x2m4q8v1n/app.labyrinth.space/public-rfc-archive",
-        members: [
-          { handle: "rfc-editor.atproto.com", read: true, write: true },
-          { handle: "anyone", read: true, write: false }
-        ],
-        repos: [
-          "did:plc:7k9x2m4q8v1n/public-rfc-archive"
-        ]
-      },
-      {
-        key: "incident-response-2025",
-        type: "member-list",
-        policy: "Zero-Trust Quorum",
-        writers: 3,
-        uri: "at://did:plc:7k9x2m4q8v1n/app.labyrinth.space/incident-response-2025",
-        members: [
-          { handle: "secops-oncall.internal", read: true, write: true },
-          { handle: "ciso.org", read: true, write: false }
-        ],
-        repos: [
-          "did:plc:7k9x2m4q8v1n/incident-response-2025"
-        ]
-      },
-      {
-        key: "mac-dotfiles-sync",
-        type: "personal",
-        policy: "Owner Only",
-        writers: 1,
-        uri: "at://did:plc:7k9x2m4q8v1n/app.labyrinth.space/mac-dotfiles-sync",
-        members: [
-          { handle: "owner.local", read: true, write: true }
-        ],
-        repos: [
-          "did:plc:7k9x2m4q8v1n/mac-dotfiles-sync"
-        ]
-      }
-    ];
-
-    let selectedKey = "eng-core-vault";
-    let searchQuery = "";
-
-    const tbody = document.getElementById("spaces-table-body");
-    const statusCount = document.getElementById("status-count");
-    const detailTitle = document.getElementById("detail-title");
-    const detailUri = document.getElementById("detail-uri");
-    const detailPolicy = document.getElementById("detail-policy");
-    const memberList = document.getElementById("member-permissions-list");
-    const reposList = document.getElementById("writer-repos-list");
-    const verifyStatus = document.getElementById("verify-status");
-
-    function renderTable() {
-      const filtered = spacesData.filter(s =>
-        s.key.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        s.type.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        s.policy.toLowerCase().includes(searchQuery.toLowerCase())
-      );
-
-      statusCount.textContent = `${filtered.length} space${filtered.length === 1 ? "" : "s"}`;
-
-      tbody.innerHTML = filtered.map(space => {
-        const isSelected = space.key === selectedKey;
-        const rowClass = isSelected
-          ? "bg-primary-container/20 text-on-surface cursor-pointer"
-          : "hover:bg-surface-container-high/60 text-on-surface-variant cursor-pointer transition-colors";
-
-        const typeBadgeColor =
-          space.type === "personal" ? "text-secondary bg-secondary/10" :
-          space.type === "member-list" ? "text-primary bg-primary/10" :
-          "text-tertiary bg-tertiary/10";
-
-        return `
-          <tr data-key="${space.key}" class="${rowClass}">
-            <td class="py-2.5 px-space-md font-mono-md text-mono-md ${isSelected ? "text-primary font-medium" : "text-on-surface"}">${space.key}</td>
-            <td class="py-2.5 px-space-md">
-              <span class="px-2 py-0.5 rounded-full font-label-md text-label-md ${typeBadgeColor}">${space.type}</span>
-            </td>
-            <td class="py-2.5 px-space-md font-body-md text-body-md">${space.policy}</td>
-            <td class="py-2.5 px-space-md font-mono-md text-mono-md text-right">${space.writers}</td>
-          </tr>
-        `;
-      }).join("");
-
-      tbody.querySelectorAll("tr").forEach(row => {
-        row.addEventListener("click", () => {
-          selectedKey = row.getAttribute("data-key");
-          verifyStatus.classList.add("hidden");
-          renderTable();
-          renderDetail();
-        });
-      });
-    }
-
-    function renderDetail() {
-      const space = spacesData.find(s => s.key === selectedKey) || spacesData[0];
-      detailTitle.textContent = space.key;
-      detailUri.textContent = space.uri;
-      detailPolicy.textContent = space.policy;
-
-      memberList.innerHTML = space.members.map((m, idx) => `
-        <div class="px-space-sm py-2 flex items-center justify-between gap-space-sm">
-          <span class="font-mono-sm text-mono-sm text-on-surface truncate">${m.handle}</span>
-          <div class="flex items-center gap-1 shrink-0">
-            <button data-idx="${idx}" data-perm="read" class="perm-toggle px-1.5 py-0.5 rounded font-label-sm text-label-sm border ${m.read ? "bg-primary-container/20 border-primary-container text-primary" : "border-outline-variant text-outline"}">R</button>
-            <button data-idx="${idx}" data-perm="write" class="perm-toggle px-1.5 py-0.5 rounded font-label-sm text-label-sm border ${m.write ? "bg-tertiary/20 border-tertiary text-tertiary" : "border-outline-variant text-outline"}">W</button>
+            <div class="search-capsule">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L13.5 13.5"/></svg>
+              <input type="search" placeholder="Filter Spaces" aria-label="Filter Spaces" />
+            </div>
           </div>
         </div>
-      `).join("");
-
-      memberList.querySelectorAll(".perm-toggle").forEach(btn => {
-        btn.addEventListener("click", () => {
-          const idx = parseInt(btn.getAttribute("data-idx"), 10);
-          const perm = btn.getAttribute("data-perm");
-          space.members[idx][perm] = !space.members[idx][perm];
-          renderDetail();
-        });
-      });
-
-      reposList.innerHTML = space.repos.map(repo => `
-        <div class="px-space-sm py-1.5 rounded-lg bg-surface-container-lowest border border-outline-variant flex items-center gap-space-xs">
-          <span class="material-symbols-outlined text-on-surface-variant" style="font-size: 14px;">database</span>
-          <span class="font-mono-sm text-mono-sm text-on-surface-variant truncate">${repo}</span>
+        <div class="content-scroll content-scroll--table">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Space Key</th>
+                <th style="width: 110px;">Type</th>
+                <th style="width: 130px;">Access Policy</th>
+                <th class="col-right" style="width: 90px;">Writers</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="is-selected">
+                <td class="mono" style="font-size: 12px; font-weight: 500;">eng-core-vault</td>
+                <td class="cell-secondary">Member List</td>
+                <td><span class="status-tag status-tag--blue">Restricted</span></td>
+                <td class="cell-size">5 writers</td>
+              </tr>
+              <tr>
+                <td class="mono" style="font-size: 12px;">personal-drive-v3</td>
+                <td class="cell-secondary">Personal</td>
+                <td><span class="status-tag status-tag--green"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 1.5L2.5 3.7v3.9c0 3.5 2.3 6.5 5.5 7.7 3.2-1.2 5.5-4.2 5.5-7.7V3.7L8 1.5zm-.6 8.8L4.9 7.8l1-1 1.5 1.5 3.1-3.1 1 1-4.1 4.1z"/></svg><span>Encrypted</span></span></td>
+                <td class="cell-size">1 writer</td>
+              </tr>
+              <tr>
+                <td class="mono" style="font-size: 12px;">design-system-assets</td>
+                <td class="cell-secondary">Member List</td>
+                <td><span class="status-tag status-tag--blue">Restricted</span></td>
+                <td class="cell-size">3 writers</td>
+              </tr>
+              <tr>
+                <td class="mono" style="font-size: 12px;">public-rfc-drafts</td>
+                <td class="cell-secondary">Public</td>
+                <td><span class="status-tag status-tag--neutral">Public Read</span></td>
+                <td class="cell-size">2 writers</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
-      `).join("");
-    }
-
-    document.getElementById("space-search").addEventListener("input", (e) => {
-      searchQuery = e.target.value;
-      renderTable();
-    });
-
-    document.getElementById("btn-refresh").addEventListener("click", () => {
-      const icon = document.getElementById("refresh-icon");
-      icon.style.transform = "rotate(360deg)";
-      setTimeout(() => { icon.style.transform = "rotate(0deg)"; }, 500);
-    });
-
-    document.getElementById("btn-verify-star").addEventListener("click", () => {
-      verifyStatus.classList.remove("hidden");
-    });
-
-    document.getElementById("btn-copy-uri").addEventListener("click", () => {
-      navigator.clipboard?.writeText(detailUri.textContent);
-    });
-
-    renderTable();
-    renderDetail();
-  </script>
-</body></html>
+      </main>
+      <aside class="inspector-pane" aria-label="Space policy inspector">
+        <div class="inspector-section">
+          <h2 class="inspector-title mono">eng-core-vault</h2>
+          <p class="inspector-subtitle">Permissioned Member-List Space</p>
+        </div>
+        <div class="inspector-section">
+          <h3 class="inspector-section-title">Policy &amp; Verification</h3>
+          <dl class="inspector-dl">
+            <div class="inspector-dl-row"><dt>Policy</dt><dd>memberspace</dd></div>
+            <div class="inspector-dl-row"><dt>STAR Archive</dt><dd class="text-green">Verified</dd></div>
+            <div class="inspector-dl-row"><dt>Writers</dt><dd class="mono tabular-nums">5</dd></div>
+          </dl>
+        </div>
+        <div class="inspector-section">
+          <h3 class="inspector-section-title">Authorized Writers</h3>
+          <dl class="inspector-dl">
+            <div class="inspector-dl-row"><dt>@alice.bsky.social</dt><dd class="text-secondary">Owner</dd></div>
+            <div class="inspector-dl-row"><dt>@dev.catbird.blue</dt><dd class="text-secondary">Write</dd></div>
+            <div class="inspector-dl-row"><dt>@audit.catbird.blue</dt><dd class="text-secondary">Read</dd></div>
+          </dl>
+        </div>
+      </aside>
+    </div>
+    <footer class="status-bar">
+      <div class="status-bar-group tabular-nums"><span>4 Spaces loaded</span></div>
+      <div class="status-bar-group"><span>Space Host: spaces.labyrinth.network</span></div>
+    </footer>
+  </div>
+</body>
+</html>

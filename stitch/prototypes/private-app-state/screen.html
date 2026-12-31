@@ -1,562 +1,151 @@
 <!DOCTYPE html>
-
-<html class="dark" lang="en"><head>
-<meta charset="utf-8"/>
-<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>Private App State (Read Only)</title>
-<link href="https://fonts.googleapis.com" rel="preconnect"/>
-<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
-<script id="tailwind-config">
-    tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          "colors": {
-            "secondary": "#7bd0ff",
-            "on-error-container": "#ffdad6",
-            "surface-container-highest": "#333538",
-            "on-primary-fixed-variant": "#00468d",
-            "on-primary-fixed": "#001b3e",
-            "secondary-fixed-dim": "#7bd0ff",
-            "surface-dim": "#111317",
-            "on-background": "#e2e2e6",
-            "on-secondary-container": "#00374d",
-            "on-tertiary-fixed-variant": "#00531a",
-            "on-surface": "#e2e2e6",
-            "on-tertiary": "#003910",
-            "error": "#ffb4ab",
-            "inverse-primary": "#005db8",
-            "inverse-on-surface": "#2f3034",
-            "tertiary-container": "#00a73e",
-            "secondary-container": "#00a6e0",
-            "surface-container": "#1e2023",
-            "on-secondary-fixed": "#001e2c",
-            "tertiary-fixed-dim": "#47e266",
-            "secondary-fixed": "#c4e7ff",
-            "surface-container-low": "#1a1c1f",
-            "on-error": "#690005",
-            "tertiary-fixed": "#6cff82",
-            "on-surface-variant": "#c0c6d6",
-            "on-tertiary-fixed": "#002106",
-            "primary-fixed": "#d6e3ff",
-            "surface-container-high": "#282a2d",
-            "primary-container": "#3e90ff",
-            "on-secondary": "#00354a",
-            "on-secondary-fixed-variant": "#004c69",
-            "on-primary": "#003064",
-            "surface-bright": "#37393d",
-            "on-primary-container": "#002957",
-            "surface-variant": "#333538",
-            "primary": "#aac7ff",
-            "tertiary": "#47e266",
-            "surface-container-lowest": "#0c0e11",
-            "outline-variant": "#414754",
-            "surface": "#111317",
-            "outline": "#8b91a0",
-            "inverse-surface": "#e2e2e6",
-            "error-container": "#93000a",
-            "background": "#111317",
-            "primary-fixed-dim": "#aac7ff",
-            "on-tertiary-container": "#00320d",
-            "surface-tint": "#aac7ff"
-          },
-          "borderRadius": {
-            "DEFAULT": "0.125rem",
-            "lg": "0.25rem",
-            "xl": "0.5rem",
-            "full": "0.75rem"
-          },
-          "spacing": {
-            "gutter": "0px",
-            "space-xl": "1.5rem",
-            "margin": "1rem",
-            "space-sm": "0.5rem",
-            "space-lg": "1rem",
-            "space-xs": "0.25rem",
-            "space-md": "0.75rem"
-          },
-          "fontFamily": {
-            "mono-sm": ["JetBrains Mono"],
-            "headline-md": ["Inter"],
-            "body-sm": ["Inter"],
-            "headline-lg": ["Inter"],
-            "body-lg": ["Inter"],
-            "label-md": ["Inter"],
-            "headline-sm": ["Inter"],
-            "mono-md": ["JetBrains Mono"],
-            "label-lg": ["Inter"],
-            "label-sm": ["Inter"],
-            "body-md": ["Inter"]
-          },
-          "fontSize": {
-            "mono-sm": ["11px", { "lineHeight": "14px", "fontWeight": "400" }],
-            "headline-md": ["16px", { "lineHeight": "22px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
-            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
-            "headline-lg": ["20px", { "lineHeight": "28px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
-            "body-lg": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
-            "label-md": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
-            "headline-sm": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
-            "mono-md": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
-            "label-lg": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
-            "label-sm": ["10px", { "lineHeight": "12px", "letterSpacing": "0.04em", "fontWeight": "600" }],
-            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }]
-          }
-        }
-      }
-    }
-  </script>
-<style>
-    .material-symbols-outlined {
-      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
-      user-select: none;
-    }
-    ::-webkit-scrollbar {
-      width: 6px;
-      height: 6px;
-    }
-    ::-webkit-scrollbar-track {
-      background: transparent;
-    }
-    ::-webkit-scrollbar-thumb {
-      background: rgba(139, 145, 160, 0.25);
-      border-radius: 3px;
-    }
-    ::-webkit-scrollbar-thumb:hover {
-      background: rgba(139, 145, 160, 0.45);
-    }
-  </style>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ATProtoDrive — Private App State (Read Only)</title>
+  <link rel="stylesheet" href="../_shared/obsidian-tokens.css" />
 </head>
-<body class="bg-surface-container-lowest text-on-surface antialiased flex items-center justify-center min-h-screen p-0 sm:p-4 overflow-hidden">
-<!-- Desktop Window Frame (1280 x 800) -->
-<div class="w-[1280px] h-[800px] max-w-full max-h-screen bg-surface border border-outline-variant rounded-xl overflow-hidden flex flex-row">
-<!-- Left Sidebar (230px) -->
-<aside class="w-[230px] shrink-0 bg-surface-container-low border-r border-outline-variant flex flex-col h-full select-none">
-<!-- macOS Traffic Lights -->
-<div class="h-12 px-space-lg flex items-center gap-2 shrink-0">
-<span class="w-3 h-3 rounded-full bg-error inline-block"></span>
-<span class="w-3 h-3 rounded-full bg-secondary-fixed-dim inline-block"></span>
-<span class="w-3 h-3 rounded-full bg-tertiary inline-block"></span>
-</div>
-<!-- Sidebar Navigation -->
-<nav class="flex-1 overflow-y-auto px-space-sm pb-space-lg space-y-5">
-<!-- ON MY MAC -->
-<div>
-<div class="px-space-sm mb-1.5 font-label-sm text-label-sm uppercase tracking-wider text-outline">ON MY MAC</div>
-<ul class="space-y-0.5">
-<li>
-<a class="flex items-center gap-2.5 px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors font-body-md text-body-md" href="#">
-<span class="material-symbols-outlined text-[16px] text-secondary">folder</span>
-<span>Files</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-2.5 px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors font-body-md text-body-md" href="#">
-<span class="material-symbols-outlined text-[16px]">schedule</span>
-<span>Recent</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-2.5 px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors font-body-md text-body-md" href="#">
-<span class="material-symbols-outlined text-[16px]">star</span>
-<span>Starred</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-2.5 px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors font-body-md text-body-md" href="#">
-<span class="material-symbols-outlined text-[16px]">delete</span>
-<span>Trash</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-2.5 px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors font-body-md text-body-md" href="#">
-<span class="material-symbols-outlined text-[16px]">backup</span>
-<span>Backups</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-2.5 px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors font-body-md text-body-md" href="#">
-<span class="material-symbols-outlined text-[16px]">monitoring</span>
-<span>Activity</span>
-</a>
-</li>
-</ul>
-</div>
-<!-- CONNECTED ACCOUNT -->
-<div>
-<div class="px-space-sm mb-1.5 font-label-sm text-label-sm uppercase tracking-wider text-outline">CONNECTED ACCOUNT</div>
-<ul class="space-y-0.5">
-<li>
-<a class="flex items-center gap-2.5 px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors font-body-md text-body-md" href="#">
-<span class="material-symbols-outlined text-[16px]">cloud</span>
-<span>My Drive</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-2.5 px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors font-body-md text-body-md" href="#">
-<span class="material-symbols-outlined text-[16px]">group</span>
-<span>Shared with Me</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-2.5 px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors font-body-md text-body-md" href="#">
-<span class="material-symbols-outlined text-[16px]">dashboard</span>
-<span>Overview</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-2.5 px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors font-body-md text-body-md" href="#">
-<span class="material-symbols-outlined text-[16px]">dataset</span>
-<span>Public Records</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-2.5 px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors font-body-md text-body-md" href="#">
-<span class="material-symbols-outlined text-[16px]">folder_open</span>
-<span>Public Files</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-2.5 px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors font-body-md text-body-md" href="#">
-<span class="material-symbols-outlined text-[16px]">workspaces</span>
-<span>Spaces</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-2.5 px-space-sm py-1.5 rounded-lg bg-primary-container/20 text-primary font-medium font-body-md text-body-md" href="#">
-<span class="material-symbols-outlined text-[16px] text-primary" style="font-variation-settings: 'FILL' 1;">lock</span>
-<span class="truncate">Private App State</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-2.5 px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors font-body-md text-body-md" href="#">
-<span class="material-symbols-outlined text-[16px]">cloud_sync</span>
-<span>Backups</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-2.5 px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors font-body-md text-body-md" href="#">
-<span class="material-symbols-outlined text-[16px]">timeline</span>
-<span>Activity</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-2.5 px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors font-body-md text-body-md" href="#">
-<span class="material-symbols-outlined text-[16px]">dns</span>
-<span>Server &amp; Account</span>
-</a>
-</li>
-</ul>
-</div>
-<!-- UTILITIES -->
-<div>
-<div class="px-space-sm mb-1.5 font-label-sm text-label-sm uppercase tracking-wider text-outline">UTILITIES</div>
-<ul class="space-y-0.5">
-<li>
-<a class="flex items-center gap-2.5 px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors font-body-md text-body-md" href="#">
-<span class="material-symbols-outlined text-[16px]">build</span>
-<span>Utilities</span>
-</a>
-</li>
-</ul>
-</div>
-</nav>
-</aside>
-<!-- Main Content Area -->
-<div class="flex-1 flex flex-col min-w-0 bg-surface h-full">
-<!-- Top Toolbar -->
-<header class="h-12 px-space-lg bg-surface-container border-b border-outline-variant flex items-center justify-between shrink-0">
-<div class="flex items-center gap-2.5">
-<h1 class="font-headline-sm text-headline-sm text-on-surface">Private App State (Read Only)</h1>
-</div>
-<div class="flex items-center gap-space-md">
-<!-- Segmented Toggle: Structured | Raw JSON -->
-<div aria-label="View Mode" class="inline-flex items-center bg-surface-container-lowest border border-outline-variant rounded-lg p-0.5" role="group">
-<button class="px-2.5 py-1 rounded text-on-surface bg-surface-container-high font-label-lg text-label-lg transition-colors" id="btn-structured" onclick="setViewMode('structured')" type="button">
-              Structured
-            </button>
-<button class="px-2.5 py-1 rounded text-on-surface-variant hover:text-on-surface font-label-lg text-label-lg transition-colors" id="btn-json" onclick="setViewMode('json')" type="button">
-              Raw JSON
-            </button>
-</div>
-<!-- Refresh Button -->
-<button class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-outline-variant bg-surface-container hover:bg-surface-container-high text-on-surface font-label-lg text-label-lg active:scale-[0.98] transition-all" id="btn-refresh" onclick="triggerRefresh()" type="button">
-<span class="material-symbols-outlined text-[15px]" id="refresh-icon">refresh</span>
-<span>Refresh</span>
-</button>
-</div>
-</header>
-<!-- Read-Only Capability Banner -->
-<div class="px-space-lg py-2 bg-surface-container-low border-b border-outline-variant flex items-center justify-between shrink-0">
-<div class="flex items-center gap-2">
-<span class="font-mono-md text-mono-md text-on-surface-variant">app.bsky.actor.getPreferences</span>
-<span class="text-outline">·</span>
-<span class="font-body-sm text-body-sm text-on-surface-variant">Authenticated PDS</span>
-</div>
-<div class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-tertiary/15 text-tertiary font-label-md text-label-md">
-<span class="material-symbols-outlined text-[12px]" style="font-variation-settings: 'FILL' 1;">lock</span>
-<span>Read-only</span>
-</div>
-</div>
-<!-- Main Workspace (Scrollable) -->
-<main class="flex-1 overflow-y-auto">
-<!-- Structured View -->
-<div class="divide-y divide-outline-variant" id="view-structured">
-<!-- 1. Saved Feeds -->
-<section class="px-space-lg py-space-lg">
-<div class="flex items-baseline justify-between mb-space-md">
-<div class="flex items-center gap-2">
-<h2 class="font-headline-sm text-headline-sm text-on-surface">Saved Feeds</h2>
-<span class="font-mono-sm text-mono-sm text-outline">app.bsky.actor.defs#savedFeedsPrefV2</span>
-</div>
-<span class="font-label-md text-label-md text-on-surface-variant">4 items</span>
-</div>
-<div class="border-t border-outline-variant">
-<!-- Table Header -->
-<div class="grid grid-cols-12 gap-4 py-2 border-b border-outline-variant font-label-sm text-label-sm uppercase tracking-wider text-outline">
-<div class="col-span-3">Name</div>
-<div class="col-span-2">Type</div>
-<div class="col-span-5">AT-URI</div>
-<div class="col-span-2 text-right">Status</div>
-</div>
-<!-- Row 1 -->
-<div class="grid grid-cols-12 gap-4 py-2.5 border-b border-outline-variant/60 items-center hover:bg-surface-container-low transition-colors">
-<div class="col-span-3 font-body-md text-body-md text-on-surface font-medium">Following</div>
-<div class="col-span-2 font-mono-sm text-mono-sm text-on-surface-variant">timeline</div>
-<div class="col-span-5 font-mono-sm text-mono-sm text-primary truncate">at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/following</div>
-<div class="col-span-2 text-right">
-<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-primary-container/20 text-primary font-label-md text-label-md">Pinned</span>
-</div>
-</div>
-<!-- Row 2 -->
-<div class="grid grid-cols-12 gap-4 py-2.5 border-b border-outline-variant/60 items-center hover:bg-surface-container-low transition-colors">
-<div class="col-span-3 font-body-md text-body-md text-on-surface font-medium">Discover</div>
-<div class="col-span-2 font-mono-sm text-mono-sm text-on-surface-variant">feed</div>
-<div class="col-span-5 font-mono-sm text-mono-sm text-primary truncate">at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/whats-hot</div>
-<div class="col-span-2 text-right">
-<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-primary-container/20 text-primary font-label-md text-label-md">Pinned</span>
-</div>
-</div>
-<!-- Row 3 -->
-<div class="grid grid-cols-12 gap-4 py-2.5 border-b border-outline-variant/60 items-center hover:bg-surface-container-low transition-colors">
-<div class="col-span-3 font-body-md text-body-md text-on-surface font-medium">Mutuals</div>
-<div class="col-span-2 font-mono-sm text-mono-sm text-on-surface-variant">feed</div>
-<div class="col-span-5 font-mono-sm text-mono-sm text-primary truncate">at://did:plc:tenurhgjptubkk5zf5qhi3og/app.bsky.feed.generator/mutuals</div>
-<div class="col-span-2 text-right">
-<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-surface-container-high text-on-surface-variant font-label-md text-label-md">Saved</span>
-</div>
-</div>
-<!-- Row 4 -->
-<div class="grid grid-cols-12 gap-4 py-2.5 items-center hover:bg-surface-container-low transition-colors">
-<div class="col-span-3 font-body-md text-body-md text-on-surface font-medium">Quiet Posters</div>
-<div class="col-span-2 font-mono-sm text-mono-sm text-on-surface-variant">feed</div>
-<div class="col-span-5 font-mono-sm text-mono-sm text-primary truncate">at://did:plc:vpkhqdig6n355f6w2t3b4w5q/app.bsky.feed.generator/quiet-posters</div>
-<div class="col-span-2 text-right">
-<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-surface-container-high text-on-surface-variant font-label-md text-label-md">Saved</span>
-</div>
-</div>
-</div>
-</section>
-<!-- 2. Muted Words -->
-<section class="px-space-lg py-space-lg">
-<div class="flex items-baseline justify-between mb-space-md">
-<div class="flex items-center gap-2">
-<h2 class="font-headline-sm text-headline-sm text-on-surface">Muted Words</h2>
-<span class="font-mono-sm text-mono-sm text-outline">app.bsky.actor.defs#mutedWordsPref</span>
-</div>
-<span class="font-label-md text-label-md text-on-surface-variant">3 rules</span>
-</div>
-<div class="border-t border-outline-variant">
-<div class="grid grid-cols-12 gap-4 py-2 border-b border-outline-variant font-label-sm text-label-sm uppercase tracking-wider text-outline">
-<div class="col-span-4">Term / Pattern</div>
-<div class="col-span-4">Targets</div>
-<div class="col-span-4 text-right">Expires At</div>
-</div>
-<div class="grid grid-cols-12 gap-4 py-2.5 border-b border-outline-variant/60 items-center hover:bg-surface-container-low transition-colors">
-<div class="col-span-4 font-mono-md text-mono-md text-on-surface">spoilers</div>
-<div class="col-span-4 flex items-center gap-1.5">
-<span class="px-1.5 py-0.5 rounded bg-surface-container-high font-mono-sm text-mono-sm text-on-surface-variant">content</span>
-<span class="px-1.5 py-0.5 rounded bg-surface-container-high font-mono-sm text-mono-sm text-on-surface-variant">tag</span>
-</div>
-<div class="col-span-4 text-right font-mono-sm text-mono-sm text-on-surface-variant">2025-05-01T00:00:00Z</div>
-</div>
-<div class="grid grid-cols-12 gap-4 py-2.5 border-b border-outline-variant/60 items-center hover:bg-surface-container-low transition-colors">
-<div class="col-span-4 font-mono-md text-mono-md text-on-surface">#crypto</div>
-<div class="col-span-4 flex items-center gap-1.5">
-<span class="px-1.5 py-0.5 rounded bg-surface-container-high font-mono-sm text-mono-sm text-on-surface-variant">tag</span>
-</div>
-<div class="col-span-4 text-right font-mono-sm text-mono-sm text-outline">Indefinite</div>
-</div>
-<div class="grid grid-cols-12 gap-4 py-2.5 items-center hover:bg-surface-container-low transition-colors">
-<div class="col-span-4 font-mono-md text-mono-md text-on-surface">giveaway</div>
-<div class="col-span-4 flex items-center gap-1.5">
-<span class="px-1.5 py-0.5 rounded bg-surface-container-high font-mono-sm text-mono-sm text-on-surface-variant">content</span>
-</div>
-<div class="col-span-4 text-right font-mono-sm text-mono-sm text-outline">Indefinite</div>
-</div>
-</div>
-</section>
-<!-- 3. Content Label Preferences -->
-<section class="px-space-lg py-space-lg">
-<div class="flex items-baseline justify-between mb-space-md">
-<div class="flex items-center gap-2">
-<h2 class="font-headline-sm text-headline-sm text-on-surface">Content Label Preferences</h2>
-<span class="font-mono-sm text-mono-sm text-outline">app.bsky.actor.defs#contentLabelPref</span>
-</div>
-<span class="font-label-md text-label-md text-on-surface-variant">4 labels</span>
-</div>
-<div class="border-t border-outline-variant">
-<div class="grid grid-cols-12 gap-4 py-2 border-b border-outline-variant font-label-sm text-label-sm uppercase tracking-wider text-outline">
-<div class="col-span-4">Label Key</div>
-<div class="col-span-5">Labeler DID</div>
-<div class="col-span-3 text-right">Visibility</div>
-</div>
-<div class="grid grid-cols-12 gap-4 py-2.5 border-b border-outline-variant/60 items-center hover:bg-surface-container-low transition-colors">
-<div class="col-span-4 font-mono-md text-mono-md text-on-surface">nsfw</div>
-<div class="col-span-5 font-mono-sm text-mono-sm text-on-surface-variant">did:plc:ar7c4by46qjdydhdevvrndac</div>
-<div class="col-span-3 text-right font-mono-sm text-mono-sm text-error">hide</div>
-</div>
-<div class="grid grid-cols-12 gap-4 py-2.5 border-b border-outline-variant/60 items-center hover:bg-surface-container-low transition-colors">
-<div class="col-span-4 font-mono-md text-mono-md text-on-surface">nudity</div>
-<div class="col-span-5 font-mono-sm text-mono-sm text-on-surface-variant">did:plc:ar7c4by46qjdydhdevvrndac</div>
-<div class="col-span-3 text-right font-mono-sm text-mono-sm text-secondary">warn</div>
-</div>
-<div class="grid grid-cols-12 gap-4 py-2.5 border-b border-outline-variant/60 items-center hover:bg-surface-container-low transition-colors">
-<div class="col-span-4 font-mono-md text-mono-md text-on-surface">suggestive</div>
-<div class="col-span-5 font-mono-sm text-mono-sm text-on-surface-variant">did:plc:ar7c4by46qjdydhdevvrndac</div>
-<div class="col-span-3 text-right font-mono-sm text-mono-sm text-on-surface-variant">ignore</div>
-</div>
-<div class="grid grid-cols-12 gap-4 py-2.5 items-center hover:bg-surface-container-low transition-colors">
-<div class="col-span-4 font-mono-md text-mono-md text-on-surface">gore</div>
-<div class="col-span-5 font-mono-sm text-mono-sm text-on-surface-variant">did:plc:ar7c4by46qjdydhdevvrndac</div>
-<div class="col-span-3 text-right font-mono-sm text-mono-sm text-error">hide</div>
-</div>
-</div>
-</section>
-<!-- 4. Thread View Preferences -->
-<section class="px-space-lg py-space-lg">
-<div class="flex items-baseline justify-between mb-space-md">
-<div class="flex items-center gap-2">
-<h2 class="font-headline-sm text-headline-sm text-on-surface">Thread View Preferences</h2>
-<span class="font-mono-sm text-mono-sm text-outline">app.bsky.actor.defs#threadViewPref</span>
-</div>
-<span class="font-label-md text-label-md text-on-surface-variant">2 keys</span>
-</div>
-<div class="border-t border-outline-variant">
-<div class="grid grid-cols-12 gap-4 py-2.5 border-b border-outline-variant/60 items-center hover:bg-surface-container-low transition-colors">
-<div class="col-span-4 font-mono-md text-mono-md text-on-surface">sort</div>
-<div class="col-span-5 font-body-sm text-body-sm text-on-surface-variant">Thread reply ordering (oldest, newest, most-likes)</div>
-<div class="col-span-3 text-right font-mono-md text-mono-md text-primary">oldest</div>
-</div>
-<div class="grid grid-cols-12 gap-4 py-2.5 items-center hover:bg-surface-container-low transition-colors">
-<div class="col-span-4 font-mono-md text-mono-md text-on-surface">prioritizeFollowedUsers</div>
-<div class="col-span-5 font-body-sm text-body-sm text-on-surface-variant">Show followed users' replies first</div>
-<div class="col-span-3 text-right font-mono-md text-mono-md text-tertiary">true</div>
-</div>
-</div>
-</section>
-</div>
-<!-- Raw JSON View (Hidden by default) -->
-<div class="hidden p-space-lg" id="view-json">
-<pre class="font-mono-md text-mono-md text-on-surface-variant leading-relaxed overflow-x-auto">{
-  "preferences": [
-    {
-      "$type": "app.bsky.actor.defs#savedFeedsPrefV2",
-      "items": [
-        {
-          "id": "3k7w2...",
-          "type": "timeline",
-          "value": "at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/following",
-          "pinned": true
-        },
-        {
-          "id": "3k7w3...",
-          "type": "feed",
-          "value": "at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/whats-hot",
-          "pinned": true
-        },
-        {
-          "id": "3k7w4...",
-          "type": "feed",
-          "value": "at://did:plc:tenurhgjptubkk5zf5qhi3og/app.bsky.feed.generator/mutuals",
-          "pinned": false
-        },
-        {
-          "id": "3k7w5...",
-          "type": "feed",
-          "value": "at://did:plc:vpkhqdig6n355f6w2t3b4w5q/app.bsky.feed.generator/quiet-posters",
-          "pinned": false
-        }
-      ]
-    },
-    {
-      "$type": "app.bsky.actor.defs#mutedWordsPref",
-      "items": [
-        { "value": "spoilers", "targets": ["content", "tag"], "expiresAt": "2025-05-01T00:00:00Z" },
-        { "value": "#crypto", "targets": ["tag"] },
-        { "value": "giveaway", "targets": ["content"] }
-      ]
-    },
-    {
-      "$type": "app.bsky.actor.defs#contentLabelPref",
-      "labelerDid": "did:plc:ar7c4by46qjdydhdevvrndac",
-      "label": "nsfw",
-      "visibility": "hide"
-    },
-    {
-      "$type": "app.bsky.actor.defs#threadViewPref",
-      "sort": "oldest",
-      "prioritizeFollowedUsers": true
-    }
-  ]
-}</pre>
-</div>
-</main>
-<!-- Footer Status Bar -->
-<footer class="h-7 px-space-lg bg-surface-container-low border-t border-outline-variant flex items-center justify-between shrink-0 select-none">
-<div class="font-label-md text-label-md text-on-surface-variant">
-          4 preference schemas loaded · Read-only
+<body>
+  <div class="app-window">
+    <header class="window-titlebar">
+      <div class="titlebar-left">
+        <div class="traffic-lights" aria-label="Window controls">
+          <span class="traffic-light traffic-light--close"></span>
+          <span class="traffic-light traffic-light--minimize"></span>
+          <span class="traffic-light traffic-light--zoom"></span>
         </div>
-<div class="flex items-center gap-1.5 font-label-md text-label-md text-on-surface-variant">
-<span class="w-2 h-2 rounded-full bg-tertiary inline-block"></span>
-<span>PDS Connected</span>
-</div>
-</footer>
-</div>
-</div>
-<script>
-    function setViewMode(mode) {
-      const structuredView = document.getElementById('view-structured');
-      const jsonView = document.getElementById('view-json');
-      const btnStructured = document.getElementById('btn-structured');
-      const btnJson = document.getElementById('btn-json');
-
-      if (mode === 'structured') {
-        structuredView.classList.remove('hidden');
-        jsonView.classList.add('hidden');
-        btnStructured.classList.add('bg-surface-container-high', 'text-on-surface');
-        btnStructured.classList.remove('text-on-surface-variant');
-        btnJson.classList.remove('bg-surface-container-high', 'text-on-surface');
-        btnJson.classList.add('text-on-surface-variant');
-      } else {
-        structuredView.classList.add('hidden');
-        jsonView.classList.remove('hidden');
-        btnJson.classList.add('bg-surface-container-high', 'text-on-surface');
-        btnJson.classList.remove('text-on-surface-variant');
-        btnStructured.classList.remove('bg-surface-container-high', 'text-on-surface');
-        btnStructured.classList.add('text-on-surface-variant');
-      }
-    }
-
-    function triggerRefresh() {
-      const icon = document.getElementById('refresh-icon');
-      icon.classList.add('animate-spin');
-      setTimeout(() => {
-        icon.classList.remove('animate-spin');
-      }, 600);
-    }
-  </script>
-</body></html>
+        <div class="nav-arrows">
+          <button class="icon-btn" type="button" title="Back" aria-label="Back"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5L5.5 8 10 12.5"/></svg></button>
+          <button class="icon-btn is-disabled" type="button" title="Forward" aria-label="Forward" disabled><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg></button>
+        </div>
+      </div>
+      <div class="titlebar-center">
+        <h1 class="titlebar-title">Private App State</h1>
+        <span class="titlebar-subtitle">alice.bsky.social · app.bsky.actor.getPreferences (Read Only)</span>
+      </div>
+      <div class="titlebar-right">
+        <button class="icon-btn is-active" type="button" title="Toggle Sidebar" aria-label="Toggle Sidebar"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M6 2.5v11"/></svg></button>
+        <button class="icon-btn" type="button" title="Refresh" aria-label="Refresh"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8a5 5 0 1 1-1.35-3.42"/><path d="M13 3.2v2.6h-2.6"/></svg></button>
+      </div>
+    </header>
+    <div class="workspace-body">
+      <aside class="sidebar" aria-label="Workspace navigation">
+        <section class="sidebar-section">
+          <div class="sidebar-section-header"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3" width="11" height="8" rx="1.4"/><path d="M1.2 12.5h13.6"/></svg><span>On My Mac</span></div>
+          <nav class="sidebar-nav">
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M2 4.5a1.5 1.5 0 0 1 1.5-1.5h2.7l1.3 1.5h5A1.5 1.5 0 0 1 14 6v6a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12V4.5z"/></svg><span class="truncate">Files</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="8" cy="8" r="5.8"/><path d="M8 4.8V8l2.2 1.4"/></svg><span class="truncate">Recent</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M8 2.2l1.8 3.6 4 .6-2.9 2.8.7 4L8 11.3l-3.6 1.9.7-4-2.9-2.8 4-.6L8 2.2z"/></svg><span class="truncate">Starred</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5"/></svg><span class="truncate">Trash</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2L3 4v3.8c0 3.2 2.1 5.9 5 7 2.9-1.1 5-3.8 5-7V4L8 2z"/><path d="M6.2 8.2L7.5 9.5 10 6.8"/></svg><span class="truncate">Backups</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 8.5h2.6l1.7-4 2.8 7 1.8-3h3.5"/></svg><span class="truncate">Activity</span></a>
+          </nav>
+        </section>
+        <section class="sidebar-section">
+          <div class="sidebar-section-header"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6"/><circle cx="8" cy="6.2" r="2"/><path d="M4.2 12.6a4.4 4.4 0 0 1 7.6 0"/></svg><span class="truncate">alice.bsky.social</span></div>
+          <nav class="sidebar-nav">
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12h7.3a2.7 2.7 0 0 0 .5-5.3A4.1 4.1 0 0 0 4.6 5.8 3 3 0 0 0 4.5 12z"/></svg><span class="truncate">My Drive</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="6" cy="5.5" r="2.2"/><path d="M2 12.5a4 4 0 0 1 8 0"/><circle cx="11.2" cy="6.2" r="1.7"/><path d="M11 9.5a3 3 0 0 1 3 3"/></svg><span class="truncate">Shared with Me</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="6" cy="5.5" r="2.2"/><path d="M2 12.5a4 4 0 0 1 8 0"/><circle cx="11.2" cy="6.2" r="1.7"/><path d="M11 9.5a3 3 0 0 1 3 3"/></svg><span class="truncate">Team Drives</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 7.5L8 2.8l5.5 4.7"/><path d="M4 6.5v6.5h8V6.5"/></svg><span class="truncate">Overview</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2.5h5.5L12.5 5.5v8H4v-11z"/><path d="M6 7.5h4M6 10h3"/></svg><span class="truncate">Public Records</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><rect x="5" y="2.5" width="7.5" height="9.5" rx="1.2"/><path d="M3.5 5v7.5a1.2 1.2 0 0 0 1.2 1.2H10"/></svg><span class="truncate">Public Files</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5L2.5 5.5 8 8.5l5.5-3L8 2.5z"/><path d="M2.5 8.5L8 11.5l5.5-3"/><path d="M2.5 11.2L8 14.2l5.5-3"/></svg><span class="truncate">Spaces</span></a>
+          <a class="sidebar-item is-active" href="#" aria-current="page"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg><span class="truncate">Private App State</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2L3 4v3.8c0 3.2 2.1 5.9 5 7 2.9-1.1 5-3.8 5-7V4L8 2z"/><path d="M6.2 8.2L7.5 9.5 10 6.8"/></svg><span class="truncate">Backups</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 8.5h2.6l1.7-4 2.8 7 1.8-3h3.5"/></svg><span class="truncate">Activity</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><rect x="2.5" y="2.8" width="11" height="4.2" rx="1"/><rect x="2.5" y="9" width="11" height="4.2" rx="1"/><path d="M5 4.9h1M5 11.1h1"/></svg><span class="truncate">Server &amp; Account</span></a>
+          </nav>
+        </section>
+        <section class="sidebar-section">
+          <div class="sidebar-section-header"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8a5 5 0 1 0 1.5-3.6L3 5.8"/><path d="M3 3.2v2.6h2.6M8 5.2V8l2 1.2"/></svg><span>Opened &amp; Recent</span></div>
+        </section>
+        <section class="sidebar-section">
+          <div class="sidebar-section-header"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M10.8 2.6a3 3 0 0 0-3.7 3.7L3 10.4a1.4 1.4 0 0 0 2 2l4.1-4.1a3 3 0 0 0 3.7-3.7l-1.7 1.7-1.9-.6-.6-1.9 1.7-1.7z"/></svg><span>Utilities</span></div>
+          <nav class="sidebar-nav">
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M2 4.5a1.5 1.5 0 0 1 1.5-1.5h2.7l1.3 1.5h5A1.5 1.5 0 0 1 14 6v6a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12V4.5z"/></svg><span class="truncate">Open Public Repository…</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M6.5 9.5l3-3"/><path d="M5.2 10.8a2.5 2.5 0 0 1 0-3.5l1.5-1.5a2.5 2.5 0 0 1 3.5 0"/><path d="M10.8 5.2a2.5 2.5 0 0 1 0 3.5l-1.5 1.5a2.5 2.5 0 0 1-3.5 0"/></svg><span class="truncate">Open Space by URI…</span></a>
+          </nav>
+        </section>
+      </aside>
+      <main class="center-pane">
+        <div class="content-scroll">
+          <div class="content-column">
+            <div class="view-header">
+              <div>
+                <h2 class="view-title">Private App State</h2>
+                <p class="view-subtitle">Read-only inspection of authenticated Bluesky preferences without public fallback.</p>
+              </div>
+              <div class="segmented" role="group" aria-label="Display mode">
+                <button class="segmented-btn is-active" type="button">Structured</button>
+                <button class="segmented-btn" type="button">Raw JSON</button>
+              </div>
+            </div>
+            <section class="section-block">
+              <div class="section-header">
+                <h3 class="section-title">Saved Feeds</h3>
+                <span class="section-meta mono">app.bsky.actor.defs#savedFeedsPrefV2 · 4 items</span>
+              </div>
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th style="width: 140px;">Name</th>
+                    <th style="width: 90px;">Type</th>
+                    <th>AT-URI</th>
+                    <th class="col-right" style="width: 90px;">Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td style="font-weight: 500;">Following</td>
+                    <td class="cell-secondary">timeline</td>
+                    <td class="mono cell-secondary truncate">at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/following</td>
+                    <td class="col-right"><span class="status-tag status-tag--blue">Pinned</span></td>
+                  </tr>
+                  <tr>
+                    <td style="font-weight: 500;">Discover</td>
+                    <td class="cell-secondary">feed</td>
+                    <td class="mono cell-secondary truncate">at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/whats-hot</td>
+                    <td class="col-right"><span class="status-tag status-tag--blue">Pinned</span></td>
+                  </tr>
+                  <tr>
+                    <td style="font-weight: 500;">Mutuals</td>
+                    <td class="cell-secondary">feed</td>
+                    <td class="mono cell-secondary truncate">at://did:plc:tenurhgjptubkk5zf5qhi3og/app.bsky.feed.generator/mutuals</td>
+                    <td class="col-right"><span class="status-tag status-tag--neutral">Saved</span></td>
+                  </tr>
+                </tbody>
+              </table>
+            </section>
+            <section class="section-block">
+              <div class="section-header">
+                <h3 class="section-title">Muted Words</h3>
+                <span class="section-meta mono">app.bsky.actor.defs#mutedWordsPref · 3 rules</span>
+              </div>
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Term / Pattern</th>
+                    <th style="width: 140px;">Targets</th>
+                    <th class="col-right" style="width: 170px;">Expires At</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr><td style="font-weight: 500;">spoilers</td><td class="cell-secondary">content, tag</td><td class="col-right mono cell-secondary">2027-05-01T00:00:00Z</td></tr>
+                  <tr><td style="font-weight: 500;">#crypto</td><td class="cell-secondary">tag</td><td class="col-right cell-secondary">Indefinite</td></tr>
+                  <tr><td style="font-weight: 500;">giveaway</td><td class="cell-secondary">content</td><td class="col-right cell-secondary">Indefinite</td></tr>
+                </tbody>
+              </table>
+            </section>
+          </div>
+        </div>
+      </main>
+    </div>
+    <footer class="status-bar">
+      <div class="status-bar-group tabular-nums"><span>Read-only snapshot</span></div>
+      <div class="status-bar-group"><span>Endpoint: app.bsky.actor.getPreferences</span></div>
+    </footer>
+  </div>
+</body>
+</html>

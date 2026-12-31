@@ -8,9 +8,9 @@
   },
   "renderedImageSize": {
     "width": 2560,
-    "height": 2048
+    "height": 1600
   },
-  "coreViewCoverage": "12/12",
+  "coreViewCoverage": "13/13",
   "screens": [
     {
       "slug": "drive-workspace",
@@ -24,7 +24,7 @@
       "png": "stitch/prototypes/drive-workspace/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {
@@ -39,7 +39,7 @@
       "png": "stitch/prototypes/my-drive-vault/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {
@@ -54,7 +54,7 @@
       "png": "stitch/prototypes/public-records/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {
@@ -69,14 +69,14 @@
       "png": "stitch/prototypes/encrypted-backups/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {
       "slug": "storage-overview",
       "title": "Storage Overview",
       "view": "DriveStorageLensView",
-      "sourceFile": "ATProtoDrive/Drive/DriveUsage.swift",
+      "sourceFile": "ATProtoDrive/Drive/DriveWorkspaceLensViews.swift",
       "route": "inline(DriveWorkspace, model.isShowingStorageLens)",
       "wave": "flagship",
       "stitchUrl": "https://stitch.google.com/projects/16058760288249874621?node-id=1cc4f64804ae4326aea2a908547687fe",
@@ -84,7 +84,7 @@
       "png": "stitch/prototypes/storage-overview/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {
@@ -99,7 +99,7 @@
       "png": "stitch/prototypes/team-drives/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {
@@ -114,7 +114,7 @@
       "png": "stitch/prototypes/account-overview/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {
@@ -129,7 +129,7 @@
       "png": "stitch/prototypes/spaces-browser/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {
@@ -144,7 +144,7 @@
       "png": "stitch/prototypes/public-files/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {
@@ -159,7 +159,7 @@
       "png": "stitch/prototypes/private-app-state/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {
@@ -174,7 +174,7 @@
       "png": "stitch/prototypes/backups-hub/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {
@@ -189,7 +189,7 @@
       "png": "stitch/prototypes/activity-transfers/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {
@@ -204,7 +204,7 @@
       "png": "stitch/prototypes/server-and-account/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     }
   ]

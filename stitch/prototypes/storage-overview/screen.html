@@ -1,452 +1,171 @@
 <!DOCTYPE html>
-
-<html class="dark" lang="en"><head>
-<meta charset="utf-8"/>
-<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>Storage — Finder</title>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
-<script id="tailwind-config">
-    tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          "colors": {
-            "tertiary-container": "#00a73e",
-            "surface-container-highest": "#333538",
-            "surface-tint": "#aac7ff",
-            "secondary-container": "#00a6e0",
-            "outline-variant": "#414754",
-            "on-tertiary": "#003910",
-            "secondary": "#7bd0ff",
-            "on-primary-container": "#002957",
-            "error-container": "#93000a",
-            "on-secondary-container": "#00374d",
-            "on-secondary-fixed-variant": "#004c69",
-            "on-error-container": "#ffdad6",
-            "primary": "#aac7ff",
-            "on-secondary-fixed": "#001e2c",
-            "on-surface": "#e2e2e6",
-            "on-surface-variant": "#c0c6d6",
-            "background": "#111317",
-            "error": "#ffb4ab",
-            "on-primary-fixed-variant": "#00468d",
-            "surface-dim": "#111317",
-            "tertiary-fixed-dim": "#47e266",
-            "on-primary-fixed": "#001b3e",
-            "primary-fixed": "#d6e3ff",
-            "surface-container": "#1e2023",
-            "surface-variant": "#333538",
-            "surface-container-lowest": "#0c0e11",
-            "outline": "#8b91a0",
-            "surface-bright": "#37393d",
-            "on-error": "#690005",
-            "on-tertiary-fixed": "#002106",
-            "surface": "#111317",
-            "surface-container-high": "#282a2d",
-            "on-secondary": "#00354a",
-            "inverse-on-surface": "#2f3034",
-            "on-tertiary-fixed-variant": "#00531a",
-            "on-background": "#e2e2e6",
-            "primary-fixed-dim": "#aac7ff",
-            "inverse-primary": "#005db8",
-            "on-tertiary-container": "#00320d",
-            "tertiary": "#47e266",
-            "secondary-fixed": "#c4e7ff",
-            "inverse-surface": "#e2e2e6",
-            "on-primary": "#003064",
-            "secondary-fixed-dim": "#7bd0ff",
-            "primary-container": "#3e90ff",
-            "surface-container-low": "#1a1c1f",
-            "tertiary-fixed": "#6cff82"
-          },
-          "borderRadius": {
-            "DEFAULT": "0.125rem",
-            "lg": "0.25rem",
-            "xl": "0.5rem",
-            "full": "0.75rem"
-          },
-          "spacing": {
-            "space-xl": "1.5rem",
-            "gutter": "0px",
-            "space-xs": "0.25rem",
-            "margin": "1rem",
-            "space-lg": "1rem",
-            "space-sm": "0.5rem",
-            "space-md": "0.75rem"
-          },
-          "fontFamily": {
-            "label-md": ["Inter"],
-            "body-md": ["Inter"],
-            "headline-lg": ["Inter"],
-            "body-lg": ["Inter"],
-            "label-sm": ["Inter"],
-            "label-lg": ["Inter"],
-            "headline-sm": ["Inter"],
-            "mono-md": ["JetBrains Mono"],
-            "body-sm": ["Inter"],
-            "mono-sm": ["JetBrains Mono"],
-            "headline-md": ["Inter"]
-          },
-          "fontSize": {
-            "label-md": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
-            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
-            "headline-lg": ["20px", { "lineHeight": "28px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
-            "body-lg": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
-            "label-sm": ["10px", { "lineHeight": "12px", "letterSpacing": "0.04em", "fontWeight": "600" }],
-            "label-lg": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
-            "headline-sm": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
-            "mono-md": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
-            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
-            "mono-sm": ["11px", { "lineHeight": "14px", "fontWeight": "400" }],
-            "headline-md": ["16px", { "lineHeight": "22px", "letterSpacing": "-0.015em", "fontWeight": "600" }]
-          }
-        }
-      }
-    }
-  </script>
-<style>
-    .material-symbols-outlined {
-      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
-      font-size: 16px;
-      line-height: 1;
-      user-select: none;
-    }
-    ::-webkit-scrollbar {
-      width: 6px;
-      height: 6px;
-    }
-    ::-webkit-scrollbar-track {
-      background: transparent;
-    }
-    ::-webkit-scrollbar-thumb {
-      background: rgba(139, 145, 160, 0.25);
-      border-radius: 3px;
-    }
-    ::-webkit-scrollbar-thumb:hover {
-      background: rgba(139, 145, 160, 0.4);
-    }
-  </style>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ATProtoDrive — Storage Overview</title>
+  <link rel="stylesheet" href="../_shared/obsidian-tokens.css" />
 </head>
-<body class="bg-background text-on-background font-body-md text-body-md antialiased selection:bg-primary-container selection:text-on-surface overflow-hidden h-screen w-screen flex items-center justify-center">
-<!-- Desktop Window Frame (1280x800) -->
-<div class="w-full h-full max-w-[1280px] max-h-[800px] bg-surface flex flex-col border border-outline-variant overflow-hidden">
-<!-- TopNavBar (macOS Finder-style Toolbar) -->
-<header class="bg-surface-container dark:bg-surface-container border-b border-outline-variant dark:border-outline-variant flex justify-between items-center w-full px-space-lg h-12 shrink-0 select-none">
-<!-- Left: Traffic Lights + Navigation + Window Title -->
-<div class="flex items-center gap-space-lg">
-<!-- macOS Traffic Lights -->
-<div aria-label="Window controls" class="flex items-center gap-space-sm pr-space-sm">
-<span class="w-3 h-3 rounded-full bg-error inline-block"></span>
-<span class="w-3 h-3 rounded-full bg-secondary-fixed-dim inline-block"></span>
-<span class="w-3 h-3 rounded-full bg-tertiary-fixed-dim inline-block"></span>
-</div>
-<!-- Back / Forward -->
-<div class="flex items-center gap-space-xs">
-<button class="p-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all duration-150 active:scale-95" title="Back" type="button">
-<span class="material-symbols-outlined">chevron_left</span>
-</button>
-<button class="p-1.5 rounded-lg text-outline opacity-50 cursor-not-allowed" disabled="" title="Forward" type="button">
-<span class="material-symbols-outlined">chevron_right</span>
-</button>
-</div>
-<!-- Window Title -->
-<div class="flex items-center gap-space-sm">
-<span class="material-symbols-outlined text-primary">hard_drive</span>
-<h1 class="font-headline-sm text-headline-sm text-on-surface font-semibold">Storage</h1>
-</div>
-</div>
-<!-- Right: Search & Action Controls -->
-<div class="flex items-center gap-space-sm">
-<div class="relative flex items-center">
-<span class="material-symbols-outlined absolute left-2.5 text-outline pointer-events-none">search</span>
-<input class="bg-surface-container-lowest border border-outline-variant rounded-lg pl-8 pr-3 py-1 font-body-sm text-body-sm text-on-surface placeholder:text-outline focus:outline-none focus:border-primary-container w-48 transition-colors" placeholder="Search Storage" type="text"/>
-</div>
-<div class="h-4 w-px bg-outline-variant mx-1"></div>
-<button class="flex items-center gap-space-xs px-space-sm py-1 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-label-lg text-label-lg transition-all duration-150 active:scale-95" id="refreshBtn" type="button">
-<span class="material-symbols-outlined">refresh</span>
-<span>Recalculate</span>
-</button>
-<button class="p-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all duration-150 active:scale-95" title="Get Info" type="button">
-<span class="material-symbols-outlined">info</span>
-</button>
-</div>
-</header>
-<!-- Main Body: Left Sidebar + Right Workspace -->
-<div class="flex flex-1 min-h-0 overflow-hidden">
-<!-- SideNavBar (230pt / ~240px Translucent Charcoal) -->
-<aside class="bg-surface-container-low dark:bg-surface-container-low border-r border-outline-variant dark:border-outline-variant w-60 shrink-0 flex flex-col justify-between h-full p-space-md overflow-y-auto select-none">
-<div class="space-y-space-lg">
-<!-- Group 1: ON MY MAC -->
-<div>
-<div class="px-space-sm pb-space-xs font-label-sm text-label-sm uppercase tracking-wider text-outline">ON MY MAC</div>
-<nav class="space-y-0.5">
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-all duration-150" href="#">
-<span class="material-symbols-outlined text-secondary">folder</span>
-<span>Files</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-all duration-150" href="#">
-<span class="material-symbols-outlined">schedule</span>
-<span>Recent</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-all duration-150" href="#">
-<span class="material-symbols-outlined">star</span>
-<span>Starred</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-all duration-150" href="#">
-<span class="material-symbols-outlined">delete</span>
-<span>Trash</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-all duration-150" href="#">
-<span class="material-symbols-outlined">backup</span>
-<span>Backups</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-all duration-150" href="#">
-<span class="material-symbols-outlined">history</span>
-<span>Activity</span>
-</a>
-</nav>
-</div>
-<!-- Group 2: CONNECTED ACCOUNT -->
-<div>
-<div class="px-space-sm pb-space-xs font-label-sm text-label-sm uppercase tracking-wider text-outline">CONNECTED ACCOUNT</div>
-<nav class="space-y-0.5">
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-all duration-150" href="#">
-<span class="material-symbols-outlined text-primary">cloud</span>
-<span>My Drive</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-all duration-150" href="#">
-<span class="material-symbols-outlined">group</span>
-<span>Shared with Me</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-all duration-150" href="#">
-<span class="material-symbols-outlined">dashboard</span>
-<span>Overview</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-all duration-150" href="#">
-<span class="material-symbols-outlined">public</span>
-<span>Public Records</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-all duration-150" href="#">
-<span class="material-symbols-outlined">folder_shared</span>
-<span>Public Files</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-all duration-150" href="#">
-<span class="material-symbols-outlined">workspaces</span>
-<span>Spaces</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-all duration-150" href="#">
-<span class="material-symbols-outlined">lock</span>
-<span>Private App State</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-all duration-150" href="#">
-<span class="material-symbols-outlined">cloud_done</span>
-<span>Backups</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-all duration-150" href="#">
-<span class="material-symbols-outlined">bolt</span>
-<span>Activity</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-all duration-150" href="#">
-<span class="material-symbols-outlined">dns</span>
-<span>Server &amp; Account</span>
-</a>
-</nav>
-</div>
-<!-- Group 3: UTILITIES -->
-<div>
-<div class="px-space-sm pb-space-xs font-label-sm text-label-sm uppercase tracking-wider text-outline">UTILITIES</div>
-<nav class="space-y-0.5">
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-all duration-150" href="#">
-<span class="material-symbols-outlined">build</span>
-<span>Utilities</span>
-</a>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg bg-surface-container-high text-primary dark:text-primary font-medium font-body-md text-body-md transition-all duration-150" href="#">
-<span class="material-symbols-outlined text-primary">pie_chart</span>
-<span>Storage</span>
-</a>
-</nav>
-</div>
-</div>
-</aside>
-<!-- Main Workspace (Deep Obsidian, Zero Floating Cards, Zero Drop Shadows) -->
-<main class="flex-1 flex flex-col min-w-0 bg-surface-container-lowest overflow-hidden">
-<!-- Scrollable Content Area -->
-<div class="flex-1 overflow-y-auto px-space-xl py-space-xl">
-<div class="max-w-4xl space-y-space-xl">
-<!-- Main Workspace Header -->
-<div class="flex items-end justify-between border-b border-outline-variant pb-space-lg">
-<div>
-<h2 class="font-headline-lg text-headline-lg text-on-surface font-semibold">Storage</h2>
-<p class="font-body-md text-body-md text-on-surface-variant mt-space-xs">
-                  14.82 GB used across On My Mac and My Drive
-                </p>
-</div>
-<div class="text-right">
-<span class="font-mono-md text-mono-md text-on-surface">14.82 GB</span>
-<span class="font-body-sm text-body-sm text-outline"> / 50.00 GB</span>
-</div>
-</div>
-<!-- Segmented Capacity Bar & Inline Legend (No outer card) -->
-<section class="space-y-space-md">
-<!-- Crisp rounded-sm segmented bar -->
-<div aria-label="Storage capacity breakdown" class="w-full h-3.5 bg-surface-container rounded-lg overflow-hidden flex gap-px" role="img">
-<!-- Current Files: 8.45 GB (57%) -->
-<div class="h-full bg-primary-container transition-all duration-300 hover:brightness-110" style="width: 57%;" title="Current Files: 8.45 GB"></div>
-<!-- Version History: 3.12 GB (21%) -->
-<div class="h-full bg-secondary-container transition-all duration-300 hover:brightness-110" style="width: 21%;" title="Version History: 3.12 GB"></div>
-<!-- Encrypted Backups: 2.40 GB (16.2%) -->
-<div class="h-full bg-inverse-primary transition-all duration-300 hover:brightness-110" style="width: 16.2%;" title="Encrypted Backups: 2.40 GB"></div>
-<!-- Trash: 0.85 GB (5.8%) -->
-<div class="h-full bg-error transition-all duration-300 hover:brightness-110" style="width: 5.8%;" title="Trash: 0.85 GB"></div>
-</div>
-<!-- Compact Inline Legend -->
-<div class="flex flex-wrap items-center gap-x-space-xl gap-y-space-sm pt-space-xs">
-<div class="flex items-center gap-space-sm">
-<span class="w-2.5 h-2.5 rounded-full bg-primary-container inline-block"></span>
-<span class="font-body-sm text-body-sm text-on-surface">Current Files</span>
-<span class="font-mono-sm text-mono-sm text-outline">8.45 GB</span>
-</div>
-<div class="flex items-center gap-space-sm">
-<span class="w-2.5 h-2.5 rounded-full bg-secondary-container inline-block"></span>
-<span class="font-body-sm text-body-sm text-on-surface">Version History</span>
-<span class="font-mono-sm text-mono-sm text-outline">3.12 GB</span>
-</div>
-<div class="flex items-center gap-space-sm">
-<span class="w-2.5 h-2.5 rounded-full bg-inverse-primary inline-block"></span>
-<span class="font-body-sm text-body-sm text-on-surface">Encrypted Backups</span>
-<span class="font-mono-sm text-mono-sm text-outline">2.40 GB</span>
-</div>
-<div class="flex items-center gap-space-sm">
-<span class="w-2.5 h-2.5 rounded-full bg-error inline-block"></span>
-<span class="font-body-sm text-body-sm text-on-surface">Trash</span>
-<span class="font-mono-sm text-mono-sm text-outline">0.85 GB</span>
-</div>
-</div>
-</section>
-<!-- 1px Hairline-Divided Breakdown Table -->
-<section class="pt-space-sm">
-<div class="border-t border-b border-outline-variant divide-y divide-outline-variant">
-<!-- Table Header -->
-<div class="grid grid-cols-12 items-center py-space-sm px-space-sm font-label-md text-label-md text-outline uppercase tracking-wider">
-<div class="col-span-5">Category</div>
-<div class="col-span-2">Items</div>
-<div class="col-span-2 text-right">Size</div>
-<div class="col-span-3 text-right">Action</div>
-</div>
-<!-- Row 1: Current Files -->
-<div class="grid grid-cols-12 items-center py-space-md px-space-sm hover:bg-surface-container-low transition-colors">
-<div class="col-span-5 flex items-center gap-space-md">
-<span class="w-2.5 h-2.5 rounded-full bg-primary-container shrink-0"></span>
-<div>
-<div class="font-body-md text-body-md text-on-surface font-medium">Current Files</div>
-<div class="font-body-sm text-body-sm text-outline">Local &amp; synced workspace documents</div>
-</div>
-</div>
-<div class="col-span-2 font-mono-sm text-mono-sm text-on-surface-variant">12,480 items</div>
-<div class="col-span-2 text-right font-mono-md text-mono-md text-on-surface">8.45 GB</div>
-<div class="col-span-3 text-right">
-<button class="font-label-lg text-label-lg text-primary hover:underline focus:outline-none" type="button">
-                      Reveal Library in Finder
-                    </button>
-</div>
-</div>
-<!-- Row 2: Version History -->
-<div class="grid grid-cols-12 items-center py-space-md px-space-sm hover:bg-surface-container-low transition-colors">
-<div class="col-span-5 flex items-center gap-space-md">
-<span class="w-2.5 h-2.5 rounded-full bg-secondary-container shrink-0"></span>
-<div>
-<div class="font-body-md text-body-md text-on-surface font-medium">Version History</div>
-<div class="font-body-sm text-body-sm text-outline">Incremental file snapshots &amp; deltas</div>
-</div>
-</div>
-<div class="col-span-2 font-mono-sm text-mono-sm text-on-surface-variant">4,192 versions</div>
-<div class="col-span-2 text-right font-mono-md text-mono-md text-on-surface">3.12 GB</div>
-<div class="col-span-3 text-right">
-<button class="font-label-lg text-label-lg text-primary hover:underline focus:outline-none" onclick="handleInlineAction(this, 'Cleaned 2.10 GB')" type="button">
-                      Clean Old Versions...
-                    </button>
-</div>
-</div>
-<!-- Row 3: Encrypted Backups -->
-<div class="grid grid-cols-12 items-center py-space-md px-space-sm hover:bg-surface-container-low transition-colors">
-<div class="col-span-5 flex items-center gap-space-md">
-<span class="w-2.5 h-2.5 rounded-full bg-inverse-primary shrink-0"></span>
-<div>
-<div class="flex items-center gap-space-sm">
-<span class="font-body-md text-body-md text-on-surface font-medium">Encrypted Backups</span>
-<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-tertiary-container/20 text-tertiary font-label-sm text-label-sm">
-<span class="material-symbols-outlined" style="font-size: 11px;">lock</span>
-                          Verified
-                        </span>
-</div>
-<div class="font-body-sm text-body-sm text-outline">Labyrinth Vault zero-knowledge archives</div>
-</div>
-</div>
-<div class="col-span-2 font-mono-sm text-mono-sm text-on-surface-variant">18 archives</div>
-<div class="col-span-2 text-right font-mono-md text-mono-md text-on-surface">2.40 GB</div>
-<div class="col-span-3 text-right">
-<button class="font-label-lg text-label-lg text-primary hover:underline focus:outline-none" type="button">
-                      Reveal Library in Finder
-                    </button>
-</div>
-</div>
-<!-- Row 4: Trash -->
-<div class="grid grid-cols-12 items-center py-space-md px-space-sm hover:bg-surface-container-low transition-colors">
-<div class="col-span-5 flex items-center gap-space-md">
-<span class="w-2.5 h-2.5 rounded-full bg-error shrink-0"></span>
-<div>
-<div class="font-body-md text-body-md text-on-surface font-medium">Trash</div>
-<div class="font-body-sm text-body-sm text-outline">Items scheduled for permanent deletion</div>
-</div>
-</div>
-<div class="col-span-2 font-mono-sm text-mono-sm text-on-surface-variant">314 items</div>
-<div class="col-span-2 text-right font-mono-md text-mono-md text-on-surface">0.85 GB</div>
-<div class="col-span-3 text-right">
-<button class="font-label-lg text-label-lg text-error hover:underline focus:outline-none" onclick="handleInlineAction(this, 'Trash Emptied')" type="button">
-                      Empty Trash...
-                    </button>
-</div>
-</div>
-</div>
-</section>
-</div>
-</div>
-<!-- Subtle Bottom Status Bar -->
-<footer class="h-7 px-space-lg bg-surface-container-low border-t border-outline-variant flex items-center justify-between font-body-sm text-body-sm text-outline shrink-0 select-none">
-<div class="flex items-center gap-space-md">
-<span>APFS Volume (Encrypted)</span>
-<span class="text-outline-variant">|</span>
-<span>Last indexed: Today at 10:42 AM</span>
-</div>
-<div class="font-mono-sm text-mono-sm text-on-surface-variant">
-            35.18 GB available
+<body>
+  <div class="app-window">
+    <header class="window-titlebar">
+      <div class="titlebar-left">
+        <div class="traffic-lights" aria-label="Window controls">
+          <span class="traffic-light traffic-light--close"></span>
+          <span class="traffic-light traffic-light--minimize"></span>
+          <span class="traffic-light traffic-light--zoom"></span>
+        </div>
+        <div class="nav-arrows">
+          <button class="icon-btn" type="button" title="Back" aria-label="Back"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5L5.5 8 10 12.5"/></svg></button>
+          <button class="icon-btn is-disabled" type="button" title="Forward" aria-label="Forward" disabled><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg></button>
+        </div>
+      </div>
+      <div class="titlebar-center">
+        <h1 class="titlebar-title">On My Mac · Sample</h1>
+        <span class="titlebar-subtitle">Storage lens</span>
+      </div>
+      <div class="titlebar-right">
+        <button class="icon-btn is-active" type="button" title="Toggle Sidebar" aria-label="Toggle Sidebar"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M6 2.5v11"/></svg></button>
+        <button class="icon-btn" type="button" title="Refresh" aria-label="Refresh"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8a5 5 0 1 1-1.35-3.42"/><path d="M13 3.2v2.6h-2.6"/></svg></button>
+      </div>
+    </header>
+    <div class="workspace-body">
+      <aside class="sidebar" aria-label="Workspace navigation">
+        <section class="sidebar-section">
+          <div class="sidebar-section-header"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3" width="11" height="8" rx="1.4"/><path d="M1.2 12.5h13.6"/></svg><span>On My Mac</span></div>
+          <nav class="sidebar-nav">
+          <a class="sidebar-item is-active" href="#" aria-current="page"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M2 4.5a1.5 1.5 0 0 1 1.5-1.5h2.7l1.3 1.5h5A1.5 1.5 0 0 1 14 6v6a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12V4.5z"/></svg><span class="truncate">Files</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="8" cy="8" r="5.8"/><path d="M8 4.8V8l2.2 1.4"/></svg><span class="truncate">Recent</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M8 2.2l1.8 3.6 4 .6-2.9 2.8.7 4L8 11.3l-3.6 1.9.7-4-2.9-2.8 4-.6L8 2.2z"/></svg><span class="truncate">Starred</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5"/></svg><span class="truncate">Trash</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2L3 4v3.8c0 3.2 2.1 5.9 5 7 2.9-1.1 5-3.8 5-7V4L8 2z"/><path d="M6.2 8.2L7.5 9.5 10 6.8"/></svg><span class="truncate">Backups</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 8.5h2.6l1.7-4 2.8 7 1.8-3h3.5"/></svg><span class="truncate">Activity</span></a>
+          </nav>
+        </section>
+        <section class="sidebar-section">
+          <div class="sidebar-section-header"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6"/><circle cx="8" cy="6.2" r="2"/><path d="M4.2 12.6a4.4 4.4 0 0 1 7.6 0"/></svg><span class="truncate">alice.bsky.social</span></div>
+          <nav class="sidebar-nav">
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12h7.3a2.7 2.7 0 0 0 .5-5.3A4.1 4.1 0 0 0 4.6 5.8 3 3 0 0 0 4.5 12z"/></svg><span class="truncate">My Drive</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="6" cy="5.5" r="2.2"/><path d="M2 12.5a4 4 0 0 1 8 0"/><circle cx="11.2" cy="6.2" r="1.7"/><path d="M11 9.5a3 3 0 0 1 3 3"/></svg><span class="truncate">Shared with Me</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="6" cy="5.5" r="2.2"/><path d="M2 12.5a4 4 0 0 1 8 0"/><circle cx="11.2" cy="6.2" r="1.7"/><path d="M11 9.5a3 3 0 0 1 3 3"/></svg><span class="truncate">Team Drives</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 7.5L8 2.8l5.5 4.7"/><path d="M4 6.5v6.5h8V6.5"/></svg><span class="truncate">Overview</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2.5h5.5L12.5 5.5v8H4v-11z"/><path d="M6 7.5h4M6 10h3"/></svg><span class="truncate">Public Records</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><rect x="5" y="2.5" width="7.5" height="9.5" rx="1.2"/><path d="M3.5 5v7.5a1.2 1.2 0 0 0 1.2 1.2H10"/></svg><span class="truncate">Public Files</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5L2.5 5.5 8 8.5l5.5-3L8 2.5z"/><path d="M2.5 8.5L8 11.5l5.5-3"/><path d="M2.5 11.2L8 14.2l5.5-3"/></svg><span class="truncate">Spaces</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg><span class="truncate">Private App State</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2L3 4v3.8c0 3.2 2.1 5.9 5 7 2.9-1.1 5-3.8 5-7V4L8 2z"/><path d="M6.2 8.2L7.5 9.5 10 6.8"/></svg><span class="truncate">Backups</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 8.5h2.6l1.7-4 2.8 7 1.8-3h3.5"/></svg><span class="truncate">Activity</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><rect x="2.5" y="2.8" width="11" height="4.2" rx="1"/><rect x="2.5" y="9" width="11" height="4.2" rx="1"/><path d="M5 4.9h1M5 11.1h1"/></svg><span class="truncate">Server &amp; Account</span></a>
+          </nav>
+        </section>
+        <section class="sidebar-section">
+          <div class="sidebar-section-header"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8a5 5 0 1 0 1.5-3.6L3 5.8"/><path d="M3 3.2v2.6h2.6M8 5.2V8l2 1.2"/></svg><span>Opened &amp; Recent</span></div>
+        </section>
+        <section class="sidebar-section">
+          <div class="sidebar-section-header"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M10.8 2.6a3 3 0 0 0-3.7 3.7L3 10.4a1.4 1.4 0 0 0 2 2l4.1-4.1a3 3 0 0 0 3.7-3.7l-1.7 1.7-1.9-.6-.6-1.9 1.7-1.7z"/></svg><span>Utilities</span></div>
+          <nav class="sidebar-nav">
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M2 4.5a1.5 1.5 0 0 1 1.5-1.5h2.7l1.3 1.5h5A1.5 1.5 0 0 1 14 6v6a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12V4.5z"/></svg><span class="truncate">Open Public Repository…</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M6.5 9.5l3-3"/><path d="M5.2 10.8a2.5 2.5 0 0 1 0-3.5l1.5-1.5a2.5 2.5 0 0 1 3.5 0"/><path d="M10.8 5.2a2.5 2.5 0 0 1 0 3.5l-1.5 1.5a2.5 2.5 0 0 1-3.5 0"/></svg><span class="truncate">Open Space by URI…</span></a>
+          </nav>
+        </section>
+      </aside>
+      <main class="center-pane">
+        <div class="lens-header-bar" aria-label="Workspace lens bar">
+          <button class="btn btn--small" type="button"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5L5.5 8 10 12.5"/></svg><span>Back to Files</span></button>
+          <div class="lens-switcher" role="tablist" aria-label="Workspace lenses">
+            <button class="lens-tab" type="button" role="tab" aria-selected="false">Offline Sync</button>
+            <button class="lens-tab" type="button" role="tab" aria-selected="false">Labyrinth Vault</button>
+            <button class="lens-tab is-active" type="button" role="tab" aria-selected="true">Storage</button>
           </div>
-</footer>
-</main>
-</div>
-</div>
-<script>
-    function handleInlineAction(btn, completedText) {
-      const original = btn.textContent;
-      btn.textContent = completedText;
-      btn.classList.remove('text-primary', 'text-error', 'hover:underline');
-      btn.classList.add('text-tertiary', 'cursor-default');
-      btn.disabled = true;
-      setTimeout(() => {
-        btn.textContent = original;
-        btn.classList.remove('text-tertiary', 'cursor-default');
-        btn.classList.add(original.includes('Trash') ? 'text-error' : 'text-primary', 'hover:underline');
-        btn.disabled = false;
-      }, 2200);
-    }
-
-    document.getElementById('refreshBtn')?.addEventListener('click', function () {
-      const icon = this.querySelector('.material-symbols-outlined');
-      icon.classList.add('animate-spin');
-      setTimeout(() => icon.classList.remove('animate-spin'), 600);
-    });
-  </script>
-</body></html>
+          <button class="btn btn--small" type="button"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8a5 5 0 1 1-1.35-3.42"/><path d="M13 3.2v2.6h-2.6"/></svg><span>Recalculate</span></button>
+        </div>
+        <div class="content-scroll">
+          <div class="content-column">
+            <div class="view-header">
+              <div>
+                <h2 class="view-title">Storage</h2>
+                <p class="view-subtitle">14.82 GB used across On My Mac and My Drive</p>
+              </div>
+              <div class="mono tabular-nums" style="font-size: 13px;">
+                <span class="text-primary" style="font-weight: 600;">14.82 GB</span>
+                <span class="text-secondary"> / 50.00 GB</span>
+              </div>
+            </div>
+            <section class="section-block">
+              <div class="capacity-bar" role="img" aria-label="Storage capacity breakdown">
+                <div style="width: 57%; background: #0a84ff;" title="Current Files: 8.45 GB"></div>
+                <div style="width: 21%; background: #4ac4f3;" title="Version History: 3.12 GB"></div>
+                <div style="width: 16.2%; background: #5e5ce6;" title="Encrypted Backups: 2.40 GB"></div>
+                <div style="width: 5.8%; background: #ff453a;" title="Trash: 0.85 GB"></div>
+              </div>
+              <div class="capacity-legend">
+                <span class="capacity-legend-item"><span class="capacity-swatch" style="background: #0a84ff;"></span><span>Current Files</span><span class="mono tabular-nums text-secondary">8.45 GB</span></span>
+                <span class="capacity-legend-item"><span class="capacity-swatch" style="background: #4ac4f3;"></span><span>Version History</span><span class="mono tabular-nums text-secondary">3.12 GB</span></span>
+                <span class="capacity-legend-item"><span class="capacity-swatch" style="background: #5e5ce6;"></span><span>Encrypted Backups</span><span class="mono tabular-nums text-secondary">2.40 GB</span></span>
+                <span class="capacity-legend-item"><span class="capacity-swatch" style="background: #ff453a;"></span><span>Trash</span><span class="mono tabular-nums text-secondary">0.85 GB</span></span>
+              </div>
+            </section>
+            <section class="section-block">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Category</th>
+                    <th style="width: 130px;">Items</th>
+                    <th class="col-right" style="width: 100px;">Size</th>
+                    <th class="col-right" style="width: 180px;">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>
+                      <div style="font-weight: 500;">Current Files</div>
+                      <div class="cell-secondary">Local and synced workspace documents</div>
+                    </td>
+                    <td class="mono tabular-nums cell-secondary">12,480 items</td>
+                    <td class="cell-size text-primary">8.45 GB</td>
+                    <td class="col-right"><button class="btn--link" type="button">Reveal Library in Finder</button></td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <div style="font-weight: 500;">Version History</div>
+                      <div class="cell-secondary">Incremental file snapshots and deltas</div>
+                    </td>
+                    <td class="mono tabular-nums cell-secondary">4,192 versions</td>
+                    <td class="cell-size text-primary">3.12 GB</td>
+                    <td class="col-right"><button class="btn--link" type="button">Clean Old Versions…</button></td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <div style="display: flex; align-items: center; gap: 8px;">
+                        <span style="font-weight: 500;">Encrypted Backups</span>
+                        <span class="status-tag status-tag--green"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 1.5L2.5 3.7v3.9c0 3.5 2.3 6.5 5.5 7.7 3.2-1.2 5.5-4.2 5.5-7.7V3.7L8 1.5zm-.6 8.8L4.9 7.8l1-1 1.5 1.5 3.1-3.1 1 1-4.1 4.1z"/></svg><span>Verified</span></span>
+                      </div>
+                      <div class="cell-secondary">Labyrinth Vault zero-knowledge archives</div>
+                    </td>
+                    <td class="mono tabular-nums cell-secondary">18 archives</td>
+                    <td class="cell-size text-primary">2.40 GB</td>
+                    <td class="col-right"><button class="btn--link" type="button">Reveal Library in Finder</button></td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <div style="font-weight: 500;">Trash</div>
+                      <div class="cell-secondary">Items scheduled for permanent deletion</div>
+                    </td>
+                    <td class="mono tabular-nums cell-secondary">314 items</td>
+                    <td class="cell-size text-primary">0.85 GB</td>
+                    <td class="col-right"><button class="btn--link text-red" type="button">Empty Trash…</button></td>
+                  </tr>
+                </tbody>
+              </table>
+            </section>
+          </div>
+        </div>
+      </main>
+    </div>
+    <footer class="status-bar">
+      <div class="status-bar-group tabular-nums"><span>APFS Volume (Encrypted)</span><span class="status-sep"></span><span>Last indexed: Today, 10:42 AM</span></div>
+      <div class="status-bar-group"><span class="mono tabular-nums">35.18 GB available</span></div>
+    </footer>
+  </div>
+</body>
+</html>
