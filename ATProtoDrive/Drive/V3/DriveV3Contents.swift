@@ -85,7 +85,8 @@ extension DriveV3Store {
         landed: DriveV3Version? = nil, hashes given: Data? = nil, progress: @escaping DriveProgress,
         block: @escaping @Sendable (Int) async throws -> Data
     ) async throws -> DriveV3Prepared {
-        let keys = try await keys()
+        let keyRing = try await keyRing()
+        let keys = keyRing.activeKeys
         let count = try blockCount(size)
         if let landed, landed.size != size { throw DriveError.fileChanged }
         guard count > 0 else {
@@ -117,7 +118,7 @@ extension DriveV3Store {
         if count == 1 {
             progress(size, size)
             let content = DriveV3Content(version: version, hashes: hashes, body: .inline(only))
-            return try seal([content], version: version, date: date, size: size, resumed: false, keys)
+            return try seal([content], version: version, date: date, size: size, resumed: false, keyRing)
         }
 
         try await host.checkPolicy()
@@ -155,7 +156,7 @@ extension DriveV3Store {
                 )
             }
             let used = Set(records.joined().compactMap { $0.part?.key })
-            var prepared = try seal(contents, version: version, date: date, size: size, resumed: !used.isDisjoint(with: resumable), keys)
+            var prepared = try seal(contents, version: version, date: date, size: size, resumed: !used.isDisjoint(with: resumable), keyRing)
             prepared.parts = used
             return prepared
         }
@@ -347,9 +348,11 @@ extension DriveV3Store {
     }
 
     private func seal(
-        _ contents: [DriveV3Content], version: UUID, date: Date, size: Int64, resumed: Bool, _ keys: DriveV3Keys
+        _ contents: [DriveV3Content], version: UUID, date: Date, size: Int64, resumed: Bool, _ keyRing: DriveV3KeyRing
     ) throws -> DriveV3Prepared {
-        let sealed = try contents.enumerated().map { try DriveV3Codec.seal($1, index: $0, keys) }
+        let sealed = try contents.enumerated().map {
+            try DriveV3Codec.seal($1, index: $0, keyRing.activeKeys, keyVersion: keyRing.activeVersion)
+        }
         return DriveV3Prepared(
             version: .init(id: version, date: date, size: size, content: sealed.map {
                 .init(repo: nil, key: $0.key, digest: $0.hash)
@@ -361,7 +364,7 @@ extension DriveV3Store {
     // MARK: Reading
 
     func content(of version: DriveV3Version) async throws -> [DriveV3Content] {
-        let keys = try await keys()
+        let keyRing = try await keyRing()
         let host = host
         var contents: [DriveV3Content] = []
         contents.reserveCapacity(version.content.count)
@@ -371,7 +374,7 @@ extension DriveV3Store {
                 guard ref.repo == nil, let record = try await host.read(.content, key: ref.key) else {
                     throw DriveError.invalidBlock
                 }
-                return try DriveV3Codec.content(record, ref: ref, keys)
+                return try DriveV3Codec.content(record, ref: ref, keyRing)
             },
             consume: { _, content in
                 contents.append(content)

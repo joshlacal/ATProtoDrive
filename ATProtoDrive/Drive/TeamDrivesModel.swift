@@ -213,6 +213,44 @@ enum TeamDriveLocalStore {
         }
     }
 
+    nonisolated static func removeCustomSpaceURI(
+        _ uri: String,
+        for accountDID: String,
+        syncSpaceList: Bool = true,
+        userDefaults: UserDefaults = .standard
+    ) {
+        let canonical = normalizedSpaceURI(uri)
+        guard !canonical.isEmpty else { return }
+
+        var teamURIs = loadCustomSpaceURIs(for: accountDID, userDefaults: userDefaults)
+        let previousTeamCount = teamURIs.count
+        teamURIs.removeAll { normalizedSpaceURI($0) == canonical }
+        if teamURIs.count != previousTeamCount {
+            saveCustomSpaceURIs(teamURIs, for: accountDID, userDefaults: userDefaults)
+        }
+
+        if syncSpaceList {
+            var spaceListURIs = SpaceListModel.loadCustomSpaceURIs(for: accountDID, userDefaults: userDefaults)
+            let previousSpaceCount = spaceListURIs.count
+            spaceListURIs.removeAll { normalizedSpaceURI($0) == canonical }
+            if spaceListURIs.count != previousSpaceCount {
+                SpaceListModel.saveCustomSpaceURIs(spaceListURIs, for: accountDID, userDefaults: userDefaults)
+            }
+        }
+    }
+
+    nonisolated static func removeDisplayName(
+        for spaceURI: String,
+        accountDID: String,
+        userDefaults: UserDefaults = .standard
+    ) {
+        let key = normalizedSpaceURI(spaceURI)
+        guard !key.isEmpty else { return }
+        var map = loadDisplayNames(for: accountDID, userDefaults: userDefaults)
+        guard map.removeValue(forKey: key) != nil else { return }
+        userDefaults.set(map, forKey: displayNamesKey(for: accountDID))
+    }
+
     nonisolated static func loadDisplayNames(
         for accountDID: String,
         userDefaults: UserDefaults = .standard
@@ -444,6 +482,37 @@ enum TeamDriveDiscoveryParser {
         }
         return results
     }
+
+    /// Parses an `org.atgrp.internal.listMembers` JSON payload into normalized `TeamDriveGroupMember` rows.
+    static func parseGroupMembers(from data: Data) -> [TeamDriveGroupMember] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawMembers = root["members"] as? [[String: Any]]
+        else { return [] }
+
+        var members: [TeamDriveGroupMember] = []
+        var seen: Set<String> = []
+        for entry in rawMembers {
+            let actor = entry["actor"] as? [String: Any] ?? entry
+            guard let did = firstNonEmptyString([actor["did"], entry["did"]]),
+                  seen.insert(did).inserted
+            else { continue }
+            let handle = firstNonEmptyString([actor["handle"], entry["handle"]])
+            let roles = extractStringList(entry["roles"])
+            members.append(TeamDriveGroupMember(did: did, handle: handle, roles: roles))
+        }
+        return members.sorted { lhs, rhs in
+            let lhsLabel = lhs.handle ?? lhs.did
+            let rhsLabel = rhs.handle ?? rhs.did
+            return lhsLabel.localizedStandardCompare(rhsLabel) == .orderedAscending
+        }
+    }
+}
+
+/// Result of loading Atmosphere Group members for the Drive Inspector.
+struct TeamDriveMemberLoadResult: Equatable, Sendable {
+    let members: [TeamDriveGroupMember]
+    let canMutateMembers: Bool
+    let readOnlyNotice: String?
 }
 
 /// Drives the Team Shared Drives workspace: discovers Atmosphere Groups via `DriveV3TeamDriveBridge`,
@@ -731,7 +800,9 @@ final class TeamDrivesModel {
         unlisted: Bool,
         recoveryCode: String,
         account: AccountStore.Account,
-        availableAccounts: [AccountStore.Account] = []
+        availableAccounts: [AccountStore.Account] = [],
+        replica: DriveReplica? = nil,
+        memberKeyProvider: (any DriveV3MemberKeyProvider)? = nil
     ) async throws -> DiscoveredTeamDriveSpace {
         let targetDID = groupDID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let signingAccount = Self.resolveSigningAccount(
@@ -752,7 +823,13 @@ final class TeamDrivesModel {
         )
 
         let calls = DriveV3ClientCalls(client: signingAccount.client, did: signingAccount.id)
-        let storage = try TeamDriveStorage(space: ref, groupDID: targetDID, calls: calls)
+        let storage = try TeamDriveStorage(
+            space: ref,
+            groupDID: targetDID,
+            calls: calls,
+            replica: replica,
+            memberKeyProvider: memberKeyProvider
+        )
         _ = try await storage.initializeVault(recoveryCode: recoveryCode)
 
         let cleanName = driveName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -865,14 +942,323 @@ final class TeamDrivesModel {
         }
     }
 
-    /// Builds a `TeamDriveStorage` bound to the selected Space and scoped to the active account DID.
+    /// Builds a `TeamDriveStorage` bound to the selected Space, scoped to the active account DID,
+    /// and backed by a persistent `DriveReplica` (eliminating temporary-directory journal fallback)
+    /// plus optional per-member hybrid key wrapping.
     func makeStorage(
         for drive: TeamDriveMetadata,
-        account: AccountStore.Account
+        account: AccountStore.Account,
+        replica: DriveReplica? = nil,
+        memberKeyProvider: (any DriveV3MemberKeyProvider)? = nil
     ) throws -> TeamDriveStorage {
         let ref = try SpaceRef(uriString: drive.spaceURI)
         let calls = DriveV3ClientCalls(client: account.client, did: account.id)
-        return try TeamDriveStorage(space: ref, groupDID: drive.groupDID, calls: calls)
+        return try TeamDriveStorage(
+            space: ref,
+            groupDID: drive.groupDID,
+            calls: calls,
+            replica: replica,
+            memberKeyProvider: memberKeyProvider
+        )
+    }
+
+    // MARK: - Local Drive Lifecycle & Live Space Management
+
+    /// Renames a Team Shared Drive locally in `UserDefaults` (`TeamDriveLocalStore`).
+    /// Plaintext display names never leave this Mac.
+    func renameDrive(spaceURI: String, newName: String, accountDID: String) {
+        let canonical = TeamDriveLocalStore.normalizedSpaceURI(spaceURI)
+        TeamDriveLocalStore.saveDisplayName(
+            newName,
+            for: canonical,
+            accountDID: accountDID,
+            userDefaults: userDefaults
+        )
+        guard let index = drives.firstIndex(where: { $0.spaceURI == canonical }) else { return }
+        let existing = drives[index]
+        let resolvedName = TeamDriveLocalStore.resolvedDisplayName(
+            for: existing.ref,
+            accountDID: accountDID,
+            userDefaults: userDefaults
+        )
+        drives[index] = DiscoveredTeamDriveSpace(
+            ref: existing.ref,
+            groupDID: existing.groupDID,
+            groupHandle: existing.groupHandle,
+            groupDisplayName: existing.groupDisplayName,
+            driveName: resolvedName,
+            roleGrants: existing.roleGrants,
+            publicRead: existing.publicRead,
+            unlisted: existing.unlisted,
+            canWrite: existing.canWrite,
+            inspectionStatus: existing.inspectionStatus
+        )
+        drives.sort {
+            $0.driveName.localizedStandardCompare($1.driveName) == .orderedAscending
+        }
+    }
+
+    /// Removes a Team Shared Drive from local saved URIs and locks its local vault cache without
+    /// deleting any remote records or Spaces.
+    func forgetSavedDrive(
+        spaceURI: String,
+        accountDID: String,
+        storage: TeamDriveStorage? = nil
+    ) async {
+        let canonical = TeamDriveLocalStore.normalizedSpaceURI(spaceURI)
+        TeamDriveLocalStore.removeCustomSpaceURI(
+            canonical,
+            for: accountDID,
+            syncSpaceList: true,
+            userDefaults: userDefaults
+        )
+        TeamDriveLocalStore.removeDisplayName(
+            for: canonical,
+            accountDID: accountDID,
+            userDefaults: userDefaults
+        )
+        if let storage {
+            try? await storage.lockLocally()
+        }
+        SpaceVaultLockRegistry.shared.lockSpace(canonical)
+        drives.removeAll { $0.spaceURI == canonical }
+    }
+
+    /// Updates a Team Shared Drive's live `org.atgrp.policy` via `com.atproto.space.updateSpace`
+    /// and re-inspects the Space so `effectiveCanWrite` and `roleGrants` reflect the new policy.
+    func updatePolicy(
+        for drive: DiscoveredTeamDriveSpace,
+        drafts: [TeamDriveRoleGrantDraft],
+        unlisted: Bool,
+        currentAccount: AccountStore.Account,
+        availableAccounts: [AccountStore.Account]
+    ) async throws -> DiscoveredTeamDriveSpace {
+        let grants = try TeamDriveRoleGrantDraft.validatedGrants(from: drafts)
+        guard let signingAccount = Self.resolveSigningAccount(
+            for: drive.groupDID,
+            currentAccount: currentAccount,
+            availableAccounts: availableAccounts
+        ) else {
+            throw DriveError.groupAuthorityRequired
+        }
+
+        let bridge = DriveV3TeamDriveBridge(client: signingAccount.client)
+        try await bridge.updateTeamDrivePolicy(
+            space: drive.ref,
+            groupDID: drive.groupDID,
+            roles: grants,
+            unlisted: unlisted
+        )
+
+        await retryInspection(for: drive.spaceURI, account: currentAccount)
+        if let refreshed = self.drive(for: drive.spaceURI) {
+            return refreshed
+        }
+        let existingGroup = groups.first { $0.did == drive.groupDID }
+        let updatedCanWrite = Self.effectiveCanWrite(
+            accountDID: currentAccount.id,
+            spaceDID: drive.groupDID,
+            memberRoles: existingGroup?.roles ?? [],
+            roleGrants: grants
+        )
+        return DiscoveredTeamDriveSpace(
+            ref: drive.ref,
+            groupDID: drive.groupDID,
+            groupHandle: drive.groupHandle,
+            groupDisplayName: drive.groupDisplayName,
+            driveName: drive.driveName,
+            roleGrants: grants,
+            publicRead: false,
+            unlisted: unlisted,
+            canWrite: updatedCanWrite,
+            inspectionStatus: .valid
+        )
+    }
+
+    /// Permanently deletes a Team Shared Drive Space using the group authority session, unmounts
+    /// any Finder domain, moves local replica state to Trash, clears local vault keys/marks, and
+    /// removes local saved URIs.
+    func deleteSpace(
+        for drive: DiscoveredTeamDriveSpace,
+        currentAccount: AccountStore.Account,
+        availableAccounts: [AccountStore.Account],
+        replica: DriveReplica? = nil,
+        storage: TeamDriveStorage? = nil,
+        finderController: DriveFinderController? = nil
+    ) async throws {
+        guard let signingAccount = Self.resolveSigningAccount(
+            for: drive.groupDID,
+            currentAccount: currentAccount,
+            availableAccounts: availableAccounts
+        ) else {
+            throw DriveError.groupAuthorityRequired
+        }
+
+        let bridge = DriveV3TeamDriveBridge(client: signingAccount.client)
+        try await bridge.deleteTeamDriveSpace(space: drive.ref, groupDID: drive.groupDID)
+
+        if let finderController {
+            try? await finderController.unmountTeamDriveForOfflineRemoval(drive: drive.metadata)
+        }
+        if let replica {
+            try? await replica.moveToTrash()
+        }
+        if let storage {
+            try? await storage.lockLocally()
+        }
+        let vaultStore = KeychainDriveVaultKeyStore()
+        try? vaultStore.removeRecoveryCode(for: drive.spaceURI)
+        try? vaultStore.setVaultState(nil, for: drive.spaceURI)
+        try? KeychainDriveV3MarkStore().setMark(nil, for: drive.spaceURI)
+        SpaceVaultLockRegistry.shared.lockSpace(drive.spaceURI)
+
+        TeamDriveLocalStore.removeCustomSpaceURI(
+            drive.spaceURI,
+            for: currentAccount.id,
+            syncSpaceList: true,
+            userDefaults: userDefaults
+        )
+        TeamDriveLocalStore.removeDisplayName(
+            for: drive.spaceURI,
+            accountDID: currentAccount.id,
+            userDefaults: userDefaults
+        )
+        if signingAccount.id != currentAccount.id {
+            TeamDriveLocalStore.removeCustomSpaceURI(
+                drive.spaceURI,
+                for: signingAccount.id,
+                syncSpaceList: true,
+                userDefaults: userDefaults
+            )
+            TeamDriveLocalStore.removeDisplayName(
+                for: drive.spaceURI,
+                accountDID: signingAccount.id,
+                userDefaults: userDefaults
+            )
+        }
+        drives.removeAll { $0.spaceURI == drive.spaceURI }
+    }
+
+    /// Loads Atmosphere Group members for the Drive Inspector, reporting whether member mutations
+    /// are available for the current signed-in sessions.
+    func loadGroupMembers(
+        for drive: DiscoveredTeamDriveSpace,
+        currentAccount: AccountStore.Account,
+        availableAccounts: [AccountStore.Account]
+    ) async -> TeamDriveMemberLoadResult {
+        let signingAccount = Self.resolveSigningAccount(
+            for: drive.groupDID,
+            currentAccount: currentAccount,
+            availableAccounts: availableAccounts
+        )
+        guard let originURL = Self.normalizedGroupHostURL(from: groupHostOrigin),
+              let hostConfig = try? GroupHostConfiguration(origin: originURL)
+        else {
+            return TeamDriveMemberLoadResult(
+                members: [],
+                canMutateMembers: false,
+                readOnlyNotice: "Configure a valid HTTPS Group Host URL to load Atmosphere Group members."
+            )
+        }
+
+        let queryAccount = signingAccount ?? currentAccount
+        let bridge = DriveV3TeamDriveBridge(client: queryAccount.client)
+        do {
+            let members = try await bridge.listGroupMembers(groupDID: drive.groupDID, host: hostConfig)
+            if signingAccount != nil {
+                return TeamDriveMemberLoadResult(
+                    members: members,
+                    canMutateMembers: true,
+                    readOnlyNotice: nil
+                )
+            }
+            return TeamDriveMemberLoadResult(
+                members: members,
+                canMutateMembers: false,
+                readOnlyNotice: "Sign in as the group authority (\(drive.groupDID)) or manage membership on the Atmosphere Group host to add or remove members."
+            )
+        } catch {
+            return TeamDriveMemberLoadResult(
+                members: [],
+                canMutateMembers: false,
+                readOnlyNotice: "Members could not be loaded from the Group Host (\(DriveBrowser.describe(error))). Manage membership directly on the Atmosphere Group host."
+            )
+        }
+    }
+
+    /// Attempts to remove a member from the Atmosphere Group using the group authority session.
+    func removeGroupMember(
+        memberDID: String,
+        from drive: DiscoveredTeamDriveSpace,
+        currentAccount: AccountStore.Account,
+        availableAccounts: [AccountStore.Account]
+    ) async throws {
+        guard let signingAccount = Self.resolveSigningAccount(
+            for: drive.groupDID,
+            currentAccount: currentAccount,
+            availableAccounts: availableAccounts
+        ) else {
+            throw DriveError.groupAuthorityRequired
+        }
+        let bridge = DriveV3TeamDriveBridge(client: signingAccount.client)
+        try await bridge.removeGroupMember(groupDID: drive.groupDID, memberDID: memberDID)
+    }
+
+    /// Fetches `blue.catbird.drive.sharingKey/self` public keys for all listed group members.
+    func inspectMemberSharingKeys(
+        members: [TeamDriveGroupMember],
+        account: AccountStore.Account
+    ) async -> [String: DriveSharingPublicKey] {
+        let host = DriveSharedPetrelHost(account: account)
+        let service = DriveSharedFolderService(host: host)
+        var found: [String: DriveSharingPublicKey] = [:]
+        for member in members {
+            if let key = try? await service.fetchSharingKey(for: member.did) {
+                found[member.did] = key
+            }
+        }
+        return found
+    }
+
+    /// Builds a `TeamDriveKeyWrappingProvider` that unwraps `blue.catbird.drive.folderKey/<n>`
+    /// using the signed-in user's personal `DriveSharingIdentity`.
+    nonisolated static func makeMemberKeyProvider(
+        for account: AccountStore.Account,
+        personalDrive: DriveV3Storage?
+    ) -> TeamDriveKeyWrappingProvider {
+        let host = DriveSharedPetrelHost(account: account)
+        let service = DriveSharedFolderService(host: host)
+        return TeamDriveKeyWrappingProvider(
+            recipientDID: account.id,
+            identityProvider: {
+                guard let personalDrive else { return nil }
+                guard let personalKeys = try? await personalDrive.store.keys() else { return nil }
+                return try? personalKeys.sharingIdentity()
+            },
+            publicKeyFetcher: { did in
+                try? await service.fetchSharingKey(for: did)
+            }
+        )
+    }
+
+    /// Resolves the signed-in user's `DriveSharingIdentity` from their unlocked personal My Drive
+    /// vault and ensures `blue.catbird.drive.sharingKey/self` is published on their PDS.
+    nonisolated static func resolveAndEnrollSharingIdentity(
+        for account: AccountStore.Account,
+        personalDrive: DriveV3Storage?
+    ) async throws -> DriveSharingIdentity {
+        guard let personalDrive else {
+            throw DriveError.sharingIdentityRequired
+        }
+        let personalKeys: DriveV3Keys
+        do {
+            personalKeys = try await personalDrive.store.keys()
+        } catch {
+            throw DriveError.sharingIdentityRequired
+        }
+        let host = DriveSharedPetrelHost(account: account)
+        let service = DriveSharedFolderService(host: host)
+        return try await service.enableSharing(for: account.id, driveKeys: personalKeys)
     }
 
     // MARK: - Inspection

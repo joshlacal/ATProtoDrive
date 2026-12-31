@@ -158,6 +158,11 @@ struct TeamDrivesAccountView: View {
     @State private var showingHostConfig = false
     @State private var copiedURI: String?
     @State private var copyResetToken = UUID()
+    @State private var showingInspector = false
+    @State private var renamingDrive: DiscoveredTeamDriveSpace?
+    @State private var deletingDrive: DiscoveredTeamDriveSpace?
+    @State private var isDeletingSpace = false
+    @State private var deleteError: String?
 
     private var source: BrowserSource { .account(did: account.id, destination: .teamDrives) }
 
@@ -179,12 +184,49 @@ struct TeamDrivesAccountView: View {
                 CreateTeamDriveSheet(
                     account: account,
                     model: model,
+                    library: library,
                     initialGroupDID: preselectedGroupDID
                 ) { created in
                     showingCreateSheet = false
                     preselectedGroupDID = nil
                     open(spaceURI: created.spaceURI)
                 }
+            }
+            .sheet(item: $renamingDrive) { drive in
+                TeamDriveRenameSheet(
+                    initialName: drive.driveName,
+                    spaceURI: drive.spaceURI
+                ) { updatedName in
+                    model.renameDrive(spaceURI: drive.spaceURI, newName: updatedName, accountDID: account.id)
+                    renamingDrive = nil
+                }
+            }
+            .alert(
+                "Delete Team Drive Space?",
+                isPresented: Binding(
+                    get: { deletingDrive != nil },
+                    set: { isPresented in
+                        if !isPresented {
+                            deletingDrive = nil
+                            deleteError = nil
+                        }
+                    }
+                ),
+                presenting: deletingDrive
+            ) { drive in
+                Button("Cancel", role: .cancel) {
+                    deletingDrive = nil
+                    deleteError = nil
+                }
+                Button("Delete Space", role: .destructive) {
+                    performDeleteSpace(drive)
+                }
+                .disabled(isDeletingSpace)
+            } message: { drive in
+                Text(
+                    "Permanently delete Space \(drive.spaceURI) under authority \(drive.groupDID)?\n\n"
+                        + "This removes the remote Space, unmounts any Finder domain, clears local vault keys, and moves offline replica files to Trash."
+                )
             }
             .task(id: copyResetToken) {
                 guard copiedURI != nil else { return }
@@ -193,25 +235,90 @@ struct TeamDrivesAccountView: View {
             }
     }
 
+    private func makeTeamStorage(for drive: TeamDriveMetadata) -> TeamDriveStorage? {
+        let replica = library.replica(forTeamSpaceURI: drive.spaceURI)
+        let personalDrive = library.openDrive(for: account) as? DriveV3Storage
+        let memberKeyProvider = TeamDrivesModel.makeMemberKeyProvider(
+            for: account,
+            personalDrive: personalDrive
+        )
+        return try? model.makeStorage(
+            for: drive,
+            account: account,
+            replica: replica,
+            memberKeyProvider: memberKeyProvider
+        )
+    }
+
+    private func performDeleteSpace(_ drive: DiscoveredTeamDriveSpace) {
+        isDeletingSpace = true
+        deleteError = nil
+        let availableAccounts = accounts.accounts
+        let replica = library.replica(forTeamSpaceURI: drive.spaceURI)
+        let storage = makeTeamStorage(for: drive.metadata)
+        let currentFinder = finderController
+        Task {
+            do {
+                try await model.deleteSpace(
+                    for: drive,
+                    currentAccount: account,
+                    availableAccounts: availableAccounts,
+                    replica: replica,
+                    storage: storage,
+                    finderController: currentFinder
+                )
+                isDeletingSpace = false
+                deletingDrive = nil
+                if openedSpaceURI == drive.spaceURI {
+                    showingInspector = false
+                    session.navigate(to: BrowserPath(source: source))
+                }
+            } catch {
+                isDeletingSpace = false
+                deleteError = DriveBrowser.describe(error)
+            }
+        }
+    }
+
     @ViewBuilder
     private var content: some View {
         if let uri = openedSpaceURI,
            let drive = resolvedMetadata(for: uri),
-           let storage = try? model.makeStorage(for: drive, account: account) {
+           let storage = makeTeamStorage(for: drive) {
             VStack(spacing: 0) {
                 openedHeader(for: drive)
                 Divider()
-                DriveWorkspace(
-                    session: session,
-                    refreshToken: refreshToken,
-                    storage: storage,
-                    library: library,
-                    queue: queue,
-                    account: account,
-                    readOnly: !drive.canWrite,
-                    teamDrive: drive
-                )
-                .id(uri)
+                HStack(spacing: 0) {
+                    DriveWorkspace(
+                        session: session,
+                        refreshToken: refreshToken,
+                        storage: storage,
+                        library: library,
+                        queue: queue,
+                        account: account,
+                        readOnly: !drive.canWrite,
+                        teamDrive: drive
+                    )
+                    .id(uri)
+
+                    if showingInspector, let discovered = resolvedDiscoveredDrive(for: drive) {
+                        Divider()
+                        TeamDriveInspectorView(
+                            drive: discovered,
+                            storage: storage,
+                            replica: library.replica(forTeamSpaceURI: drive.spaceURI),
+                            account: account,
+                            model: model,
+                            library: library,
+                            onClose: { showingInspector = false },
+                            onRemoved: {
+                                showingInspector = false
+                                session.navigate(to: BrowserPath(source: source))
+                            }
+                        )
+                        .id("inspector-\(uri)")
+                    }
+                }
             }
         } else {
             overviewList
@@ -339,6 +446,18 @@ struct TeamDrivesAccountView: View {
                 .controlSize(.small)
                 .disabled(isBusy)
             }
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    showingInspector.toggle()
+                }
+            } label: {
+                Label("Inspector", systemImage: "sidebar.trailing")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .tint(showingInspector ? .indigo : nil)
+            .help(showingInspector ? "Hide Drive Inspector" : "Show Drive Inspector")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -379,6 +498,12 @@ struct TeamDrivesAccountView: View {
             }
             if let customError {
                 Label(customError, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .foregroundStyle(DriveTheme.destructiveRed)
+                    .textSelection(.enabled)
+            }
+            if let deleteError {
+                Label(deleteError, systemImage: "exclamationmark.triangle.fill")
                     .font(.callout)
                     .foregroundStyle(DriveTheme.destructiveRed)
                     .textSelection(.enabled)
@@ -704,6 +829,39 @@ struct TeamDrivesAccountView: View {
                 .controlSize(.small)
                 .disabled(!isValid)
             }
+
+            Menu {
+                Button("Rename…", systemImage: "pencil") {
+                    renamingDrive = drive
+                }
+                Button("Manage Access & Keys", systemImage: "slider.horizontal.3") {
+                    showingInspector = true
+                    open(spaceURI: drive.spaceURI)
+                }
+                .disabled(!isValid)
+                Button("Forget Saved Drive", systemImage: "xmark.circle") {
+                    let storage = makeTeamStorage(for: drive.metadata)
+                    Task {
+                        await model.forgetSavedDrive(
+                            spaceURI: drive.spaceURI,
+                            accountDID: account.id,
+                            storage: storage
+                        )
+                    }
+                }
+                Divider()
+                Button("Delete Space…", systemImage: "trash", role: .destructive) {
+                    deleteError = nil
+                    deletingDrive = drive
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("Team Drive Actions")
         }
         .padding(.vertical, 6)
     }
@@ -740,6 +898,25 @@ struct TeamDrivesAccountView: View {
         )
     }
 
+    private func resolvedDiscoveredDrive(for metadata: TeamDriveMetadata) -> DiscoveredTeamDriveSpace? {
+        if let found = model.drive(for: metadata.spaceURI) {
+            return found
+        }
+        guard let ref = try? SpaceRef(uriString: metadata.spaceURI) else { return nil }
+        return DiscoveredTeamDriveSpace(
+            ref: ref,
+            groupDID: metadata.groupDID,
+            groupHandle: metadata.groupHandle,
+            groupDisplayName: metadata.groupDisplayName,
+            driveName: metadata.driveName,
+            roleGrants: metadata.roleGrants,
+            publicRead: metadata.publicRead,
+            unlisted: metadata.unlisted,
+            canWrite: metadata.canWrite,
+            inspectionStatus: .valid
+        )
+    }
+
     private func open(spaceURI: String) {
         var path = BrowserPath(source: source)
         path.driveTeamSpaceURI = spaceURI
@@ -767,6 +944,7 @@ struct TeamDrivesAccountView: View {
 struct CreateTeamDriveSheet: View {
     let account: AccountStore.Account
     let model: TeamDrivesModel
+    let library: DriveLibrary?
     let onCreated: (DiscoveredTeamDriveSpace) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -787,11 +965,13 @@ struct CreateTeamDriveSheet: View {
     init(
         account: AccountStore.Account,
         model: TeamDrivesModel,
+        library: DriveLibrary? = nil,
         initialGroupDID: String? = nil,
         onCreated: @escaping (DiscoveredTeamDriveSpace) -> Void
     ) {
         self.account = account
         self.model = model
+        self.library = library
         self.onCreated = onCreated
         _selectedGroupDID = State(initialValue: initialGroupDID ?? model.groups.first?.did ?? account.id)
     }
@@ -1059,6 +1239,12 @@ struct CreateTeamDriveSheet: View {
         let groupHandle = selectedGroup?.handle ?? (targetDID == account.id ? account.handle : nil)
         let groupName = selectedGroup?.displayName ?? groupHandle ?? targetDID
         let availableAccounts = accounts.accounts
+        let replica = plannedSpaceURI.flatMap { library?.replica(forTeamSpaceURI: $0) }
+        let personalDrive = library?.openDrive(for: account) as? DriveV3Storage
+        let memberKeyProvider = TeamDrivesModel.makeMemberKeyProvider(
+            for: account,
+            personalDrive: personalDrive
+        )
         Task {
             do {
                 let created = try await model.createTeamDrive(
@@ -1071,7 +1257,9 @@ struct CreateTeamDriveSheet: View {
                     unlisted: unlisted,
                     recoveryCode: canonicalCode,
                     account: account,
-                    availableAccounts: availableAccounts
+                    availableAccounts: availableAccounts,
+                    replica: replica,
+                    memberKeyProvider: memberKeyProvider
                 )
                 isCreating = false
                 onCreated(created)
@@ -1080,5 +1268,980 @@ struct CreateTeamDriveSheet: View {
                 self.error = DriveBrowser.describe(error)
             }
         }
+    }
+}
+
+/// Lightweight sheet for renaming a Team Shared Drive locally in `TeamDriveLocalStore`.
+private struct TeamDriveRenameSheet: View {
+    let spaceURI: String
+    let onSave: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var name: String
+
+    init(initialName: String, spaceURI: String, onSave: @escaping (String) -> Void) {
+        self.spaceURI = spaceURI
+        self.onSave = onSave
+        _name = State(initialValue: initialName)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Rename Team Drive")
+                .font(.headline)
+            Text("Display names are stored locally on this Mac and are never uploaded to the group host.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            TextField("Display Name", text: $name)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit { save() }
+            Text(spaceURI)
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Save") { save() }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(18)
+        .frame(width: 380)
+    }
+
+    private func save() {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        onSave(trimmed)
+        dismiss()
+    }
+}
+
+/// Right-hand Integrated Drive Inspector sidebar for an opened Team Shared Drive.
+/// Consolidates local display name, persistent `DriveReplica` status, Forget/Delete Space actions,
+/// live `org.atgrp.policy` role grant editing, Atmosphere Group member listing/management,
+/// and versioned per-member hybrid key wrapping (`blue.catbird.drive.folderKey/<n>`) with rotation.
+private struct TeamDriveInspectorView: View {
+    let drive: DiscoveredTeamDriveSpace
+    let storage: TeamDriveStorage
+    let replica: DriveReplica
+    let account: AccountStore.Account
+    let model: TeamDrivesModel
+    let library: DriveLibrary
+    let onClose: () -> Void
+    let onRemoved: () -> Void
+
+    @Environment(AccountStore.self) private var accounts
+    @Environment(DriveFinderController.self) private var finderController: DriveFinderController?
+
+    @State private var displayNameDraft: String
+    @State private var savedNameConfirmation = false
+    @State private var latestRevision: Int?
+    @State private var roleDrafts: [TeamDriveRoleGrantDraft]
+    @State private var isSavingPolicy = false
+    @State private var policyError: String?
+    @State private var policySavedNotice = false
+
+    @State private var members: [TeamDriveGroupMember] = []
+    @State private var canMutateMembers = false
+    @State private var memberReadOnlyNotice: String?
+    @State private var isLoadingMembers = false
+    @State private var removingMemberDID: String?
+    @State private var memberError: String?
+    @State private var memberSharingKeys: [String: DriveSharingPublicKey] = [:]
+
+    @State private var keyStatus: TeamDriveKeyWrappingStatus?
+    @State private var isLoadingKeyStatus = false
+    @State private var isUpdatingKeys = false
+    @State private var keyError: String?
+    @State private var keySuccessNotice: String?
+    @State private var showingRotateSheet = false
+
+    @State private var showingDeleteConfirm = false
+    @State private var isDeletingSpace = false
+    @State private var deleteError: String?
+
+    init(
+        drive: DiscoveredTeamDriveSpace,
+        storage: TeamDriveStorage,
+        replica: DriveReplica,
+        account: AccountStore.Account,
+        model: TeamDrivesModel,
+        library: DriveLibrary,
+        onClose: @escaping () -> Void,
+        onRemoved: @escaping () -> Void
+    ) {
+        self.drive = drive
+        self.storage = storage
+        self.replica = replica
+        self.account = account
+        self.model = model
+        self.library = library
+        self.onClose = onClose
+        self.onRemoved = onRemoved
+        _displayNameDraft = State(initialValue: drive.driveName)
+        let initialDrafts = drive.roleGrants.isEmpty
+            ? TeamDriveRoleGrantDraft.defaultDrafts
+            : drive.roleGrants.map { TeamDriveRoleGrantDraft(role: $0.role, read: $0.read, write: $0.write) }
+        _roleDrafts = State(initialValue: initialDrafts)
+    }
+
+    private var signingAccount: AccountStore.Account? {
+        TeamDrivesModel.resolveSigningAccount(
+            for: drive.groupDID,
+            currentAccount: account,
+            availableAccounts: accounts.accounts
+        )
+    }
+
+    private var roleValidationError: String? {
+        TeamDriveRoleGrantDraft.validationError(for: roleDrafts)
+    }
+
+    private var wrappedRecipientSet: Set<String> {
+        if case .wrapped(_, _, let dids) = keyStatus {
+            return Set(dids)
+        }
+        return []
+    }
+
+    private var nextEpoch: Int {
+        switch keyStatus {
+        case .wrapped(let epoch, _, _): epoch + 1
+        case .legacyRecoveryCode, nil: 2
+        }
+    }
+
+    private var enrolledMembers: [TeamDriveGroupMember] {
+        members.filter { memberSharingKeys[$0.did] != nil }
+    }
+
+    private var unenrolledMembers: [TeamDriveGroupMember] {
+        members.filter { memberSharingKeys[$0.did] == nil }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Label("Drive Inspector", systemImage: "sidebar.trailing")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    onClose()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help("Close Drive Inspector")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(DriveTheme.subtleSurfaceFill)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    generalSection
+                    Divider()
+                    policySection
+                    Divider()
+                    membersAndKeysSection
+                }
+                .padding(14)
+            }
+        }
+        .frame(width: 344)
+        .background(DriveTheme.workspaceCanvas)
+        .task(id: drive.spaceURI) {
+            await loadInspectorState()
+        }
+        .alert("Delete Team Drive Space?", isPresented: $showingDeleteConfirm) {
+            Button("Cancel", role: .cancel) {}
+            Button("Delete Space", role: .destructive) {
+                deleteSpace()
+            }
+            .disabled(isDeletingSpace)
+        } message: {
+            Text(
+                "Permanently delete Space \(drive.spaceURI) under authority \(drive.groupDID)?\n\n"
+                    + "This deletes the remote Space, unmounts any Finder domain, clears local vault keys, and moves offline replica state to Trash."
+            )
+        }
+        .sheet(isPresented: $showingRotateSheet) {
+            TeamDriveKeyRotationConfirmSheet(
+                spaceURI: drive.spaceURI,
+                authorityDID: drive.groupDID,
+                nextEpoch: nextEpoch,
+                enrolledMembers: enrolledMembers,
+                unenrolledMembers: unenrolledMembers,
+                isRotating: isUpdatingKeys
+            ) {
+                rotateKeys()
+            }
+        }
+    }
+
+    // MARK: - Section 1: General & Danger Zone
+
+    private var generalSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("GENERAL")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Display Name")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    TextField("Team Drive Name", text: $displayNameDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { saveDisplayName() }
+                    Button("Save") {
+                        saveDisplayName()
+                    }
+                    .controlSize(.small)
+                    .disabled(
+                        displayNameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || displayNameDraft.trimmingCharacters(in: .whitespacesAndNewlines) == drive.driveName
+                    )
+                }
+                if savedNameConfirmation {
+                    Text("Saved locally on this Mac.")
+                        .font(.caption2)
+                        .foregroundStyle(DriveTheme.encryptedGreen)
+                } else {
+                    Text("Stored locally in UserDefaults; never uploaded unencrypted.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Text("Local Replica")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(DriveTheme.encryptedGreen)
+                        .frame(width: 7, height: 7)
+                    Text("Synced")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(DriveTheme.encryptedGreen)
+                    if let latestRevision {
+                        Text("v\(latestRevision)")
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(DriveTheme.subtleSurfaceFill, in: Capsule())
+                    }
+                }
+            }
+
+            VStack(spacing: 8) {
+                Button {
+                    forgetDrive()
+                } label: {
+                    Label("Forget Saved Drive", systemImage: "xmark.circle")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button(role: .destructive) {
+                    deleteError = nil
+                    showingDeleteConfirm = true
+                } label: {
+                    Label("Delete Space…", systemImage: "trash")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .tint(DriveTheme.destructiveRed)
+                .controlSize(.small)
+                .disabled(signingAccount == nil || isDeletingSpace)
+
+                if signingAccount == nil {
+                    Text("Sign in as authority \(drive.groupDID) to permanently delete this Space.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let deleteError {
+                    Text(deleteError)
+                        .font(.caption)
+                        .foregroundStyle(DriveTheme.destructiveRed)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    // MARK: - Section 2: Access & Roles (org.atgrp.policy)
+
+    private var policySection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Access & Roles")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text("org.atgrp.policy")
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 6) {
+                Text("ROLE")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text("READ")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 38)
+                Text("WRITE")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 42)
+                Spacer().frame(width: 20)
+            }
+
+            VStack(spacing: 6) {
+                ForEach($roleDrafts) { $draft in
+                    HStack(spacing: 6) {
+                        TextField("role", text: $draft.role)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                            .disabled(signingAccount == nil || isSavingPolicy)
+                        Toggle("", isOn: $draft.read)
+                            .labelsHidden()
+                            .toggleStyle(.checkbox)
+                            .frame(width: 38)
+                            .disabled(signingAccount == nil || isSavingPolicy)
+                        Toggle("", isOn: $draft.write)
+                            .labelsHidden()
+                            .toggleStyle(.checkbox)
+                            .frame(width: 42)
+                            .disabled(signingAccount == nil || isSavingPolicy)
+                        Button {
+                            roleDrafts.removeAll { $0.id == draft.id }
+                        } label: {
+                            Image(systemName: "minus.circle")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .frame(width: 20)
+                        .disabled(signingAccount == nil || isSavingPolicy || roleDrafts.count <= 1)
+                    }
+                }
+            }
+
+            HStack {
+                Button("+ Add Role") {
+                    roleDrafts.append(TeamDriveRoleGrantDraft(role: "", read: true, write: false))
+                }
+                .buttonStyle(.borderless)
+                .font(.caption.weight(.medium))
+                .disabled(signingAccount == nil || isSavingPolicy)
+
+                Spacer()
+
+                Button {
+                    savePolicy()
+                } label: {
+                    if isSavingPolicy {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Text("Save Policy")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(signingAccount == nil || roleValidationError != nil || isSavingPolicy)
+            }
+
+            if signingAccount == nil {
+                Label(
+                    "Sign in as authority \(drive.groupDID) to edit org.atgrp.policy role grants.",
+                    systemImage: "lock.fill"
+                )
+                .font(.caption2)
+                .foregroundStyle(DriveTheme.conflictAmber)
+                .fixedSize(horizontal: false, vertical: true)
+            } else if let roleValidationError {
+                Label(roleValidationError, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(DriveTheme.conflictAmber)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let policyError {
+                Text(policyError)
+                    .font(.caption2)
+                    .foregroundStyle(DriveTheme.destructiveRed)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if policySavedNotice {
+                Label("Policy updated on server (publicRead = false).", systemImage: "checkmark.circle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(DriveTheme.encryptedGreen)
+            }
+        }
+    }
+
+    // MARK: - Section 3: Members & Hybrid Keys
+
+    private var membersAndKeysSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Members & Hybrid Keys")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Button {
+                    Task { await loadInspectorState() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .disabled(isLoadingMembers || isLoadingKeyStatus)
+                .help("Refresh members and key status")
+            }
+
+            keyEpochCard
+
+            if isLoadingMembers {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("Loading Atmosphere Group members…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else if !members.isEmpty {
+                VStack(spacing: 6) {
+                    ForEach(members) { member in
+                        memberRow(member)
+                    }
+                }
+            }
+
+            if let memberReadOnlyNotice {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 1)
+                    Text(memberReadOnlyNotice)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+            }
+
+            if let memberError {
+                Text(memberError)
+                    .font(.caption2)
+                    .foregroundStyle(DriveTheme.destructiveRed)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let keyError {
+                Text(keyError)
+                    .font(.caption2)
+                    .foregroundStyle(DriveTheme.destructiveRed)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let keySuccessNotice {
+                Label(keySuccessNotice, systemImage: "checkmark.circle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(DriveTheme.encryptedGreen)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Button {
+                keyError = nil
+                keySuccessNotice = nil
+                showingRotateSheet = true
+            } label: {
+                Label("Rotate Drive Key…", systemImage: "key.horizontal.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.indigo)
+            .controlSize(.regular)
+            .disabled(isUpdatingKeys || isLoadingKeyStatus)
+
+            Text("40-character recovery code is retained only for offline break-glass backup. Historical immutable blobs are not re-encrypted on rotation.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private var keyEpochCard: some View {
+        switch keyStatus {
+        case .wrapped(let epoch, _, let wrappedDIDs):
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Image(systemName: "key.fill")
+                        .font(.caption)
+                        .foregroundStyle(.indigo)
+                    Text("Key Epoch \(epoch) · Per-Member Wrapped")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.indigo)
+                }
+                Text("X25519 + ML-KEM-768 wrapped for \(wrappedDIDs.count) \(wrappedDIDs.count == 1 ? "member" : "members"). Active members unwrap automatically.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.indigo.opacity(0.08), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+            .overlay(
+                RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                    .strokeBorder(Color.indigo.opacity(0.25), lineWidth: 1)
+            )
+
+        case .legacyRecoveryCode:
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.shield.fill")
+                        .font(.caption)
+                        .foregroundStyle(DriveTheme.conflictAmber)
+                    Text("Legacy Static Recovery Code")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(DriveTheme.conflictAmber)
+                }
+                Text("This drive uses a shared static recovery code. Upgrade non-destructively to per-member hybrid key wrapping so active members unwrap automatically.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button {
+                    enableKeyWrapping()
+                } label: {
+                    if isUpdatingKeys {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Text("Enable Per-Member Key Wrapping")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isUpdatingKeys)
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(DriveTheme.conflictAmber.opacity(0.08), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+            .overlay(
+                RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                    .strokeBorder(DriveTheme.conflictAmber.opacity(0.3), lineWidth: 1)
+            )
+
+        case nil:
+            if isLoadingKeyStatus {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("Checking key wrapping epoch…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func memberRow(_ member: TeamDriveGroupMember) -> some View {
+        let isWrapped = wrappedRecipientSet.contains(member.did)
+        let isEnrolled = memberSharingKeys[member.did] != nil
+        return HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(member.displayLabel)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                HStack(spacing: 4) {
+                    if !member.roles.isEmpty {
+                        Text(member.roles.joined(separator: ", "))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    if isWrapped {
+                        Text("Key Wrapped")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(DriveTheme.encryptedGreen)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(DriveTheme.encryptedGreen.opacity(0.12), in: Capsule())
+                    } else if isEnrolled {
+                        Text("Enrolled")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.indigo)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.indigo.opacity(0.12), in: Capsule())
+                    } else {
+                        Text("Not Enrolled")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(DriveTheme.conflictAmber)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(DriveTheme.conflictAmber.opacity(0.12), in: Capsule())
+                    }
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if canMutateMembers, member.did != drive.groupDID {
+                if removingMemberDID == member.did {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Button {
+                        removeMember(member)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Remove member from group")
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+    }
+
+    // MARK: - Actions
+
+    private func loadInspectorState() async {
+        isLoadingMembers = true
+        isLoadingKeyStatus = true
+        defer {
+            isLoadingMembers = false
+            isLoadingKeyStatus = false
+        }
+
+        if let rev = try? await storage.latestRevision() {
+            latestRevision = rev
+        }
+        keyStatus = try? await storage.keyWrappingStatus()
+
+        let result = await model.loadGroupMembers(
+            for: drive,
+            currentAccount: account,
+            availableAccounts: accounts.accounts
+        )
+        members = result.members
+        canMutateMembers = result.canMutateMembers
+        memberReadOnlyNotice = result.readOnlyNotice
+        if !result.members.isEmpty {
+            memberSharingKeys = await model.inspectMemberSharingKeys(members: result.members, account: account)
+        } else {
+            memberSharingKeys = [:]
+        }
+    }
+
+    private func saveDisplayName() {
+        let trimmed = displayNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        model.renameDrive(spaceURI: drive.spaceURI, newName: trimmed, accountDID: account.id)
+        savedNameConfirmation = true
+    }
+
+    private func forgetDrive() {
+        Task {
+            await model.forgetSavedDrive(
+                spaceURI: drive.spaceURI,
+                accountDID: account.id,
+                storage: storage
+            )
+            onRemoved()
+        }
+    }
+
+    private func savePolicy() {
+        isSavingPolicy = true
+        policyError = nil
+        policySavedNotice = false
+        let availableAccounts = accounts.accounts
+        Task {
+            do {
+                let updated = try await model.updatePolicy(
+                    for: drive,
+                    drafts: roleDrafts,
+                    unlisted: drive.unlisted,
+                    currentAccount: account,
+                    availableAccounts: availableAccounts
+                )
+                roleDrafts = updated.roleGrants.map {
+                    TeamDriveRoleGrantDraft(role: $0.role, read: $0.read, write: $0.write)
+                }
+                isSavingPolicy = false
+                policySavedNotice = true
+            } catch {
+                isSavingPolicy = false
+                policyError = DriveBrowser.describe(error)
+            }
+        }
+    }
+
+    private func removeMember(_ member: TeamDriveGroupMember) {
+        removingMemberDID = member.did
+        memberError = nil
+        let availableAccounts = accounts.accounts
+        Task {
+            do {
+                try await model.removeGroupMember(
+                    memberDID: member.did,
+                    from: drive,
+                    currentAccount: account,
+                    availableAccounts: availableAccounts
+                )
+                members.removeAll { $0.did == member.did }
+                memberSharingKeys.removeValue(forKey: member.did)
+                removingMemberDID = nil
+                keySuccessNotice = "Removed \(member.displayLabel). Rotate Drive Key to seal future writes under a new epoch."
+            } catch {
+                removingMemberDID = nil
+                canMutateMembers = false
+                memberReadOnlyNotice = "This Atmosphere Group host rejected direct membership edits (\(DriveBrowser.describe(error))). Manage members on the group host, then rotate the drive key here."
+            }
+        }
+    }
+
+    private func enableKeyWrapping() {
+        isUpdatingKeys = true
+        keyError = nil
+        keySuccessNotice = nil
+        let personalDrive = library.openDrive(for: account) as? DriveV3Storage
+        Task {
+            do {
+                let ownerIdentity = try await TeamDrivesModel.resolveAndEnrollSharingIdentity(
+                    for: account,
+                    personalDrive: personalDrive
+                )
+                let (recipients, skipped) = buildRecipients(excluding: account.id)
+                let result = try await storage.enableKeyWrapping(
+                    ownerDID: account.id,
+                    ownerHandle: account.handle,
+                    ownerIdentity: ownerIdentity,
+                    recipients: recipients,
+                    skippedUnenrolledDIDs: skipped
+                )
+                keyStatus = try? await storage.keyWrappingStatus()
+                isUpdatingKeys = false
+                keySuccessNotice = "Enabled per-member key wrapping (Epoch \(result.epoch)) for \(result.wrappedMemberDIDs.count) enrolled member(s)."
+            } catch {
+                isUpdatingKeys = false
+                keyError = DriveBrowser.describe(error)
+            }
+        }
+    }
+
+    private func rotateKeys() {
+        isUpdatingKeys = true
+        keyError = nil
+        keySuccessNotice = nil
+        let personalDrive = library.openDrive(for: account) as? DriveV3Storage
+        Task {
+            do {
+                let ownerIdentity = try await TeamDrivesModel.resolveAndEnrollSharingIdentity(
+                    for: account,
+                    personalDrive: personalDrive
+                )
+                let (recipients, skipped) = buildRecipients(excluding: account.id)
+                let result = try await storage.rotateDriveKey(
+                    ownerDID: account.id,
+                    ownerHandle: account.handle,
+                    ownerIdentity: ownerIdentity,
+                    activeRecipients: recipients,
+                    skippedUnenrolledDIDs: skipped
+                )
+                keyStatus = try? await storage.keyWrappingStatus()
+                latestRevision = try? await storage.latestRevision()
+                isUpdatingKeys = false
+                showingRotateSheet = false
+                if result.skippedUnenrolledDIDs.isEmpty {
+                    keySuccessNotice = "Rotated to Key Epoch \(result.epoch) for \(result.wrappedMemberDIDs.count) member(s)."
+                } else {
+                    keySuccessNotice = "Rotated to Key Epoch \(result.epoch) for \(result.wrappedMemberDIDs.count) member(s); \(result.skippedUnenrolledDIDs.count) unenrolled member(s) skipped."
+                }
+            } catch {
+                isUpdatingKeys = false
+                showingRotateSheet = false
+                keyError = DriveBrowser.describe(error)
+            }
+        }
+    }
+
+    private func buildRecipients(
+        excluding ownerDID: String
+    ) -> (recipients: [TeamDriveKeyWrappingRecipient], skipped: [String]) {
+        var recipients: [TeamDriveKeyWrappingRecipient] = []
+        var skipped: [String] = []
+        for member in members where member.did != ownerDID {
+            if let pubKey = memberSharingKeys[member.did] {
+                let role: DriveSharedRole = TeamDrivesModel.effectiveCanWrite(
+                    memberRoles: member.roles,
+                    roleGrants: drive.roleGrants
+                ) ? .edit : .view
+                recipients.append(TeamDriveKeyWrappingRecipient(
+                    did: member.did,
+                    handle: member.handle,
+                    role: role,
+                    publicKey: pubKey
+                ))
+            } else {
+                skipped.append(member.did)
+            }
+        }
+        return (recipients, skipped)
+    }
+
+    private func deleteSpace() {
+        isDeletingSpace = true
+        deleteError = nil
+        let availableAccounts = accounts.accounts
+        let currentFinder = finderController
+        Task {
+            do {
+                try await model.deleteSpace(
+                    for: drive,
+                    currentAccount: account,
+                    availableAccounts: availableAccounts,
+                    replica: replica,
+                    storage: storage,
+                    finderController: currentFinder
+                )
+                isDeletingSpace = false
+                onRemoved()
+            } catch {
+                isDeletingSpace = false
+                deleteError = DriveBrowser.describe(error)
+            }
+        }
+    }
+}
+
+/// Confirmation sheet for rotating a Team Shared Drive key to epoch `n + 1`, explicitly naming
+/// the target Space, authority DID, enrolled recipients, unenrolled members, and historical scope.
+private struct TeamDriveKeyRotationConfirmSheet: View {
+    let spaceURI: String
+    let authorityDID: String
+    let nextEpoch: Int
+    let enrolledMembers: [TeamDriveGroupMember]
+    let unenrolledMembers: [TeamDriveGroupMember]
+    let isRotating: Bool
+    let onConfirm: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "key.horizontal.fill")
+                    .font(.title2)
+                    .foregroundStyle(.indigo)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Rotate Drive Key to Epoch \(nextEpoch)?")
+                        .font(.headline)
+                    Text("Authority: \(authorityDID)")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+
+            Text(spaceURI)
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            Text(
+                "Generates a fresh 256-bit key for Epoch \(nextEpoch), wraps it using X25519 + ML-KEM-768 for all active enrolled members, and seals all subsequent metadata and content commits under Epoch \(nextEpoch). Removed members will not be able to decrypt new writes."
+            )
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            if !unenrolledMembers.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(
+                        "\(unenrolledMembers.count) member(s) have not enrolled a sharing key (`blue.catbird.drive.sharingKey/self`)",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(DriveTheme.conflictAmber)
+
+                    ForEach(unenrolledMembers.prefix(5)) { member in
+                        Text("• \(member.displayLabel)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if unenrolledMembers.count > 5 {
+                        Text("… and \(unenrolledMembers.count - 5) more")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("Unenrolled members will be skipped and cannot unwrap Epoch \(nextEpoch) until they open ATProtoDrive to publish their sharing key and keys are rotated again.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(DriveTheme.conflictAmber.opacity(0.09), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+                .overlay(
+                    RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                        .strokeBorder(DriveTheme.conflictAmber.opacity(0.3), lineWidth: 1)
+                )
+            }
+
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "info.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 1)
+                Text("Historical immutable file blobs committed before rotation are not re-encrypted in v1. Only metadata and content committed after rotation are sealed under Epoch \(nextEpoch).")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                if isRotating {
+                    ProgressView("Rotating key…")
+                        .controlSize(.small)
+                }
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(isRotating)
+                Button("Rotate to Epoch \(nextEpoch)") {
+                    onConfirm()
+                }
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
+                .tint(.indigo)
+                .disabled(isRotating)
+            }
+        }
+        .padding(18)
+        .frame(width: 460)
     }
 }

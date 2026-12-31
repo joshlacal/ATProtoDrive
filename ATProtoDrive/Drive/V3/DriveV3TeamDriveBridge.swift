@@ -150,4 +150,150 @@ struct DriveV3TeamDriveBridge: Sendable {
         let groupClient = client.groupHost(host, proxyMode: proxyMode)
         return try await groupClient.getGroup(group: try DID(didString: groupDID))
     }
+
+    /// Builds a `com.atproto.space.updateSpace` input with a strictly private (`publicRead == false`)
+    /// `org.atgrp.policy`. Fails closed before hitting the network if `roles` is invalid or empty.
+    static func makeUpdateSpaceInput(
+        space: SpaceRef,
+        roles: [SpaceGroupRoleGrant],
+        unlisted: Bool = true
+    ) throws -> ComAtprotoSpaceUpdateSpace.Input {
+        guard space.spaceType == DriveV3GroupHost.teamDriveSpaceType else {
+            throw DriveError.wrongPolicy
+        }
+        let policy = try makePrivatePolicy(roles: roles, unlisted: unlisted)
+        return ComAtprotoSpaceUpdateSpace.Input(
+            space: space,
+            policy: try policy.toUpdateSpacePolicyUnion()
+        )
+    }
+
+    /// Updates a Team Shared Drive Space's live `org.atgrp.policy` via `com.atproto.space.updateSpace`.
+    /// Requires the signed-in client session to match `groupDID` (the Space authority).
+    func updateTeamDrivePolicy(
+        space: SpaceRef,
+        groupDID: String,
+        roles: [SpaceGroupRoleGrant],
+        unlisted: Bool = true
+    ) async throws {
+        let (activeDID, _, _) = await client.getActiveAccountInfo()
+        guard activeDID == groupDID, space.spaceDID == groupDID else {
+            throw DriveError.groupAuthorityRequired
+        }
+        let input = try Self.makeUpdateSpaceInput(space: space, roles: roles, unlisted: unlisted)
+        let status = try await client.com.atproto.space.updateSpace(input: input)
+        guard (200...299).contains(status) else {
+            throw DriveError.wrongPolicy
+        }
+    }
+
+    /// Permanently deletes a Team Shared Drive Space via `com.atproto.space.deleteSpace`.
+    /// Requires the signed-in client session to match `groupDID` (the Space authority).
+    func deleteTeamDriveSpace(
+        space: SpaceRef,
+        groupDID: String
+    ) async throws {
+        let (activeDID, _, _) = await client.getActiveAccountInfo()
+        guard activeDID == groupDID, space.spaceDID == groupDID else {
+            throw DriveError.groupAuthorityRequired
+        }
+        guard space.spaceType == DriveV3GroupHost.teamDriveSpaceType else {
+            throw DriveError.wrongPolicy
+        }
+        let status = try await client.com.atproto.space.deleteSpace(
+            input: ComAtprotoSpaceDeleteSpace.Input(space: space)
+        )
+        guard (200...299).contains(status) else {
+            throw DriveError.cannotWrite
+        }
+    }
+
+    /// Lists members and their assigned roles for an Atmosphere Group via `org.atgrp.internal.listMembers`.
+    func listGroupMembers(
+        groupDID: String,
+        host: GroupHostConfiguration,
+        proxyMode: GroupHostProxyMode = .pdsProxy
+    ) async throws -> [TeamDriveGroupMember] {
+        let groupClient = client.groupHost(host, proxyMode: proxyMode)
+        let targetGroup = try DID(didString: groupDID)
+        var members: [TeamDriveGroupMember] = []
+        var seenDIDs: Set<String> = []
+        var cursor: String?
+
+        repeat {
+            let response = try await groupClient.listMembers(
+                group: targetGroup,
+                limit: 100,
+                cursor: cursor
+            )
+            for view in response.members {
+                let did = view.actor.did.didString()
+                guard seenDIDs.insert(did).inserted else { continue }
+                let roles = view.roles.map(\.role).filter { !$0.isEmpty }
+                members.append(TeamDriveGroupMember(
+                    did: did,
+                    handle: view.actor.handle?.description,
+                    roles: roles
+                ))
+            }
+            if let nextCursor = response.cursor, !nextCursor.isEmpty, nextCursor != cursor {
+                cursor = nextCursor
+            } else {
+                cursor = nil
+            }
+        } while cursor != nil
+
+        return members.sorted { lhs, rhs in
+            let lhsLabel = lhs.handle ?? lhs.did
+            let rhsLabel = rhs.handle ?? rhs.did
+            return lhsLabel.localizedStandardCompare(rhsLabel) == .orderedAscending
+        }
+    }
+
+    /// Attempts to remove a member from an Atmosphere Group by deleting their `org.atgrp.membership`
+    /// record in `at:space/<groupDID>/org.atgrp.members/self`. Callers should fall back gracefully
+    /// to a read-only host-management notice if the group host rejects direct membership mutations.
+    func removeGroupMember(
+        groupDID: String,
+        memberDID: String
+    ) async throws {
+        let (activeDID, _, _) = await client.getActiveAccountInfo()
+        guard activeDID == groupDID else {
+            throw DriveError.groupAuthorityRequired
+        }
+        let trimmedMember = memberDID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedMember.isEmpty else {
+            throw DriveError.invalidData
+        }
+        let membersSpace = try SpaceRef(uriString: "at:space/\(groupDID)/org.atgrp.members/self")
+        let deleteWrite = ComAtprotoSpaceApplyWrites.Delete(
+            collection: try NSID(nsidString: "org.atgrp.membership"),
+            rkey: try RecordKey(keyString: trimmedMember)
+        )
+        let input = ComAtprotoSpaceApplyWrites.Input(
+            space: membersSpace,
+            repo: try DID(didString: groupDID),
+            writes: [.comAtprotoSpaceApplyWritesDelete(deleteWrite)]
+        )
+        let (status, _) = try await client.com.atproto.space.applyWrites(input: input)
+        guard (200...299).contains(status) else {
+            throw DriveError.cannotWrite
+        }
+    }
+}
+
+/// An Atmosphere Group member and their assigned roles.
+struct TeamDriveGroupMember: Identifiable, Codable, Hashable, Sendable {
+    let did: String
+    let handle: String?
+    let roles: [String]
+
+    var id: String { did }
+
+    var displayLabel: String {
+        if let handle, !handle.isEmpty {
+            return "@\(handle)"
+        }
+        return did
+    }
 }
