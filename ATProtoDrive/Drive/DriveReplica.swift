@@ -714,7 +714,6 @@ actor DriveReplica: DriveBlockStorage {
         if let direct = remote as? DriveV3Storage {
             drive = direct
         } else if let team = remote as? TeamDriveStorage {
-            try await team.checkPolicy()
             drive = team.v3Storage
         } else {
             throw DriveError.unsupportedServer

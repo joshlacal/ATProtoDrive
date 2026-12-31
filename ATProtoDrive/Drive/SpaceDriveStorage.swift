@@ -376,9 +376,10 @@ actor SpaceVaultCache: SpaceVaultLockParticipant {
     }
 }
 
-private actor SpacePolicyCache {
+actor SpacePolicyCache {
     private let ttl: Duration
     private var verifiedAt: ContinuousClock.Instant?
+    private var verifiedSummary: SpacePolicySummary?
     private var generation: UInt64 = 0
     private var inFlight: (id: UUID, task: Task<SpacePolicySummary, any Error>)?
     private var waiters: [UUID: Set<UUID>] = [:]
@@ -390,6 +391,7 @@ private actor SpacePolicyCache {
     func clear() {
         generation &+= 1
         verifiedAt = nil
+        verifiedSummary = nil
         if let current = inFlight {
             current.task.cancel()
             inFlight = nil
@@ -408,18 +410,24 @@ private actor SpacePolicyCache {
         }
     }
 
+    @discardableResult
     func check(
         forceRefresh: Bool = false,
         fetch: @escaping @Sendable () async throws -> SpacePolicySummary,
         validate: @escaping @Sendable (SpacePolicySummary) throws -> Void
-    ) async throws {
+    ) async throws -> SpacePolicySummary {
         try Task.checkCancellation()
-        if !forceRefresh, let verifiedAt, ttl > .zero, ContinuousClock.now < verifiedAt.advanced(by: ttl) {
-            return
+        if !forceRefresh,
+           let verifiedAt,
+           let verifiedSummary,
+           ttl > .zero,
+           ContinuousClock.now < verifiedAt.advanced(by: ttl) {
+            return verifiedSummary
         }
         if forceRefresh {
             generation &+= 1
             verifiedAt = nil
+            verifiedSummary = nil
         }
         let startedGeneration = generation
         let flightID: UUID
@@ -463,6 +471,7 @@ private actor SpacePolicyCache {
             }
             if startedGeneration == generation {
                 verifiedAt = nil
+                verifiedSummary = nil
             }
             throw error
         }
@@ -481,12 +490,15 @@ private actor SpacePolicyCache {
         } catch {
             if startedGeneration == generation {
                 verifiedAt = nil
+                verifiedSummary = nil
             }
             throw error
         }
         if startedGeneration == generation {
             verifiedAt = ContinuousClock.now
+            verifiedSummary = summary
         }
+        return summary
     }
 }
 

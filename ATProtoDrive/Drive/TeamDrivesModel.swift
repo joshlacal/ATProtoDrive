@@ -452,6 +452,7 @@ enum TeamDriveDiscoveryParser {
 @MainActor @Observable
 final class TeamDrivesModel {
     static let defaultGroupHostOrigin = "https://groups.tidder.online"
+    nonisolated static let discoveryMaxConcurrency = 4
     private static let hostOriginDefaultsKey = "ATProtoDrive.TeamDrives.groupHostOrigin"
 
     /// Validates and normalizes an Atmosphere Group Host origin string, requiring HTTPS and a host.
@@ -547,40 +548,133 @@ final class TeamDrivesModel {
         drives.first { $0.spaceURI == spaceURI }
     }
 
+    /// Executes `transform` across `items` off `@MainActor` with at most `maxConcurrency`
+    /// tasks in flight at once, preserving the original element order.
+    nonisolated static func mapConcurrently<Input: Sendable, Output: Sendable>(
+        _ items: [Input],
+        maxConcurrency: Int = discoveryMaxConcurrency,
+        transform: @escaping @Sendable (Input) async -> Output
+    ) async -> [Output] {
+        guard !items.isEmpty else { return [] }
+        let limit = max(1, min(maxConcurrency, items.count))
+        return await withTaskGroup(of: (Int, Output).self) { group in
+            var iterator = items.enumerated().makeIterator()
+            for _ in 0..<limit {
+                if let (index, item) = iterator.next() {
+                    group.addTask {
+                        let output = await transform(item)
+                        return (index, output)
+                    }
+                }
+            }
+            var results: [(Int, Output)] = []
+            results.reserveCapacity(items.count)
+            while let completed = await group.next() {
+                results.append(completed)
+                if let (index, item) = iterator.next() {
+                    group.addTask {
+                        let output = await transform(item)
+                        return (index, output)
+                    }
+                }
+            }
+            return results.sorted { $0.0 < $1.0 }.map(\.1)
+        }
+    }
+
+    nonisolated private static func fetchActorGroups(
+        bridge: DriveV3TeamDriveBridge,
+        actor: String,
+        host: GroupHostConfiguration
+    ) async throws -> [DiscoveredAtmosphereGroup] {
+        let actorResponse = try await bridge.listActorGroups(actor: actor, host: host)
+        let encodedActor = try JSONEncoder().encode(actorResponse)
+        return TeamDriveDiscoveryParser.parseActorGroups(from: encodedActor)
+    }
+
+    nonisolated private static func fetchGroupDetails(
+        bridge: DriveV3TeamDriveBridge,
+        group: DiscoveredAtmosphereGroup,
+        host: GroupHostConfiguration
+    ) async throws -> DiscoveredAtmosphereGroup {
+        let detailsResponse = try await bridge.inspectGroup(groupDID: group.did, host: host)
+        let encodedDetails = try JSONEncoder().encode(detailsResponse)
+        return TeamDriveDiscoveryParser.parseGroupDetails(from: encodedDetails, fallbackGroup: group)
+    }
+
+    nonisolated static func discoverGroups(
+        listGroups: @escaping @Sendable () async throws -> [DiscoveredAtmosphereGroup],
+        inspectGroup: @escaping @Sendable (DiscoveredAtmosphereGroup) async throws -> DiscoveredAtmosphereGroup,
+        maxConcurrency: Int = discoveryMaxConcurrency
+    ) async throws -> [DiscoveredAtmosphereGroup] {
+        let baseGroups = try await listGroups()
+        return await mapConcurrently(baseGroups, maxConcurrency: maxConcurrency) { group in
+            do {
+                return try await inspectGroup(group)
+            } catch {
+                return group
+            }
+        }
+    }
+
     func load(account: AccountStore.Account, knownSpaces: [SpaceItem] = []) async {
+        let calls = DriveV3ClientCalls(client: account.client, did: account.id)
+        if let originURL = Self.normalizedGroupHostURL(from: groupHostOrigin),
+           let hostConfig = try? GroupHostConfiguration(origin: originURL) {
+            let bridge = DriveV3TeamDriveBridge(client: account.client)
+            let actorID = account.id
+            await load(
+                accountID: account.id,
+                accountHandle: account.handle,
+                calls: calls,
+                knownSpaces: knownSpaces,
+                listGroups: {
+                    try await Self.fetchActorGroups(bridge: bridge, actor: actorID, host: hostConfig)
+                },
+                inspectGroup: { group in
+                    try await Self.fetchGroupDetails(bridge: bridge, group: group, host: hostConfig)
+                }
+            )
+        } else {
+            await load(
+                accountID: account.id,
+                accountHandle: account.handle,
+                calls: calls,
+                knownSpaces: knownSpaces,
+                initialDiscoveryError: "Group Host URL must be a valid https:// address (for example, \(Self.defaultGroupHostOrigin)).",
+                listGroups: nil,
+                inspectGroup: nil
+            )
+        }
+    }
+
+    func load(
+        accountID: String,
+        accountHandle: String,
+        calls: any DriveV3Calls,
+        knownSpaces: [SpaceItem] = [],
+        maxConcurrency: Int = discoveryMaxConcurrency,
+        initialDiscoveryError: String? = nil,
+        listGroups: (@Sendable () async throws -> [DiscoveredAtmosphereGroup])?,
+        inspectGroup: (@Sendable (DiscoveredAtmosphereGroup) async throws -> DiscoveredAtmosphereGroup)?
+    ) async {
         isLoading = true
         error = nil
         defer { isLoading = false }
 
-        let bridge = DriveV3TeamDriveBridge(client: account.client)
         var discoveredGroups: [DiscoveredAtmosphereGroup] = []
-        var discoveryError: String?
+        var discoveryError = initialDiscoveryError
 
-        if let originURL = Self.normalizedGroupHostURL(from: groupHostOrigin),
-           let hostConfig = try? GroupHostConfiguration(origin: originURL) {
+        if let listGroups, let inspectGroup {
             do {
-                let actorResponse = try await bridge.listActorGroups(actor: account.id, host: hostConfig)
-                let encodedActor = try JSONEncoder().encode(actorResponse)
-                let baseGroups = TeamDriveDiscoveryParser.parseActorGroups(from: encodedActor)
-
-                for group in baseGroups {
-                    do {
-                        let detailsResponse = try await bridge.inspectGroup(groupDID: group.did, host: hostConfig)
-                        let encodedDetails = try JSONEncoder().encode(detailsResponse)
-                        let enriched = TeamDriveDiscoveryParser.parseGroupDetails(
-                            from: encodedDetails,
-                            fallbackGroup: group
-                        )
-                        discoveredGroups.append(enriched)
-                    } catch {
-                        discoveredGroups.append(group)
-                    }
-                }
+                discoveredGroups = try await Self.discoverGroups(
+                    listGroups: listGroups,
+                    inspectGroup: inspectGroup,
+                    maxConcurrency: maxConcurrency
+                )
             } catch {
                 discoveryError = DriveBrowser.describe(error)
             }
-        } else {
-            discoveryError = "Group Host URL must be a valid https:// address (for example, \(Self.defaultGroupHostOrigin))."
         }
 
         // Collect all candidate blue.catbird.drive.team SpaceRefs from discovered groups and SpaceListModel.
@@ -608,8 +702,8 @@ final class TeamDrivesModel {
             if groupByDID[space.authorityDID] == nil {
                 let fallback = DiscoveredAtmosphereGroup(
                     did: space.authorityDID,
-                    handle: space.authorityDID == account.id ? account.handle : nil,
-                    displayName: space.authorityDID == account.id ? account.handle : space.authorityDID,
+                    handle: space.authorityDID == accountID ? accountHandle : nil,
+                    displayName: space.authorityDID == accountID ? accountHandle : space.authorityDID,
                     description: nil,
                     roles: [],
                     spaceURIs: [uri]
@@ -619,8 +713,8 @@ final class TeamDrivesModel {
             }
         }
 
-        let persistedTeamURIs = TeamDriveLocalStore.loadCustomSpaceURIs(for: account.id, userDefaults: userDefaults)
-            + SpaceListModel.loadCustomSpaceURIs(for: account.id, userDefaults: userDefaults)
+        let persistedTeamURIs = TeamDriveLocalStore.loadCustomSpaceURIs(for: accountID, userDefaults: userDefaults)
+            + SpaceListModel.loadCustomSpaceURIs(for: accountID, userDefaults: userDefaults)
         for uri in persistedTeamURIs {
             guard let ref = try? SpaceRef(uriString: TeamDriveLocalStore.normalizedSpaceURI(uri)),
                   ref.spaceType == DriveV3GroupHost.teamDriveSpaceType
@@ -632,8 +726,8 @@ final class TeamDrivesModel {
             if groupByDID[ref.spaceDID] == nil {
                 let fallback = DiscoveredAtmosphereGroup(
                     did: ref.spaceDID,
-                    handle: ref.spaceDID == account.id ? account.handle : nil,
-                    displayName: ref.spaceDID == account.id ? account.handle : ref.spaceDID,
+                    handle: ref.spaceDID == accountID ? accountHandle : nil,
+                    displayName: ref.spaceDID == accountID ? accountHandle : ref.spaceDID,
                     description: nil,
                     roles: [],
                     spaceURIs: [canonical]
@@ -643,34 +737,44 @@ final class TeamDrivesModel {
             }
         }
 
-        var validatedDrives: [DiscoveredTeamDriveSpace] = []
-        let calls = DriveV3ClientCalls(client: account.client, did: account.id)
-
-        for ref in candidateRefs {
-            let group = groupByDID[ref.spaceDID]
-            let drive = await inspectTeamDriveSpace(
-                ref: ref,
-                group: group,
-                calls: calls,
-                accountDID: account.id
-            )
-            validatedDrives.append(drive)
+        let displayNames = TeamDriveLocalStore.loadDisplayNames(for: accountID, userDefaults: userDefaults)
+        let inspectionInputs = candidateRefs.map { ref in
+            let uri = ref.uriString()
+            let driveLabel = displayNames[uri] ?? TeamDriveLocalStore.defaultDisplayName(for: ref)
+            return CandidateSpaceInput(ref: ref, group: groupByDID[ref.spaceDID], driveLabel: driveLabel)
         }
+        let validatedDrives = await Self.inspectCandidateSpaces(
+            inspectionInputs,
+            calls: calls,
+            accountDID: accountID,
+            maxConcurrency: maxConcurrency
+        )
 
         groups = discoveredGroups.sorted {
-            $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
+            let order = $0.displayName.localizedStandardCompare($1.displayName)
+            return order == .orderedSame ? $0.did < $1.did : order == .orderedAscending
         }
         drives = validatedDrives.sorted {
-            $0.driveName.localizedStandardCompare($1.driveName) == .orderedAscending
+            let order = $0.driveName.localizedStandardCompare($1.driveName)
+            return order == .orderedSame ? $0.spaceURI < $1.spaceURI : order == .orderedAscending
         }
         if let discoveryError, drives.isEmpty {
             error = discoveryError
         }
     }
 
-    /// Validates a pasted `blue.catbird.drive.team` Space URI against `DriveV3GroupHost.checkPolicy()` (fail-closed),
-    /// persists it locally for this account, and adds or updates it in the active list if valid.
+    /// Validates a pasted `blue.catbird.drive.team` Space URI against `DriveV3GroupHost` (fail-closed)
+    /// in a single `getSpace` RPC, persists it locally for this account, and adds or updates it in the active list.
     func openCustomSpace(uri: String, account: AccountStore.Account) async throws -> DiscoveredTeamDriveSpace {
+        let calls = DriveV3ClientCalls(client: account.client, did: account.id)
+        return try await openCustomSpace(uri: uri, accountDID: account.id, calls: calls)
+    }
+
+    func openCustomSpace(
+        uri: String,
+        accountDID: String,
+        calls: any DriveV3Calls
+    ) async throws -> DiscoveredTeamDriveSpace {
         let normalized = TeamDriveLocalStore.normalizedSpaceURI(uri)
         let ref: SpaceRef
         do {
@@ -682,29 +786,29 @@ final class TeamDrivesModel {
             throw DriveError.wrongPolicy
         }
 
-        let calls = DriveV3ClientCalls(client: account.client, did: account.id)
         let host = try DriveV3GroupHost(calls: calls, groupDID: ref.spaceDID, space: ref)
-        try await host.checkPolicy()
+        let summary = try await host.verifiedPolicySummary()
 
         let existingGroup = groups.first { $0.did == ref.spaceDID }
-        let inspected = await inspectTeamDriveSpace(
+        let driveLabel = TeamDriveLocalStore.resolvedDisplayName(
+            for: ref,
+            accountDID: accountDID,
+            userDefaults: userDefaults
+        )
+        let inspected = Self.makeDiscoveredSpace(
             ref: ref,
             group: existingGroup,
-            calls: calls,
-            accountDID: account.id
+            summary: summary,
+            accountDID: accountDID,
+            driveLabel: driveLabel
         )
-        switch inspected.inspectionStatus {
-        case .valid:
-            break
-        case .policyInvalid:
+        guard inspected.inspectionStatus.isValid else {
             throw DriveError.wrongPolicy
-        case .fetchFailed:
-            throw DriveError.unsupportedServer
         }
 
         TeamDriveLocalStore.addCustomSpaceURI(
             inspected.spaceURI,
-            for: account.id,
+            for: accountDID,
             syncSpaceList: true,
             userDefaults: userDefaults
         )
@@ -714,7 +818,8 @@ final class TeamDrivesModel {
             drives.append(inspected)
         }
         drives.sort {
-            $0.driveName.localizedStandardCompare($1.driveName) == .orderedAscending
+            let order = $0.driveName.localizedStandardCompare($1.driveName)
+            return order == .orderedSame ? $0.spaceURI < $1.spaceURI : order == .orderedAscending
         }
         return inspected
     }
@@ -861,21 +966,50 @@ final class TeamDrivesModel {
             drives.append(inspected)
         }
         drives.sort {
-            $0.driveName.localizedStandardCompare($1.driveName) == .orderedAscending
+            let order = $0.driveName.localizedStandardCompare($1.driveName)
+            return order == .orderedSame ? $0.spaceURI < $1.spaceURI : order == .orderedAscending
         }
     }
 
-    /// Builds a `TeamDriveStorage` bound to the selected Space and scoped to the active account DID.
+    /// Returns a `TeamDriveStorage` bound to the selected Space and scoped to the active account DID,
+    /// reusing the shared `DriveLibrary` cache and isolated team replica when `library` is provided.
     func makeStorage(
         for drive: TeamDriveMetadata,
-        account: AccountStore.Account
+        account: AccountStore.Account,
+        library: DriveLibrary? = nil
     ) throws -> TeamDriveStorage {
-        let ref = try SpaceRef(uriString: drive.spaceURI)
+        if let library {
+            return try library.teamDrive(for: drive, account: account)
+        }
+        let ref = try SpaceRef(uriString: TeamDriveLocalStore.normalizedSpaceURI(drive.spaceURI))
         let calls = DriveV3ClientCalls(client: account.client, did: account.id)
         return try TeamDriveStorage(space: ref, groupDID: drive.groupDID, calls: calls)
     }
 
     // MARK: - Inspection
+
+    struct CandidateSpaceInput: Sendable {
+        let ref: SpaceRef
+        let group: DiscoveredAtmosphereGroup?
+        let driveLabel: String
+    }
+
+    nonisolated static func inspectCandidateSpaces(
+        _ candidates: [CandidateSpaceInput],
+        calls: any DriveV3Calls,
+        accountDID: String,
+        maxConcurrency: Int = discoveryMaxConcurrency
+    ) async -> [DiscoveredTeamDriveSpace] {
+        await mapConcurrently(candidates, maxConcurrency: maxConcurrency) { candidate in
+            await inspectTeamDriveSpace(
+                ref: candidate.ref,
+                group: candidate.group,
+                calls: calls,
+                accountDID: accountDID,
+                driveLabel: candidate.driveLabel
+            )
+        }
+    }
 
     func inspectTeamDriveSpace(
         ref: SpaceRef,
@@ -883,12 +1017,28 @@ final class TeamDrivesModel {
         calls: any DriveV3Calls,
         accountDID: String
     ) async -> DiscoveredTeamDriveSpace {
-        let fallbackName = group?.displayName ?? ref.spaceDID
         let driveLabel = TeamDriveLocalStore.resolvedDisplayName(
             for: ref,
             accountDID: accountDID,
             userDefaults: userDefaults
         )
+        return await Self.inspectTeamDriveSpace(
+            ref: ref,
+            group: group,
+            calls: calls,
+            accountDID: accountDID,
+            driveLabel: driveLabel
+        )
+    }
+
+    nonisolated static func inspectTeamDriveSpace(
+        ref: SpaceRef,
+        group: DiscoveredAtmosphereGroup?,
+        calls: any DriveV3Calls,
+        accountDID: String,
+        driveLabel: String
+    ) async -> DiscoveredTeamDriveSpace {
+        let fallbackName = group?.displayName ?? ref.spaceDID
         do {
             let found = try await calls.getSpace(.init(space: ref))
             guard found.space == ref else {
@@ -906,52 +1056,13 @@ final class TeamDrivesModel {
                 )
             }
             let summary = SpacePolicyHelper.summarizePolicy(found.policy)
-            switch summary {
-            case let .group(publicRead, unlisted, grants):
-                let hasEffectiveGrant = !grants.isEmpty
-                    && grants.contains(where: { $0.read || $0.write || !$0.permissions.isEmpty })
-                let status: TeamDriveInspectionStatus
-                if publicRead {
-                    status = .policyInvalid(reason: "Public read access is not allowed for Team Shared Drives.")
-                } else if !hasEffectiveGrant {
-                    status = .policyInvalid(reason: "Group policy has no active role grants.")
-                } else {
-                    status = .valid
-                }
-                let canWrite = status.isValid
-                    ? Self.effectiveCanWrite(
-                        accountDID: accountDID,
-                        spaceDID: ref.spaceDID,
-                        memberRoles: group?.roles ?? [],
-                        roleGrants: grants
-                    )
-                    : false
-                return DiscoveredTeamDriveSpace(
-                    ref: ref,
-                    groupDID: ref.spaceDID,
-                    groupHandle: group?.handle,
-                    groupDisplayName: fallbackName,
-                    driveName: driveLabel,
-                    roleGrants: grants,
-                    publicRead: publicRead,
-                    unlisted: unlisted,
-                    canWrite: canWrite,
-                    inspectionStatus: status
-                )
-            default:
-                return DiscoveredTeamDriveSpace(
-                    ref: ref,
-                    groupDID: ref.spaceDID,
-                    groupHandle: group?.handle,
-                    groupDisplayName: fallbackName,
-                    driveName: driveLabel,
-                    roleGrants: [],
-                    publicRead: false,
-                    unlisted: true,
-                    canWrite: false,
-                    inspectionStatus: .policyInvalid(reason: "Space is not governed by an Atmosphere Group policy (org.atgrp.policy).")
-                )
-            }
+            return makeDiscoveredSpace(
+                ref: ref,
+                group: group,
+                summary: summary,
+                accountDID: accountDID,
+                driveLabel: driveLabel
+            )
         } catch DriveError.wrongPolicy {
             return DiscoveredTeamDriveSpace(
                 ref: ref,
@@ -977,6 +1088,62 @@ final class TeamDrivesModel {
                 unlisted: true,
                 canWrite: false,
                 inspectionStatus: .fetchFailed(message: DriveBrowser.describe(error))
+            )
+        }
+    }
+
+    nonisolated static func makeDiscoveredSpace(
+        ref: SpaceRef,
+        group: DiscoveredAtmosphereGroup?,
+        summary: SpacePolicySummary,
+        accountDID: String,
+        driveLabel: String
+    ) -> DiscoveredTeamDriveSpace {
+        let fallbackName = group?.displayName ?? ref.spaceDID
+        switch summary {
+        case let .group(publicRead, unlisted, grants):
+            let hasEffectiveGrant = !grants.isEmpty
+                && grants.contains(where: { $0.read || $0.write || !$0.permissions.isEmpty })
+            let status: TeamDriveInspectionStatus
+            if publicRead {
+                status = .policyInvalid(reason: "Public read access is not allowed for Team Shared Drives.")
+            } else if !hasEffectiveGrant {
+                status = .policyInvalid(reason: "Group policy has no active role grants.")
+            } else {
+                status = .valid
+            }
+            let canWrite = status.isValid
+                ? effectiveCanWrite(
+                    accountDID: accountDID,
+                    spaceDID: ref.spaceDID,
+                    memberRoles: group?.roles ?? [],
+                    roleGrants: grants
+                )
+                : false
+            return DiscoveredTeamDriveSpace(
+                ref: ref,
+                groupDID: ref.spaceDID,
+                groupHandle: group?.handle,
+                groupDisplayName: fallbackName,
+                driveName: driveLabel,
+                roleGrants: grants,
+                publicRead: publicRead,
+                unlisted: unlisted,
+                canWrite: canWrite,
+                inspectionStatus: status
+            )
+        default:
+            return DiscoveredTeamDriveSpace(
+                ref: ref,
+                groupDID: ref.spaceDID,
+                groupHandle: group?.handle,
+                groupDisplayName: fallbackName,
+                driveName: driveLabel,
+                roleGrants: [],
+                publicRead: false,
+                unlisted: true,
+                canWrite: false,
+                inspectionStatus: .policyInvalid(reason: "Space is not governed by an Atmosphere Group policy (org.atgrp.policy).")
             )
         }
     }

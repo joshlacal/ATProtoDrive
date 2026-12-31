@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import Petrel
 
 /// The library owns storage and publishes invalidations. Navigation and selection
 /// stay in their own window. Sign-in is never required to recover to this Mac.
@@ -9,8 +10,14 @@ final class DriveLibrary {
     let backups: DriveBackupShelf
     private(set) var backupGeneration = 0
     private let offlineRoot: URL
+    private struct TeamDriveCacheKey: Hashable {
+        let accountID: String
+        let spaceURI: String
+    }
+
     @ObservationIgnored private var replicas: [String: DriveReplica] = [:]
     @ObservationIgnored private var cloudDrives: [String: (client: ObjectIdentifier, drive: any DriveCloudStorage)] = [:]
+    @ObservationIgnored private var teamDrives: [TeamDriveCacheKey: (client: ObjectIdentifier, storage: TeamDriveStorage)] = [:]
     private(set) var changes: [String: Int] = [:]
     /// When each account's server takes requests again, while something waits for it.
     private var waiting: [String: Date] = [:]
@@ -68,6 +75,51 @@ final class DriveLibrary {
 
     func keep(_ drive: any DriveCloudStorage, for account: AccountStore.Account) {
         cloudDrives[account.id] = (ObjectIdentifier(account.client), drive)
+    }
+
+    /// Returns a cached `TeamDriveStorage` for `spaceURI` if opened for this account and active client.
+    func openTeamDrive(for spaceURI: String, account: AccountStore.Account) -> TeamDriveStorage? {
+        let canonical = TeamDriveLocalStore.normalizedSpaceURI(spaceURI)
+        let key = TeamDriveCacheKey(accountID: account.id, spaceURI: canonical)
+        guard let open = teamDrives[key], open.client == ObjectIdentifier(account.client) else { return nil }
+        return open.storage
+    }
+
+    /// Returns a cached `TeamDriveStorage` wired to its isolated team replica (`DriveV3StateFile` and
+    /// `DriveV3Journal`), creating and caching one if none is open for the current client identity.
+    func teamDrive(for drive: TeamDriveMetadata, account: AccountStore.Account) throws -> TeamDriveStorage {
+        try teamDrive(for: drive.spaceURI, groupDID: drive.groupDID, account: account)
+    }
+
+    func teamDrive(
+        for spaceURI: String,
+        groupDID: String,
+        account: AccountStore.Account
+    ) throws -> TeamDriveStorage {
+        let canonical = TeamDriveLocalStore.normalizedSpaceURI(spaceURI)
+        if let open = openTeamDrive(for: canonical, account: account) {
+            return open
+        }
+        let ref = try SpaceRef(uriString: canonical)
+        let canonicalURI = ref.uriString()
+        if let open = openTeamDrive(for: canonicalURI, account: account) {
+            return open
+        }
+        let replica = replica(forTeamSpaceURI: canonicalURI)
+        let calls = DriveV3ClientCalls(client: account.client, did: account.id)
+        let storage = try TeamDriveStorage(
+            space: ref,
+            groupDID: groupDID,
+            calls: calls,
+            replica: replica
+        )
+        keepTeamDrive(storage, for: account)
+        return storage
+    }
+
+    func keepTeamDrive(_ storage: TeamDriveStorage, for account: AccountStore.Account) {
+        let key = TeamDriveCacheKey(accountID: account.id, spaceURI: storage.spaceURI)
+        teamDrives[key] = (ObjectIdentifier(account.client), storage)
     }
 
     private func findDrive(

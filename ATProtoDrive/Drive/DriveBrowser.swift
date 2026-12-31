@@ -1758,9 +1758,9 @@ final class DriveBrowser {
         cancelAllTransfers()
     }
 
-    static let genericFallbackDescription = "The operation could not be completed. Try again or check your local settings and connection."
+    nonisolated static let genericFallbackDescription = "The operation could not be completed. Try again or check your local settings and connection."
 
-    static func describe(_ error: any Error) -> String {
+    nonisolated static func describe(_ error: any Error) -> String {
         if let error = error as? DriveImportError { return "\(error.progress) \(describe(error.reason))" }
         if let error = error as? DriveError { return error.localizedDescription }
         if let error = error as? DriveKeychainError { return error.localizedDescription }

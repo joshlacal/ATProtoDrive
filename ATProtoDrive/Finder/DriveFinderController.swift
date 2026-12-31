@@ -960,9 +960,7 @@ final class DriveFinderController {
             if enabled {
                 let replica = library.replica(forTeamSpaceURI: drive.spaceURI)
                 if try await replica.snapshot() == nil {
-                    let ref = try SpaceRef(uriString: drive.spaceURI)
-                    let calls = DriveV3ClientCalls(client: account.client, did: account.id)
-                    let remote = try TeamDriveStorage(space: ref, groupDID: drive.groupDID, calls: calls, replica: replica)
+                    let remote = try library.teamDrive(for: drive, account: account)
                     try await DriveCrossProcessLock.withLock(at: DriveCrossProcessLock.remoteLockURL(forTeamSpaceURI: drive.spaceURI)) {
                         _ = try await replica.sync(
                             with: remote,
@@ -1520,9 +1518,7 @@ final class DriveFinderController {
             if let teamSyncOperation {
                 changed = try await teamSyncOperation(teamDrive, account, id, replica)
             } else {
-                let ref = try SpaceRef(uriString: teamDrive.spaceURI)
-                let calls = DriveV3ClientCalls(client: account.client, did: account.id)
-                let remote = try TeamDriveStorage(space: ref, groupDID: teamDrive.groupDID, calls: calls, replica: replica)
+                let remote = try library.teamDrive(for: teamDrive, account: account)
                 let stateStore = DriveDomainStateStore(domainID: id, root: configStore.root)
                 let domain = DriveDomainDescriptor.makeTeamDomain(
                     spaceURI: teamDrive.spaceURI,
