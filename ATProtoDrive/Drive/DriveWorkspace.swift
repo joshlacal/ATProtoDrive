@@ -331,6 +331,7 @@ struct DriveWorkspace: View {
                 if session.navigationGuard?.ownerID == model.windowID {
                     session.navigationGuard = nil
                 }
+                session.unregisterDriveBrowser(ownerID: model.windowID)
                 model.onOpenFolder = nil
                 model.onConfirmNavigate = nil
                 model.onSessionNavigation = nil
@@ -1577,6 +1578,7 @@ struct DriveWorkspace: View {
             guard let model else { return true }
             return model.requestSessionNavigation(transition)
         }
+        session.registerDriveBrowser(model)
     }
 
     func navigate(_ folder: UUID?, section: DriveSection = .files, selecting id: UUID? = nil) {

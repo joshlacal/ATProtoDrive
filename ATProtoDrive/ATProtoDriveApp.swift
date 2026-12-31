@@ -15,6 +15,7 @@ import SwiftUI
 @MainActor
 @Observable
 final class DriveAppCoordinator {
+    let lifecycle = AppLifecycleCoordinator()
     var selectedSettingsTab: DriveSettingsTab = .general
     var highlightedSettingsAccountDID: String?
     var pendingDeepLink: DriveDeepLinkRoute?
@@ -251,6 +252,13 @@ private struct BrowserSceneRoot: View {
             )
             #endif
         }
+        .background(
+            WindowLifecycleBridge(
+                session: session,
+                isDocumentEdited: session.hasUnsavedChanges,
+                coordinator: appCoordinator.lifecycle
+            )
+        )
         .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
         .onOpenURL { url in
             if let backup = DriveArchive.OpenFile(url) {
@@ -277,9 +285,13 @@ private struct BrowserSceneRoot: View {
             }
         }
         .onAppear {
+            appCoordinator.lifecycle.registerWindow(session: session)
             if let route = appCoordinator.consumePendingDeepLink() {
                 handleDeepLink(route, allowDeferUntilRestore: true)
             }
+        }
+        .onDisappear {
+            appCoordinator.lifecycle.unregisterWindow(id: session.windowID)
         }
         .onChange(of: appCoordinator.hasCompletedInitialRestore) { _, restored in
             guard restored else { return }
@@ -653,14 +665,30 @@ private struct BrowserSceneRoot: View {
     }
 }
 
+@MainActor
+final class ATProtoDriveAppDelegate: NSObject, NSApplicationDelegate {
+    static weak var sharedCoordinator: DriveAppCoordinator?
+    weak var coordinator: DriveAppCoordinator?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let activeCoordinator = coordinator ?? Self.sharedCoordinator else {
+            return .terminateNow
+        }
+        return activeCoordinator.lifecycle.handleApplicationShouldTerminate { shouldTerminate in
+            sender.reply(toApplicationShouldTerminate: shouldTerminate)
+        }
+    }
+}
+
 @main
 struct ATProtoDriveApp: App {
+    @NSApplicationDelegateAdaptor(ATProtoDriveAppDelegate.self) private var appDelegate
     @State private var accountStore = AccountStore()
     @State private var transferQueue: TransferQueue
     @State private var backupStore: BackupStore
     @State private var driveLibrary: DriveLibrary
     @State private var finderController: DriveFinderController
-    @State private var appCoordinator = DriveAppCoordinator()
+    @State private var appCoordinator: DriveAppCoordinator
     private let publicRepositoryService: any PublicRepositoryServing
     private let publicBlobService: any PublicBlobServing
     private let recentRepositoryStore: RecentRepositoryStore
@@ -715,8 +743,10 @@ struct ATProtoDriveApp: App {
         }
         #endif
 
+        let coordinator = DriveAppCoordinator()
+        let queue: TransferQueue
         if fixtureMode || isTesting {
-            _transferQueue = State(initialValue: TransferQueue.inMemory())
+            queue = TransferQueue.inMemory()
             let ephemeralBackupsDir = FileManager.default.temporaryDirectory
                 .appendingPathComponent("ATProtoDrive-EphemeralBackups-\(UUID().uuidString)", isDirectory: true)
             _backupStore = State(initialValue: BackupStore(rootDirectory: ephemeralBackupsDir))
@@ -733,12 +763,16 @@ struct ATProtoDriveApp: App {
             _finderController = State(initialValue: DriveFinderController(library: sampleLibrary, isDisabled: true))
         } else {
             DriveSharedContainer.migrateLegacyLibraryIfNeeded()
-            _transferQueue = State(initialValue: TransferQueue(restoreOnInit: false))
+            queue = TransferQueue(restoreOnInit: false)
             _backupStore = State(initialValue: BackupStore())
             let liveLibrary = DriveLibrary()
             _driveLibrary = State(initialValue: liveLibrary)
             _finderController = State(initialValue: DriveFinderController(library: liveLibrary, isDisabled: false))
         }
+        coordinator.lifecycle.attachTransferQueue(queue)
+        ATProtoDriveAppDelegate.sharedCoordinator = coordinator
+        _transferQueue = State(initialValue: queue)
+        _appCoordinator = State(initialValue: coordinator)
     }
 
     var body: some Scene {
@@ -756,6 +790,8 @@ struct ATProtoDriveApp: App {
             .environment(finderController)
             .environment(appCoordinator)
             .task {
+                appDelegate.coordinator = appCoordinator
+                appCoordinator.lifecycle.attachTransferQueue(transferQueue)
                 let isTesting = DriveSharedContainer.isTestingEnvironment()
                 if !isTesting {
                     Task.detached(priority: .utility) {

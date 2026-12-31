@@ -643,6 +643,7 @@ final class DriveBrowser {
         let affectedIDs: Set<UUID>
         let catalogWide: Bool
         let afterSuccess: (@MainActor () -> Void)?
+        let afterCompletion: (@MainActor (Bool) -> Void)?
         let operation: @MainActor () async -> Bool
     }
     private(set) var activeMutationLabel: String?
@@ -1433,9 +1434,13 @@ final class DriveBrowser {
         cancelPreview()
         mutationRunner?.cancel()
         mutationRunner = nil
+        let droppedMutations = (activeMutation.map { [$0] } ?? []) + pendingMutations
         pendingMutations.removeAll()
         activeMutation = nil
         activeMutationLabel = nil
+        for dropped in droppedMutations {
+            dropped.afterCompletion?(false)
+        }
         mutatingItemIDs = []
         hasCatalogWideMutation = false
         isSavingDocument = false
@@ -1543,9 +1548,13 @@ final class DriveBrowser {
         catalogWide: Bool = false,
         retainingResult: Bool = false,
         afterSuccess: (@MainActor () -> Void)? = nil,
+        afterCompletion: (@MainActor (Bool) -> Void)? = nil,
         operation: @escaping @MainActor () async throws -> Void
     ) {
-        guard !hasModalOperation else { return }
+        guard !hasModalOperation else {
+            afterCompletion?(false)
+            return
+        }
         if !retainingResult { dismissResult() }
         clearError(for: scope)
         notice = nil
@@ -1553,7 +1562,8 @@ final class DriveBrowser {
             label: label,
             affectedIDs: affectedIDs,
             catalogWide: catalogWide,
-            afterSuccess: afterSuccess
+            afterSuccess: afterSuccess,
+            afterCompletion: afterCompletion
         ) { [weak self] in
             guard let self else { return false }
             do {
@@ -1595,14 +1605,23 @@ final class DriveBrowser {
                 let succeeded = await next.operation()
                 self.activeMutation = nil
                 self.refreshMutationState()
-                if succeeded, !self.vaultLocked, let afterSuccess = next.afterSuccess {
+                let completedCleanly = succeeded && !self.vaultLocked
+                if completedCleanly, let afterSuccess = next.afterSuccess {
                     afterSuccess()
                 }
+                next.afterCompletion?(completedCleanly)
                 if self.syncAfterWrite && !self.isSyncing {
                     self.syncAfterWrite = false
                     if !self.catalogLevelOfflineConflict && !Task.isCancelled && !self.vaultLocked {
                         self.sync()
                     }
+                }
+            }
+            if !self.pendingMutations.isEmpty {
+                let remaining = self.pendingMutations
+                self.pendingMutations.removeAll()
+                for pending in remaining {
+                    pending.afterCompletion?(false)
                 }
             }
             self.activeMutation = nil
@@ -2727,8 +2746,17 @@ final class DriveBrowser {
         }
     }
 
-    func saveText(_ text: String, name: String, id: UUID?, afterSuccess: (@MainActor () -> Void)? = nil) {
-        guard !readOnly, !hasModalOperation else { return }
+    func saveText(
+        _ text: String,
+        name: String,
+        id: UUID?,
+        afterSuccess: (@MainActor () -> Void)? = nil,
+        afterCompletion: (@MainActor (Bool) -> Void)? = nil
+    ) {
+        guard !readOnly, !hasModalOperation else {
+            afterCompletion?(false)
+            return
+        }
         let folder: UUID?
         if let draft = stage?.draft {
             folder = draft.targetFolder
@@ -2738,7 +2766,13 @@ final class DriveBrowser {
         let target = storage
         let pending = id == nil ? (ResultKind.added, interaction) : nil
         isSavingDocument = true
-        enqueueMutation("Saving document", scope: .studio(saveFailure: id != nil), affectedIDs: id.map { [$0] } ?? [], afterSuccess: afterSuccess) {
+        enqueueMutation(
+            "Saving document",
+            scope: .studio(saveFailure: id != nil),
+            affectedIDs: id.map { [$0] } ?? [],
+            afterSuccess: afterSuccess,
+            afterCompletion: afterCompletion
+        ) {
             defer { self.isSavingDocument = false }
             let snapshot = self.catalog
             let change = try await DriveFiles.text(text, named: name, parent: folder, catalog: snapshot, storage: target, replacing: id)
@@ -2753,6 +2787,33 @@ final class DriveBrowser {
             }
             self.dialog = nil
         }
+    }
+
+    func saveActiveDocumentDraft() async -> Bool {
+        guard !readOnly,
+              !hasModalOperation,
+              case .document(let draft) = stage,
+              draft.canSave else {
+            return false
+        }
+        return await withCheckedContinuation { continuation in
+            var resumed = false
+            let finish: @MainActor (Bool) -> Void = { succeeded in
+                guard !resumed else { return }
+                resumed = true
+                continuation.resume(returning: succeeded)
+            }
+            saveText(draft.text, name: draft.filename, id: draft.item?.id, afterCompletion: finish)
+        }
+    }
+
+    func discardActiveDocumentDraft() {
+        pendingStageTransition = nil
+        pendingLockDiscardingPendingEdits = false
+        if case .document(let draft) = stage {
+            draft.revert()
+        }
+        closeStage()
     }
 
     func edit(_ item: DriveItem) {

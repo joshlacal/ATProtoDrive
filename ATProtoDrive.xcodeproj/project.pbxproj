@@ -64,6 +64,8 @@
 		B10000000000000000000022 /* ResourceReference.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000012 /* ResourceReference.swift */; };
 		B10000000000000000000023 /* BrowserModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000013 /* BrowserModels.swift */; };
 		B10000000000000000000024 /* BrowserSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000014 /* BrowserSession.swift */; };
+		F90000000000000000000011 /* AppLifecycleCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = F90000000000000000000001 /* AppLifecycleCoordinator.swift */; };
+		F90000000000000000000012 /* AppLifecycleCoordinatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F90000000000000000000002 /* AppLifecycleCoordinatorTests.swift */; };
 		B10000000000000000000025 /* RecentRepositoryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000015 /* RecentRepositoryStore.swift */; };
 		B10000000000000000000026 /* SearchQuery.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000016 /* SearchQuery.swift */; };
 		B10000000000000000000027 /* MainWindowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000017 /* MainWindowView.swift */; };
@@ -456,6 +458,8 @@
 		B10000000000000000000012 /* ResourceReference.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResourceReference.swift; sourceTree = "<group>"; };
 		B10000000000000000000013 /* BrowserModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserModels.swift; sourceTree = "<group>"; };
 		B10000000000000000000014 /* BrowserSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserSession.swift; sourceTree = "<group>"; };
+		F90000000000000000000001 /* AppLifecycleCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppLifecycleCoordinator.swift; sourceTree = "<group>"; };
+		F90000000000000000000002 /* AppLifecycleCoordinatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppLifecycleCoordinatorTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000015 /* RecentRepositoryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecentRepositoryStore.swift; sourceTree = "<group>"; };
 		B10000000000000000000016 /* SearchQuery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchQuery.swift; sourceTree = "<group>"; };
 		B10000000000000000000017 /* MainWindowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainWindowView.swift; sourceTree = "<group>"; };
@@ -830,6 +834,7 @@
 				7AD9180ED7EE7FE7D8974480 /* DriveExperienceTests.swift */,
 				A1B2C3D4E5F60718293A4B09 /* DriveStudioTests.swift */,
 				F70000000000000000000003 /* RecordStudioTests.swift */,
+				F90000000000000000000002 /* AppLifecycleCoordinatorTests.swift */,
 				270477D52BF949818C9FA2FF /* DriveTextChangesTests.swift */,
 				9D8B0C36D20E4FFE4D1D48DC /* DriveSpaceTests.swift */,
 				4B6480DAFBF0E973F87FCC87 /* DriveLibraryTests.swift */,
@@ -904,6 +909,7 @@
 			children = (
 				B10000000000000000000013 /* BrowserModels.swift */,
 				B10000000000000000000014 /* BrowserSession.swift */,
+				F90000000000000000000001 /* AppLifecycleCoordinator.swift */,
 				B10000000000000000000015 /* RecentRepositoryStore.swift */,
 				B10000000000000000000016 /* SearchQuery.swift */,
 				B10000000000000000000017 /* MainWindowView.swift */,
@@ -1489,6 +1495,7 @@
 				B10000000000000000000022 /* ResourceReference.swift in Sources */,
 				B10000000000000000000023 /* BrowserModels.swift in Sources */,
 				B10000000000000000000024 /* BrowserSession.swift in Sources */,
+				F90000000000000000000011 /* AppLifecycleCoordinator.swift in Sources */,
 				B10000000000000000000025 /* RecentRepositoryStore.swift in Sources */,
 				B10000000000000000000026 /* SearchQuery.swift in Sources */,
 				B10000000000000000000027 /* MainWindowView.swift in Sources */,
@@ -1579,6 +1586,7 @@
 				0133D956587B270E462C01C0 /* DriveExperienceTests.swift in Sources */,
 				A1B2C3D4E5F60718293A4B0A /* DriveStudioTests.swift in Sources */,
 				F70000000000000000000013 /* RecordStudioTests.swift in Sources */,
+				F90000000000000000000012 /* AppLifecycleCoordinatorTests.swift in Sources */,
 				33767092C0C34D35A0784280 /* DriveTextChangesTests.swift in Sources */,
 				43D577DC07BD4A20BD37DA26 /* DriveSpaceTests.swift in Sources */,
 				B358F207CE7C1253311DB496 /* DriveLibraryTests.swift in Sources */,

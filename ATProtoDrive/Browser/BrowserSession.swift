@@ -121,6 +121,7 @@ struct DriveSidebarDropTarget {
 @MainActor
 @Observable
 public final class BrowserSession {
+    public let windowID = UUID()
     public var selectedSource: BrowserSource?
     public var path: BrowserPath?
     public var recoverySection: BrowserRecoverySection
@@ -130,8 +131,81 @@ public final class BrowserSession {
     public private(set) var selectedReferences: [String: ResourceReference]
     public var inspectedSpaceRecord: SpaceRecordInspection?
     public var pendingStudioRecord: RecordLocator?
-    @ObservationIgnored public private(set) weak var activeStudioSession: RecordStudioSession?
-    @ObservationIgnored private var onCloseActiveStudio: (@MainActor () -> Void)?
+
+    @MainActor
+    public struct DirtyEditorDescriptor {
+        public enum Kind: Equatable, Sendable {
+            case driveDocument
+            case recordDocument
+        }
+
+        public let kind: Kind
+        public let displayName: String
+        public let canSave: Bool
+        public let save: @MainActor () async -> Bool
+        public let discard: @MainActor () -> Void
+    }
+
+    @MainActor
+    private struct RecordStudioHandle {
+        weak var studio: RecordStudioSession?
+        let onClose: @MainActor () -> Void
+    }
+
+    @MainActor
+    private struct DriveEditorHandle {
+        let ownerID: UUID
+        weak var browser: DriveBrowser?
+    }
+
+    private var recordStudioHandle: RecordStudioHandle?
+    private var driveEditorHandle: DriveEditorHandle?
+
+    public var activeStudioSession: RecordStudioSession? {
+        recordStudioHandle?.studio
+    }
+
+    /// Unified observable dirty-editor state across both `DriveDocumentStudio` and
+    /// `RecordDocumentStudio` for window-level lifecycle chrome and close/quit guards.
+    public var activeDirtyEditor: DirtyEditorDescriptor? {
+        if let browser = driveEditorHandle?.browser,
+           browser.stage?.isDirty == true,
+           let draft = browser.stage?.draft {
+            return DirtyEditorDescriptor(
+                kind: .driveDocument,
+                displayName: draft.filename,
+                canSave: draft.canSave && !browser.readOnly && !browser.hasModalOperation && !browser.isSavingDocument,
+                save: { [weak browser] in
+                    guard let browser else { return false }
+                    return await browser.saveActiveDocumentDraft()
+                },
+                discard: { [weak browser] in
+                    browser?.discardActiveDocumentDraft()
+                }
+            )
+        }
+        if let studio = recordStudioHandle?.studio, studio.isDirty {
+            return DirtyEditorDescriptor(
+                kind: .recordDocument,
+                displayName: studio.displayTitle,
+                canSave: studio.canSave && studio.saveHandler != nil,
+                save: { [weak studio] in
+                    guard let studio, let saveHandler = studio.saveHandler else { return false }
+                    return await saveHandler()
+                },
+                discard: { [weak self, weak studio] in
+                    studio?.revertDraft()
+                    self?.closeActiveStudio()
+                }
+            )
+        }
+        return nil
+    }
+
+    public var hasUnsavedChanges: Bool {
+        activeDirtyEditor != nil
+    }
+
     public var history: [BrowserPath]
     public private(set) var historyIndex: Int?
     public var openedPublicRepositories: [OpenedRepositorySummary]
@@ -557,24 +631,30 @@ public final class BrowserSession {
         return migration.source
     }
 
+    func registerDriveBrowser(_ browser: DriveBrowser) {
+        driveEditorHandle = DriveEditorHandle(ownerID: browser.windowID, browser: browser)
+    }
+
+    func unregisterDriveBrowser(ownerID: UUID) {
+        guard driveEditorHandle?.ownerID == ownerID else { return }
+        driveEditorHandle = nil
+    }
+
     public func registerActiveStudio(
         _ studioSession: RecordStudioSession,
         onClose: @escaping @MainActor () -> Void
     ) {
-        activeStudioSession = studioSession
-        onCloseActiveStudio = onClose
+        recordStudioHandle = RecordStudioHandle(studio: studioSession, onClose: onClose)
     }
 
     public func unregisterActiveStudio(_ studioSession: RecordStudioSession) {
-        guard activeStudioSession === studioSession else { return }
-        activeStudioSession = nil
-        onCloseActiveStudio = nil
+        guard recordStudioHandle?.studio === studioSession else { return }
+        recordStudioHandle = nil
     }
 
     public func closeActiveStudio() {
-        let close = onCloseActiveStudio
-        activeStudioSession = nil
-        onCloseActiveStudio = nil
+        let close = recordStudioHandle?.onClose
+        recordStudioHandle = nil
         close?()
     }
 
