@@ -541,6 +541,7 @@ private struct DrivePersonalView: View {
     private struct Attempt: Equatable {
         var number = 0
         var refresh: Int
+        var restart: Int
     }
 
     let account: AccountStore.Account
@@ -548,15 +549,19 @@ private struct DrivePersonalView: View {
     let refreshToken: Int
     let library: DriveLibrary
     let queue: TransferQueue
-    @State private var storage: (any DriveCloudStorage)?
+    @State private var found: (restart: Int, storage: any DriveCloudStorage)?
     @State private var problem: String?
     @State private var retries = 0
+
+    private var restart: Int { library.restarts(account.id) }
+    private var storage: (any DriveCloudStorage)? { found.flatMap { $0.restart == restart ? $0.storage : nil } }
 
     var body: some View {
         Group {
             if let storage = storage ?? library.openDrive(for: account) {
                 DriveWorkspace(session: session, refreshToken: refreshToken, storage: storage, library: library,
                                queue: queue, account: account)
+                    .id(restart)
             } else if let problem {
                 DriveUnavailableView(
                     title: "Cannot Open My Drive",
@@ -569,11 +574,12 @@ private struct DrivePersonalView: View {
                 ProgressView("Opening My Drive…").frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .task(id: Attempt(number: retries, refresh: refreshToken)) {
+        .task(id: Attempt(number: retries, refresh: refreshToken, restart: restart)) {
             guard storage == nil else { return }
             problem = nil
             do {
-                storage = try await library.cloudDrive(for: account)
+                let drive = try await library.cloudDrive(for: account)
+                found = (restart, drive)
             } catch is CancellationError {
             } catch { problem = DriveBrowser.describe(error) }
         }

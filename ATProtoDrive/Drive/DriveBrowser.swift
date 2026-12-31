@@ -1548,6 +1548,44 @@ final class DriveBrowser {
             self.setupRequired = false
             self.vaultLocked = false
             self.isEncrypted = true
+            // Finder may still show a drive that was locked before starting over.
+            self.onVaultUnlocked?(account.id)
+        }
+    }
+
+    var canStartOver: Bool { vaultLocked && teamDrive == nil && !readOnly && account != nil && cloud != nil }
+
+    /// Permanently deletes the account's locked My Drive, so that setup can make an empty one.
+    func startOver(_ operation: DriveStartOver? = nil) async -> Bool {
+        guard canStartOver, !hasModalOperation, let account, let cloud else { return false }
+        cancelAllTransfers()
+        modalBusy = "Deleting My Drive"
+        clearError(for: .workspace)
+        defer { modalBusy = nil }
+        let owner = account.id, replica = replica, syncStateRoot = syncStateRoot
+        do {
+            let operation = try operation ?? .live(account: account)
+            let lock = DriveCrossProcessLock.remoteLockURL(forAccountDID: owner, locksRoot: locksRoot)
+            try await DriveCrossProcessLock.withLock(at: lock, timeout: .seconds(15)) {
+                let delete: @Sendable () async throws -> Void = {
+                    try await operation.run()
+                    try await cloud.lockLocally()
+                }
+                if let replica {
+                    try await replica.purgePermanently(discardingPendingEdits: true, waitForLock: .seconds(10), beforeRemove: delete)
+                } else {
+                    try await delete()
+                }
+                let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+                try? await DriveDomainStateStore(domainID: domainID, root: syncStateRoot).clear()
+            }
+            handleVaultLocked()
+            await onVaultLocked?(owner)
+            library.startedOver(owner)
+            return true
+        } catch {
+            recordError(Self.describe(error), in: .workspace)
+            return false
         }
     }
 

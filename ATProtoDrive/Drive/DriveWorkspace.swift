@@ -167,6 +167,8 @@ struct DriveWorkspace: View {
     @State var onboardingFinderMountAttempted = false
     @State private var unlockCode = LabyrinthRecoveryCode()
     @State private var unlockValidationMessage: String?
+    @State private var confirmsStartOver = false
+    @State private var startOverProblem: String?
     @State private var stageRailWidth: CGFloat = 256
     @State private var stageExpanded = false
 
@@ -968,6 +970,14 @@ struct DriveWorkspace: View {
                             .buttonStyle(.plain)
                             .font(.callout)
                             .foregroundStyle(.secondary)
+                            if model.canStartOver {
+                                Button("Lost your recovery code? Start Over…") {
+                                    startOverProblem = nil
+                                    confirmsStartOver = true
+                                }
+                                    .buttonStyle(.link)
+                                    .font(.callout)
+                            }
                         }
                     }
                 }
@@ -979,6 +989,20 @@ struct DriveWorkspace: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
+        .sheet(isPresented: $confirmsStartOver) {
+            DriveStartOverSheet(
+                handle: model.account.map { $0.handle.isEmpty ? $0.id : $0.handle } ?? "",
+                busy: model.hasModalOperation,
+                problem: startOverProblem,
+                cancel: { confirmsStartOver = false },
+                confirm: {
+                    startOverProblem = nil
+                    Task {
+                        if await model.startOver() { confirmsStartOver = false } else { startOverProblem = model.workspaceProblem }
+                    }
+                }
+            )
+        }
         .onDisappear { clearTransientVaultBuffers() }
     }
 

@@ -34,6 +34,16 @@ struct DriveSpaces: Sendable {
         try await creation.create(drive, recoveryCode: recoveryCode)
     }
 
+    /// Only for `DriveStartOver`, after the owner has confirmed.
+    func deletePersonal(_ ref: SpaceRef) async throws {
+        guard ref.spaceDID == account.id, ref.spaceType == SpaceDriveStorage.personalType else { throw DriveError.readOnly }
+        try await checkAccount()
+        let status = try await account.client.com.atproto.space.deleteSpace(input: .init(space: ref))
+        guard (200...299).contains(status) else {
+            throw ATProtoXRPCError(error: "DeleteSpaceFailed", message: "Failed with HTTP \(status)", statusCode: status)
+        }
+    }
+
     func openShare(_ address: String) throws -> SpaceDriveStorage {
         let ref = try SpaceRef(uriString: address.trimmingCharacters(in: .whitespacesAndNewlines))
         guard ref.spaceType == SpaceDriveStorage.shareType else { throw DriveError.wrongPolicy }
