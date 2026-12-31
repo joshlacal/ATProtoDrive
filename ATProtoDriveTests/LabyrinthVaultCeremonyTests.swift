@@ -349,6 +349,54 @@ struct LabyrinthVaultCeremonyTests {
         #expect(finalParentMode == initialParentMode)
     }
 
+    /// A save panel lets the sandboxed app write the picked file and nothing beside it.
+    /// A folder that refuses new entries stands in for that here.
+    @Test func writeCardTouchesOnlyThePickedFile() throws {
+        let original = try #require(LabyrinthRecoveryCode.parse(Self.sampleSpaceGroupedCode))
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory
+            .appendingPathComponent("ATProtoDriveRecoveryCardPicked-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            try? fm.removeItem(at: dir)
+        }
+        let cardURL = dir.appendingPathComponent("card.txt", isDirectory: false)
+        // Longer than a card, so leftovers of the replaced file would show.
+        try Data(repeating: 0x78, count: 20_000).write(to: cardURL)
+        try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
+
+        try LabyrinthRecoveryCardExporter.writeCard(code: original, accountHandle: "alice.bsky.social", to: cardURL)
+
+        let contents = try String(contentsOf: cardURL, encoding: .utf8)
+        #expect(!contents.contains("xxxx"))
+        #expect(LabyrinthRecoveryCode.extract(fromFileContents: contents) == original)
+        #expect(try fm.attributesOfItem(atPath: cardURL.path)[.posixPermissions] as? Int == 0o600)
+        #expect(try fm.contentsOfDirectory(atPath: dir.path) == ["card.txt"])
+
+        #expect(throws: (any Error).self) {
+            try LabyrinthRecoveryCardExporter.writeCard(code: original, to: dir.appendingPathComponent("refused.txt"))
+        }
+    }
+
+    @Test func recoveryCardSaysWhenOnlyRecordingItIsLeft() throws {
+        let code = try #require(LabyrinthRecoveryCode.parse(Self.sampleSpaceGroupedCode))
+        let challenge = try #require(LabyrinthRecoveryVerificationChallenge(code: code))
+        func card(second: String, recorded: Bool) -> LabyrinthRecoveryCardView {
+            LabyrinthRecoveryCardView(
+                code: code,
+                challenge: challenge,
+                firstAnswer: .constant(challenge.expectedFirst),
+                secondAnswer: .constant(second),
+                hasRecordedCard: .constant(recorded)
+            )
+        }
+        #expect(card(second: challenge.expectedSecond, recorded: false).needsRecordedCard)
+        #expect(!card(second: "", recorded: false).needsRecordedCard)
+        #expect(!card(second: challenge.expectedSecond, recorded: true).needsRecordedCard)
+        #expect(card(second: challenge.expectedSecond, recorded: true).isReady)
+    }
+
     @Test func copyRecoveryCodeUsesTransientClipboardAndAutoClearDelay() throws {
         final class ScheduledBox: @unchecked Sendable {
             let lock = NSLock()

@@ -532,13 +532,18 @@ enum LabyrinthRecoveryFileImporter {
 /// Exports or prints a formatted plain-text Labyrinth recovery card on macOS.
 @MainActor
 enum LabyrinthRecoveryCardExporter {
-    @discardableResult
+    enum SaveOutcome: Equatable {
+        case saved
+        case cancelled
+        case failed(String)
+    }
+
     static func saveCard(
         code: LabyrinthRecoveryCode,
         accountHandle: String? = nil,
         spaceURI: String? = nil,
         archiveFilename: String? = nil
-    ) -> Bool {
+    ) -> SaveOutcome {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.plainText]
         panel.canCreateDirectories = true
@@ -549,7 +554,7 @@ enum LabyrinthRecoveryCardExporter {
             ? "Save this recovery card somewhere separate from your .atdlock backup file."
             : "Save your Labyrinth recovery card somewhere separate from this Mac."
         guard panel.runModal() == .OK, let url = panel.url else {
-            return false
+            return .cancelled
         }
         do {
             try writeCard(
@@ -559,10 +564,14 @@ enum LabyrinthRecoveryCardExporter {
                 archiveFilename: archiveFilename,
                 to: url
             )
-            return true
+            return .saved
         } catch {
-            return false
+            return .failed(saveFailureMessage(for: error))
         }
+    }
+
+    nonisolated static func saveFailureMessage(for error: any Error) -> String {
+        "The recovery card wasn’t saved. Copy the code or try another folder. (\(error.localizedDescription))"
     }
 
     nonisolated static func writeCard(
@@ -578,11 +587,7 @@ enum LabyrinthRecoveryCardExporter {
             spaceURI: spaceURI,
             archiveFilename: archiveFilename
         )
-        try PrivateFileStorage.writePrivateFile(
-            Data(text.utf8),
-            to: url,
-            hardenDirectory: false
-        )
+        try PrivateFileStorage.writeUserSelectedPrivateFile(Data(text.utf8), to: url)
     }
 
     nonisolated static func defaultFilename(
@@ -658,6 +663,7 @@ struct LabyrinthRevealedCodeCard: View {
 
     @State private var copyFeedback = DriveCodeCopyFeedback()
     @State private var statusMessage: String?
+    @State private var saveProblem: String?
 
     private var parsedCode: LabyrinthRecoveryCode? {
         LabyrinthRecoveryCode.parse(rawCode)
@@ -736,13 +742,20 @@ struct LabyrinthRevealedCodeCard: View {
 
                 if let parsedCode, !compact {
                     Button("Save Card…", systemImage: "square.and.arrow.down") {
-                        if LabyrinthRecoveryCardExporter.saveCard(
+                        switch LabyrinthRecoveryCardExporter.saveCard(
                             code: parsedCode,
                             accountHandle: accountHandle,
                             spaceURI: spaceURI
                         ) {
+                        case .saved:
+                            saveProblem = nil
                             statusMessage = "Recovery card saved with private permissions."
                             onCopied?()
+                        case .cancelled:
+                            break
+                        case .failed(let message):
+                            statusMessage = nil
+                            saveProblem = message
                         }
                     }
 
@@ -768,6 +781,10 @@ struct LabyrinthRevealedCodeCard: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+
+            if let saveProblem {
+                LabyrinthCardSaveProblem(message: saveProblem)
+            }
 
             if let statusMessage {
                 HStack(spacing: 5) {
@@ -796,6 +813,18 @@ struct LabyrinthRevealedCodeCard: View {
     }
 }
 
+private struct LabyrinthCardSaveProblem: View {
+    let message: String
+
+    var body: some View {
+        Label(message, systemImage: "exclamationmark.triangle.fill")
+            .font(.caption)
+            .foregroundStyle(DriveTheme.destructiveRed)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+    }
+}
+
 /// Tactile recessed recovery card used during My Drive Labyrinth setup,
 /// plaintext-to-Labyrinth upgrades, key rotation, and `.atdlock` backup creation,
 /// pairing Copy / Save / Print actions with a compact two-segment verification step.
@@ -812,12 +841,18 @@ struct LabyrinthRecoveryCardView: View {
 
     @State private var copyFeedback = DriveCodeCopyFeedback()
     @State private var savedConfirmation: String?
+    @State private var saveProblem: String?
     @FocusState private var focusedChallengeField: Int?
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
 
     var isReady: Bool {
         hasRecordedCard && challenge.isSatisfied(first: firstAnswer, second: secondAnswer)
+    }
+
+    /// Both groups match, so recording the card is the only step left.
+    var needsRecordedCard: Bool {
+        !hasRecordedCard && challenge.isSatisfied(first: firstAnswer, second: secondAnswer)
     }
 
     var body: some View {
@@ -879,17 +914,24 @@ struct LabyrinthRecoveryCardView: View {
                     }
 
                     Button("Save Card…", systemImage: "square.and.arrow.down") {
-                        if LabyrinthRecoveryCardExporter.saveCard(
+                        switch LabyrinthRecoveryCardExporter.saveCard(
                             code: code,
                             accountHandle: accountHandle,
                             spaceURI: spaceURI,
                             archiveFilename: archiveFilename
                         ) {
+                        case .saved:
                             hasRecordedCard = true
+                            saveProblem = nil
                             savedConfirmation = "Recovery card saved with private permissions."
                             if firstAnswer.isEmpty {
                                 focusedChallengeField = 0
                             }
+                        case .cancelled:
+                            break
+                        case .failed(let message):
+                            savedConfirmation = nil
+                            saveProblem = message
                         }
                     }
 
@@ -913,6 +955,10 @@ struct LabyrinthRecoveryCardView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(disabled)
+
+                if let saveProblem {
+                    LabyrinthCardSaveProblem(message: saveProblem)
+                }
 
                 if let savedConfirmation {
                     HStack(spacing: 5) {
@@ -968,6 +1014,13 @@ struct LabyrinthRecoveryCardView: View {
                         text: $secondAnswer,
                         matches: challenge.matchesSecond(secondAnswer)
                     )
+                }
+
+                if needsRecordedCard {
+                    Label("Now copy, save or print your recovery card to continue.", systemImage: "arrow.up.circle.fill")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(Color.accentColor)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }

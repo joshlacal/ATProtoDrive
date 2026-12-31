@@ -225,6 +225,27 @@ public enum PrivateFileStorage {
             throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
         }
     }
+
+    /// Writes a private file at a place the user picked in a save panel.
+    ///
+    /// The sandbox lets the app write only the picked file, not its neighbours, so
+    /// this can't stage a temporary file beside it as `writePrivateFile` does.
+    public static func writeUserSelectedPrivateFile(_ data: Data, to destination: URL) throws {
+        func failure() -> POSIXError { POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        // An existing file keeps its contents until the new bytes are written over them.
+        let descriptor = open(destination.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK, mode_t(filePermissions))
+        guard descriptor >= 0 else { throw failure() }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        guard fchmod(descriptor, mode_t(filePermissions)) == 0 else { throw failure() }
+        try handle.write(contentsOf: data)
+        try handle.truncate(atOffset: UInt64(data.count))
+        try handle.synchronize()
+        try handle.seek(toOffset: 0)
+        guard try handle.readToEnd() ?? Data() == data else { throw CocoaError(.fileWriteUnknown) }
+        try handle.close()
+        // The file is safely written by now, so a volume that can't store this mark isn't a failure.
+        try? excludeFromBackup(destination)
+    }
 }
 
 /// POSIX file metadata fingerprint used to validate in-memory caches across processes.
