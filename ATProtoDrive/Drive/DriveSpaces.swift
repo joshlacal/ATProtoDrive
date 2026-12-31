@@ -557,6 +557,33 @@ public enum DriveShareLink: Sendable {
         }
         return ref
     }
+
+    /// Accepts either a read-only shared copy (`blue.catbird.drive.share`) or a Mode 1 encrypted
+    /// shared folder (`blue.catbird.drive.folder`) as a deep link or Space URI.
+    public static func parseSharedSpace(_ input: String) -> SpaceRef? {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let shareRef = parseAddressOrLink(trimmed) {
+            return shareRef
+        }
+        if let url = URL(string: trimmed),
+           let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let urlScheme = components.scheme,
+           DriveDeepLinkRoute.isSupportedScheme(urlScheme),
+           let rawURI = components.queryItems?.first(where: { $0.name == uriQueryName })?.value {
+            let normalized = LegacySpaceURI.normalized(rawURI.trimmingCharacters(in: .whitespacesAndNewlines))
+            if let ref = try? SpaceRef(uriString: normalized),
+               ref.spaceType == DriveSharedFolder.spaceType || ref.spaceType == SpaceDriveStorage.shareType {
+                return ref
+            }
+        }
+        guard let ref = try? SpaceRef(uriString: LegacySpaceURI.normalized(trimmed)),
+              ref.spaceType == DriveSharedFolder.spaceType || ref.spaceType == SpaceDriveStorage.shareType
+        else {
+            return nil
+        }
+        return ref
+    }
 }
 
 // MARK: - DID -> Handle Resolution

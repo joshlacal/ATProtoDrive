@@ -1579,3 +1579,557 @@ struct DriveShareManagementTests {
         #expect(applied == "carol.test, alice.test, ")
     }
 }
+
+@Suite("Mounted Shared Folder Overlay Tests")
+struct MountedSharedFolderOverlayTests {
+    private actor OverlaySharedHost: DriveSharedSpaceHost {
+        var ownerDID: String
+        var personalHosts: [String: DriveV3FakeHost] = [:]
+        var sharingKeys: [String: ATProtocolUnknown] = [:]
+        var records: [String: [String: [DriveV3Kind: [String: ATProtocolUnknown]]]] = [:]
+        var blobs: [String: Data] = [:]
+        var uploadedBlobCount = 0
+        var failingSpaces: Set<String> = []
+
+        init(ownerDID: String, personalHosts: [String: DriveV3FakeHost] = [:]) {
+            self.ownerDID = ownerDID
+            self.personalHosts = personalHosts
+        }
+
+        func setFailing(_ spaceURI: String, failing: Bool) {
+            if failing {
+                failingSpaces.insert(spaceURI)
+            } else {
+                failingSpaces.remove(spaceURI)
+            }
+        }
+
+        func seedBlob(_ data: Data) -> Blob {
+            let cid = CID.fromBlob(data)
+            blobs[cid.string] = data
+            return Blob(ref: ATProtoLink(cid: cid), mimeType: "application/octet-stream", size: data.count)
+        }
+
+        func publishSharingKey(_ record: ATProtocolUnknown, for did: String) async throws {
+            sharingKeys[did] = record
+        }
+
+        func fetchSharingKey(for did: String) async throws -> ATProtocolUnknown? {
+            sharingKeys[did]
+        }
+
+        func createFolderSpace(skey: String) async throws -> SpaceRef {
+            try SpaceRef(uriString: "at:space/\(ownerDID)/\(DriveSharedFolder.spaceType)/\(skey)")
+        }
+
+        func putMembers(_ members: [(did: String, read: Bool, write: Bool)], in space: SpaceRef) async throws {}
+
+        func removeMembers(_ dids: [String], from space: SpaceRef) async throws {}
+
+        func listWriters(in space: SpaceRef) async throws -> [String: String] {
+            if failingSpaces.contains(space.uriString()) { throw DriveError.offline }
+            let repos = records[space.uriString()] ?? [:]
+            return Dictionary(uniqueKeysWithValues: repos.keys.map { ($0, "rev-1") })
+        }
+
+        func listRecords(in space: SpaceRef, repo: String, kind: DriveV3Kind) async throws -> [DriveV3Listed] {
+            if failingSpaces.contains(space.uriString()) { throw DriveError.offline }
+            let entries = records[space.uriString()]?[repo]?[kind] ?? [:]
+            return entries.sorted { $0.key < $1.key }.map { DriveV3Listed(key: $0.key, record: $0.value) }
+        }
+
+        func applyWrites(_ writes: [DriveV3Write], in space: SpaceRef, repo: String) async throws {
+            let uri = space.uriString()
+            if failingSpaces.contains(uri) { throw DriveError.offline }
+            for write in writes {
+                switch write {
+                case .create(let kind, let key, let record), .update(let kind, let key, let record):
+                    records[uri, default: [:]][repo, default: [:]][kind, default: [:]][key] = record
+                case .delete(let kind, let key):
+                    records[uri]?[repo]?[kind]?[key] = nil
+                }
+            }
+        }
+
+        func downloadBlob(cid: String, in space: SpaceRef, repo: String) async throws -> Data {
+            if failingSpaces.contains(space.uriString()) { throw DriveError.offline }
+            if let bytes = blobs[cid] { return bytes }
+            if let personalHost = personalHosts[repo], let bytes = await personalHost.blobs[cid] {
+                return bytes
+            }
+            throw DriveError.invalidBlock
+        }
+
+        func uploadBlob(_ bytes: Data) async throws -> Blob {
+            uploadedBlobCount += 1
+            let cid = CID.fromBlob(bytes)
+            blobs[cid.string] = bytes
+            return Blob(ref: ATProtoLink(cid: cid), mimeType: "application/octet-stream", size: bytes.count)
+        }
+    }
+
+    private func makeStorage(
+        host: DriveV3FakeHost,
+        root: URL,
+        space: String = DriveV3Mac.space,
+        code: String,
+        coordinator: DriveSharedFolderCoordinator? = nil
+    ) throws -> DriveV3Storage {
+        let vaults = InMemoryDriveVaultKeyStore()
+        try vaults.setRecoveryCode(code, for: space)
+        let marks = InMemoryDriveV3MarkStore()
+        let store = DriveV3Store(space: space, host: host, vaultStore: vaults, marks: marks)
+        let dir = root.appending(path: "Desk-\(UUID().uuidString)")
+        return DriveV3Storage(
+            store: store,
+            vaultStore: vaults,
+            journal: DriveV3Journal(file: dir.appending(path: "journal.json")),
+            known: DriveV3StateFile(url: dir.appending(path: "state.json"), space: space),
+            sharedCoordinator: coordinator
+        )
+    }
+
+    @Test("DriveV3Storage persists sharedMount on commit and sealed TOFU DrivePinStore across restarts")
+    func sharedMountAndPinStorePersistAcrossRestart() async throws {
+        let files = try DriveTestDirectory()
+        defer { files.cleanUp() }
+        let host = DriveV3FakeHost()
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let storage1 = try makeStorage(host: host, root: files.root, code: code)
+        let initial = try await storage1.create(recoveryCode: code)
+
+        // Commit a .shared folder with DriveSharedMount directly via save(_:replacing:)
+        let mount = DriveSharedMount(
+            spaceURI: "at:space/did:plc:alice/\(DriveSharedFolder.spaceType)/design-docs",
+            ownerDID: "did:plc:alice",
+            latestKeyVersion: 2,
+            role: .edit,
+            memberCount: 3,
+            isEncrypted: true
+        )
+        let folderID = UUID()
+        var draft = initial
+        draft.items[folderID] = DriveItem(
+            id: folderID,
+            parent: nil,
+            name: "Design Docs",
+            kind: .shared,
+            date: Date(),
+            versions: [],
+            sharedMount: mount
+        )
+        _ = try await storage1.save(draft, replacing: initial)
+
+        // Persist a sealed TOFU pin in the personal v3 Space
+        let keys = try await storage1.store.keys()
+        let bobIdentity = try DriveV3Keys.generate(space: "at:space/did:plc:bob/blue.catbird.drive.library/main").sharingIdentity()
+        var pinStore = try await storage1.loadPinStore()
+        let (_, sealedPin) = try pinStore.evaluate(did: "did:plc:bob", observedKey: bobIdentity.publicKey, keys: keys)
+        let requiredPin = try #require(sealedPin)
+        try await storage1.savePin(requiredPin, updating: pinStore)
+
+        // Fresh storage instance (simulating app restart with empty memory)
+        let storage2 = try makeStorage(host: host, root: files.root, code: code)
+        let reloaded = try await storage2.load()
+        let reloadedFolder = try #require(reloaded.items[folderID])
+        #expect(reloadedFolder.kind == .shared)
+        #expect(reloadedFolder.sharedMount == mount)
+
+        let reloadedPins = try await storage2.loadPinStore()
+        #expect(reloadedPins.pins["did:plc:bob"]?.publicKey == bobIdentity.publicKey)
+    }
+
+    @Test("Sharing an existing folder moves its subtree with zero blob re-uploads and syncs bidirectionally via coordinator")
+    func shareExistingFolderMovesSubtreeAndSyncsBidirectionally() async throws {
+        let files = try DriveTestDirectory()
+        defer { files.cleanUp() }
+        let ownerDID = "did:plc:aliceoverlay"
+        let bobDID = "did:plc:boboverlay"
+        let ownerV3Host = DriveV3FakeHost()
+        let bobV3Host = DriveV3FakeHost()
+        let sharedHost = OverlaySharedHost(
+            ownerDID: ownerDID,
+            personalHosts: [ownerDID: ownerV3Host, bobDID: bobV3Host]
+        )
+        let service = DriveSharedFolderService(host: sharedHost)
+
+        let ownerCode = try DriveSpaceCipher.generateRecoveryCode()
+        let ownerCoordinator = DriveSharedFolderCoordinator(localDID: ownerDID, service: service)
+        let ownerStorage = try makeStorage(
+            host: ownerV3Host,
+            root: files.root,
+            space: "at:space/\(ownerDID)/blue.catbird.drive.library/main",
+            code: ownerCode,
+            coordinator: ownerCoordinator
+        )
+        let ownerInitial = try await ownerStorage.create(recoveryCode: ownerCode)
+
+        let bobCode = try DriveSpaceCipher.generateRecoveryCode()
+        let bobCoordinator = DriveSharedFolderCoordinator(localDID: bobDID, service: service)
+        let bobStorage = try makeStorage(
+            host: bobV3Host,
+            root: files.root,
+            space: "at:space/\(bobDID)/blue.catbird.drive.library/main",
+            code: bobCode,
+            coordinator: bobCoordinator
+        )
+        _ = try await bobStorage.create(recoveryCode: bobCode)
+
+        let ownerKeys = try await ownerStorage.store.keys()
+        let bobKeys = try await bobStorage.store.keys()
+        _ = try await service.enableSharing(for: ownerDID, driveKeys: ownerKeys)
+        _ = try await service.enableSharing(for: bobDID, driveKeys: bobKeys)
+
+        // Owner creates a regular folder containing a file in My Drive.
+        let payloadText = "Hello encrypted shared folder!"
+        let payload = Data(payloadText.utf8)
+        let folderID = UUID()
+        var draft = ownerInitial
+        draft.items[folderID] = DriveItem(id: folderID, parent: nil, name: "Product", kind: .folder, date: Date(), versions: [])
+        let withFolder = try await ownerStorage.save(draft, replacing: ownerInitial)
+        let textChange = try await DriveFiles.text(
+            payloadText,
+            named: "Roadmap.txt",
+            parent: folderID,
+            catalog: withFolder,
+            storage: ownerStorage
+        )
+        let fileID = try #require(textChange.selection.first)
+
+        // Collect subtree and create shared folder with zero blob re-uploads.
+        let subtree = try await ownerStorage.collectSubtreeForSharing(folderID: folderID)
+        #expect(subtree.items.count == 1)
+        #expect(subtree.items[0].id == fileID)
+        #expect(subtree.items[0].parent == nil)
+
+        var ownerPins = try await ownerStorage.loadPinStore()
+        let created = try await service.createSharedFolder(
+            ownerDID: ownerDID,
+            ownerHandle: "alice.test",
+            driveKeys: ownerKeys,
+            recipients: [(bobDID, "bob.test", .edit)],
+            pinStore: &ownerPins,
+            existingContentsToMove: subtree.contents,
+            existingItemsToMove: subtree.items
+        )
+        #expect(await sharedHost.uploadedBlobCount == 0)
+        try await ownerStorage.savePins(created.newPins, updating: ownerPins)
+        let ownerAfterShare = try await ownerStorage.convertFolderToShared(
+            folderID: folderID,
+            mount: created.mount,
+            removingMovedIDs: Set(subtree.items.map(\.id))
+        )
+        #expect(ownerAfterShare.items[folderID]?.kind == .shared)
+        #expect(ownerAfterShare.items[fileID]?.parent == folderID)
+
+        // Recipient mounts the shared folder and reads the moved file through DriveV3Storage overlay.
+        let bobMount = DriveSharedMount(
+            spaceURI: created.space.uriString(),
+            ownerDID: ownerDID,
+            latestKeyVersion: 1,
+            role: .edit,
+            memberCount: 2,
+            isEncrypted: true
+        )
+        let (bobFolder, bobLoaded) = try await bobStorage.mountSharedFolder(name: "Product", parent: nil, mount: bobMount)
+        let bobFile = try #require(bobLoaded.items[fileID])
+        #expect(bobFile.parent == bobFolder.id)
+        let bobVersion = try #require(bobFile.current)
+        let decrypted = try await DriveFiles.read(bobVersion, from: bobStorage, maximum: 1 << 20)
+        #expect(decrypted == payload)
+
+        // Recipient commits a new file inside the mounted shared folder; owner sees it on load().
+        let replyText = "Bob's notes from Finder"
+        let replyPayload = Data(replyText.utf8)
+        let replyChange = try await DriveFiles.text(
+            replyText,
+            named: "BobNotes.txt",
+            parent: bobFolder.id,
+            catalog: bobLoaded,
+            storage: bobStorage
+        )
+        let replyID = try #require(replyChange.selection.first)
+
+        let ownerReloaded = try await ownerStorage.load()
+        let ownerSeesReply = try #require(ownerReloaded.items[replyID])
+        #expect(ownerSeesReply.parent == folderID)
+        let ownerReplyVersion = try #require(ownerSeesReply.current)
+        let ownerReplyBytes = try await DriveFiles.read(ownerReplyVersion, from: ownerStorage, maximum: 1 << 20)
+        #expect(ownerReplyBytes == replyPayload)
+    }
+
+    @Test("Degraded foreign PDS does not block personal load or commit and surfaces per-folder warning")
+    func degradedForeignPDSIsolatedFromPersonalDrive() async throws {
+        let files = try DriveTestDirectory()
+        defer { files.cleanUp() }
+        let ownerDID = "did:plc:alicedegraded"
+        let bobDID = "did:plc:bobdegraded"
+        let sharedHost = OverlaySharedHost(ownerDID: ownerDID)
+        let service = DriveSharedFolderService(host: sharedHost)
+
+        let bobV3Host = DriveV3FakeHost()
+        let bobCode = try DriveSpaceCipher.generateRecoveryCode()
+        let bobCoordinator = DriveSharedFolderCoordinator(localDID: bobDID, service: service)
+        let bobStorage = try makeStorage(
+            host: bobV3Host,
+            root: files.root,
+            space: "at:space/\(bobDID)/blue.catbird.drive.library/main",
+            code: bobCode,
+            coordinator: bobCoordinator
+        )
+        _ = try await bobStorage.create(recoveryCode: bobCode)
+
+        let ownerKeys = DriveV3Keys.generate(space: "at:space/\(ownerDID)/blue.catbird.drive.library/main")
+        let bobKeys = try await bobStorage.store.keys()
+        _ = try await service.enableSharing(for: ownerDID, driveKeys: ownerKeys)
+        _ = try await service.enableSharing(for: bobDID, driveKeys: bobKeys)
+
+        var pins = DrivePinStore()
+        let created = try await service.createSharedFolder(
+            ownerDID: ownerDID,
+            ownerHandle: "alice.test",
+            driveKeys: ownerKeys,
+            recipients: [(bobDID, "bob.test", .edit)],
+            pinStore: &pins
+        )
+        let bobMount = DriveSharedMount(
+            spaceURI: created.space.uriString(),
+            ownerDID: ownerDID,
+            latestKeyVersion: 1,
+            role: .edit,
+            memberCount: 2,
+            isEncrypted: true
+        )
+        let (mountedFolder, _) = try await bobStorage.mountSharedFolder(name: "Foreign", parent: nil, mount: bobMount)
+
+        // Simulate unreachable foreign PDS.
+        await sharedHost.setFailing(created.space.uriString(), failing: true)
+
+        let loaded = try await bobStorage.load()
+        #expect(loaded.items[mountedFolder.id]?.kind == .shared)
+        let warnings = await bobStorage.sharedMountWarnings()
+        let warning = try #require(warnings[mountedFolder.id])
+        #expect(!warning.isSecurityHalt)
+
+        // Personal commit must still succeed while foreign PDS is offline.
+        var personalDraft = loaded
+        let personalFolderID = UUID()
+        personalDraft.items[personalFolderID] = DriveItem(
+            id: personalFolderID,
+            parent: nil,
+            name: "Personal Notes",
+            kind: .folder,
+            date: Date(),
+            versions: []
+        )
+        let committed = try await bobStorage.save(personalDraft, replacing: loaded)
+        #expect(committed.items[personalFolderID]?.name == "Personal Notes")
+    }
+
+    @Test("Tampered folderKey signature surfaces security halt and blocks writes to mounted folder")
+    func tamperedFolderKeySignatureHaltsWrites() async throws {
+        let files = try DriveTestDirectory()
+        defer { files.cleanUp() }
+        let ownerDID = "did:plc:alicetamper"
+        let bobDID = "did:plc:bobtamper"
+        let sharedHost = OverlaySharedHost(ownerDID: ownerDID)
+        let service = DriveSharedFolderService(host: sharedHost)
+
+        let bobV3Host = DriveV3FakeHost()
+        let bobCode = try DriveSpaceCipher.generateRecoveryCode()
+        let bobCoordinator = DriveSharedFolderCoordinator(localDID: bobDID, service: service)
+        let bobStorage = try makeStorage(
+            host: bobV3Host,
+            root: files.root,
+            space: "at:space/\(bobDID)/blue.catbird.drive.library/main",
+            code: bobCode,
+            coordinator: bobCoordinator
+        )
+        _ = try await bobStorage.create(recoveryCode: bobCode)
+
+        let ownerKeys = DriveV3Keys.generate(space: "at:space/\(ownerDID)/blue.catbird.drive.library/main")
+        let bobKeys = try await bobStorage.store.keys()
+        _ = try await service.enableSharing(for: ownerDID, driveKeys: ownerKeys)
+        _ = try await service.enableSharing(for: bobDID, driveKeys: bobKeys)
+
+        var pins = DrivePinStore()
+        let created = try await service.createSharedFolder(
+            ownerDID: ownerDID,
+            ownerHandle: "alice.test",
+            driveKeys: ownerKeys,
+            recipients: [(bobDID, "bob.test", .edit)],
+            pinStore: &pins
+        )
+        let bobMount = DriveSharedMount(
+            spaceURI: created.space.uriString(),
+            ownerDID: ownerDID,
+            latestKeyVersion: 1,
+            role: .edit,
+            memberCount: 2,
+            isEncrypted: true
+        )
+        let (mountedFolder, _) = try await bobStorage.mountSharedFolder(name: "Tampered", parent: nil, mount: bobMount)
+
+        // Corrupt the owner's folderKey signature on the server.
+        let tampered = DriveFolderKeyRecord(
+            keyVersion: created.folderKeyRecord.keyVersion,
+            ownerDID: created.folderKeyRecord.ownerDID,
+            wrappedKeys: created.folderKeyRecord.wrappedKeys,
+            sealedPreviousKey: created.folderKeyRecord.sealedPreviousKey,
+            sealedMemberList: created.folderKeyRecord.sealedMemberList,
+            signature: Data(repeating: 0x00, count: 64)
+        )
+        let sealedTampered = try tampered.toRecord()
+        try await sharedHost.applyWrites(
+            [.update(.folderKey, key: sealedTampered.key, sealedTampered.record)],
+            in: created.space,
+            repo: ownerDID
+        )
+
+        let loaded = try await bobStorage.load()
+        let warnings = await bobStorage.sharedMountWarnings()
+        let warning = try #require(warnings[mountedFolder.id])
+        #expect(warning.isSecurityHalt)
+
+        // Attempting to write into the halted mounted folder must fail rather than sealing under an unverified key.
+        var draft = loaded
+        let newFolderID = UUID()
+        draft.items[newFolderID] = DriveItem(
+            id: newFolderID,
+            parent: mountedFolder.id,
+            name: "Blocked",
+            kind: .folder,
+            date: Date(),
+            versions: []
+        )
+        await #expect(throws: DriveError.self) {
+            _ = try await bobStorage.save(draft, replacing: loaded)
+        }
+    }
+
+    @Test("addMember and changeMemberRole support inviting, promoting, and demoting with key rotation")
+    func addMemberAndRoleChanges() async throws {
+        let ownerDID = "did:plc:alicemember"
+        let bobDID = "did:plc:bobmember"
+        let carolDID = "did:plc:carolmember"
+        let sharedHost = OverlaySharedHost(ownerDID: ownerDID)
+        let service = DriveSharedFolderService(host: sharedHost)
+
+        let aliceKeys = DriveV3Keys.generate(space: "at:space/\(ownerDID)/blue.catbird.drive.library/main")
+        let bobKeys = DriveV3Keys.generate(space: "at:space/\(bobDID)/blue.catbird.drive.library/main")
+        let carolKeys = DriveV3Keys.generate(space: "at:space/\(carolDID)/blue.catbird.drive.library/main")
+        let aliceID = try await service.enableSharing(for: ownerDID, driveKeys: aliceKeys)
+        let bobID = try await service.enableSharing(for: bobDID, driveKeys: bobKeys)
+        let carolID = try await service.enableSharing(for: carolDID, driveKeys: carolKeys)
+
+        var pinStore = DrivePinStore()
+        let created = try await service.createSharedFolder(
+            ownerDID: ownerDID,
+            ownerHandle: "alice.test",
+            driveKeys: aliceKeys,
+            recipients: [(bobDID, "bob.test", .view)],
+            pinStore: &pinStore
+        )
+
+        // Add Carol as Viewer
+        let added = try await service.addMember(
+            did: carolDID,
+            handle: "carol.test",
+            role: .view,
+            to: created.space,
+            ownerDID: ownerDID,
+            driveKeys: aliceKeys,
+            currentKeyVersion: 1,
+            currentFolderKey: created.folderKey,
+            currentMemberList: created.memberList,
+            pinStore: &pinStore
+        )
+        #expect(added.newKeyVersion == 2)
+        #expect(added.updatedMemberList.members.count == 3)
+        #expect(added.updatedMemberList.role(for: carolDID) == .view)
+
+        let recipientKeys = [
+            ownerDID: aliceID.publicKey,
+            bobDID: bobID.publicKey,
+            carolDID: carolID.publicKey,
+        ]
+
+        // Promote Bob from Viewer to Editor
+        let promoted = try await service.changeMemberRole(
+            did: bobDID,
+            to: .edit,
+            in: created.space,
+            ownerDID: ownerDID,
+            ownerIdentity: aliceID,
+            currentKeyVersion: added.newKeyVersion,
+            currentFolderKey: added.folderKey,
+            currentMemberList: added.updatedMemberList,
+            recipientKeys: recipientKeys
+        )
+        #expect(promoted.newKeyVersion == 3)
+        #expect(promoted.previousRole == .view)
+        #expect(promoted.newRole == .edit)
+        #expect(promoted.updatedMemberList.role(for: bobDID) == .edit)
+
+        // Demote Bob from Editor back to Viewer (rotates folder key and records formerEditor)
+        let demoted = try await service.changeMemberRole(
+            did: bobDID,
+            to: .view,
+            in: created.space,
+            ownerDID: ownerDID,
+            ownerIdentity: aliceID,
+            currentKeyVersion: promoted.newKeyVersion,
+            currentFolderKey: promoted.newFolderKey,
+            currentMemberList: promoted.updatedMemberList,
+            recipientKeys: recipientKeys,
+            demotedEditorLastHead: 4
+        )
+        #expect(demoted.newKeyVersion == 4)
+        #expect(demoted.newFolderKey != promoted.newFolderKey)
+        #expect(demoted.updatedMemberList.role(for: bobDID) == .view)
+        #expect(demoted.updatedMemberList.formerEditor(for: bobDID)?.lastAcceptedHead == 4)
+    }
+
+    @Test("Nested shared folders are rejected and DriveShareLink.parseSharedSpace accepts both share and folder Spaces")
+    func nestedSharedFoldersRejectedAndParseSharedSpace() async throws {
+        let files = try DriveTestDirectory()
+        defer { files.cleanUp() }
+        let host = DriveV3FakeHost()
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let storage = try makeStorage(host: host, root: files.root, code: code)
+        _ = try await storage.create(recoveryCode: code)
+
+        let mount = DriveSharedMount(
+            spaceURI: "at:space/did:plc:alice/\(DriveSharedFolder.spaceType)/outer",
+            ownerDID: "did:plc:alice",
+            latestKeyVersion: 1,
+            role: .edit,
+            memberCount: 2,
+            isEncrypted: true
+        )
+        let (outer, _) = try await storage.mountSharedFolder(name: "Outer", parent: nil, mount: mount)
+
+        let innerMount = DriveSharedMount(
+            spaceURI: "at:space/did:plc:alice/\(DriveSharedFolder.spaceType)/inner",
+            ownerDID: "did:plc:alice",
+            latestKeyVersion: 1,
+            role: .edit,
+            memberCount: 2,
+            isEncrypted: true
+        )
+        await #expect(throws: DriveError.invalidLocation) {
+            _ = try await storage.mountSharedFolder(name: "Inner", parent: outer.id, mount: innerMount)
+        }
+
+        // DriveShareLink.parseSharedSpace accepts both share copies and encrypted folders,
+        // while parseAddressOrLink remains strict for blue.catbird.drive.share.
+        let shareRef = try SpaceRef(spaceDID: "did:plc:alice", spaceType: SpaceDriveStorage.shareType, skey: "copy-1")
+        let folderRef = try SpaceRef(spaceDID: "did:plc:alice", spaceType: DriveSharedFolder.spaceType, skey: "folder-1")
+        let personalRef = try SpaceRef(spaceDID: "did:plc:alice", spaceType: SpaceDriveStorage.personalType, skey: "main")
+
+        #expect(DriveShareLink.parseSharedSpace(shareRef.uriString()) == shareRef)
+        #expect(DriveShareLink.parseSharedSpace(folderRef.uriString()) == folderRef)
+        #expect(DriveShareLink.parseSharedSpace(personalRef.uriString()) == nil)
+        #expect(DriveShareLink.parseAddressOrLink(folderRef.uriString()) == nil)
+    }
+}

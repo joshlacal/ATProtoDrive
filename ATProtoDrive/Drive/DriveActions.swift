@@ -371,13 +371,14 @@ extension DriveWorkspace {
                 }
             }
             if !model.readOnly && !accounts.accounts.isEmpty {
-                if let single, single.isFolder, model.account != nil {
+                if let single, single.isFolder, model.account != nil,
+                   model.teamDrive == nil, model.remoteStorage is DriveV3Storage {
                     if single.isSharedFolder {
                         Button("Manage Shared Folder…", systemImage: "person.2") {
                             model.selection = ids
                             model.dialog = .manageSharedFolder(single)
                         }
-                    } else {
+                    } else if canShareAsEncryptedFolder(single) {
                         Button("Share Folder…", systemImage: "folder.badge.person.crop") {
                             model.selection = ids
                             model.dialog = .shareFolder(single)
@@ -426,5 +427,29 @@ extension DriveWorkspace {
                 }
             }
         }
+    }
+
+    private func canShareAsEncryptedFolder(_ folder: DriveItem) -> Bool {
+        guard folder.kind == .folder, folder.trashedAt == nil else { return false }
+        let items = model.catalog.items
+        var cursor = folder.parent
+        var steps = 0
+        while let parentID = cursor, steps <= DriveFormat.maximumDepth + 2 {
+            if items[parentID]?.isSharedFolder == true { return false }
+            cursor = items[parentID]?.parent
+            steps += 1
+        }
+        var queue = [folder.id]
+        var visited: Set<UUID> = [folder.id]
+        while !queue.isEmpty {
+            let current = queue.removeFirst()
+            for child in items.values where child.parent == current && child.trashedAt == nil {
+                if child.isSharedFolder { return false }
+                if child.isFolder && visited.insert(child.id).inserted {
+                    queue.append(child.id)
+                }
+            }
+        }
+        return true
     }
 }

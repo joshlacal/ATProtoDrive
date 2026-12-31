@@ -213,13 +213,32 @@ struct DriveSharedPetrelHost: DriveSharedSpaceHost {
 
     func downloadBlob(cid: String, in space: SpaceRef, repo: String) async throws -> Data {
         try await checkAccount()
-        let params = ComAtprotoSpaceGetBlob.Parameters(
-            space: space,
-            repo: try DID(didString: repo),
-            cid: try CIDString(cidString: cid)
-        )
-        let (status, output) = try await account.client.com.atproto.space.getBlob(input: params)
-        guard (200...299).contains(status), let bytes = output?.data else { throw DriveError.invalidBlock }
+        let bytes: Data
+        if space.spaceDID == account.id {
+            let params = ComAtprotoSpaceGetBlob.Parameters(
+                space: space,
+                repo: try DID(didString: repo),
+                cid: try CIDString(cidString: cid)
+            )
+            let (status, output) = try await account.client.com.atproto.space.getBlob(input: params)
+            guard (200...299).contains(status), let data = output?.data else { throw DriveError.invalidBlock }
+            bytes = data
+        } else {
+            let host = try await transport.resolvePDSURL(space.spaceDID)
+            let path = host.appendingPathComponent("xrpc/com.atproto.space.getBlob")
+            guard var comps = URLComponents(url: path, resolvingAgainstBaseURL: false) else {
+                throw DriveError.invalidBlock
+            }
+            comps.queryItems = [
+                URLQueryItem(name: "space", value: space.uriString()),
+                URLQueryItem(name: "repo", value: repo),
+                URLQueryItem(name: "cid", value: cid),
+            ]
+            guard let url = comps.url else { throw DriveError.invalidBlock }
+            let (data, statusCode) = try await transport.getForeignSpaceBytes(url, space, space.spaceDID)
+            guard (200...299).contains(statusCode) else { throw DriveError.invalidBlock }
+            bytes = data
+        }
         guard CID.fromBlob(bytes).string == cid else { throw DriveError.invalidBlock }
         return bytes
     }
@@ -818,6 +837,7 @@ struct DriveShareFolderSheet: View {
             return
         }
         do {
+            pinStore = (try? await v3.loadPinStore()) ?? DrivePinStore()
             let service = DriveSharedFolderService(host: DriveSharedPetrelHost(account: account))
             if try await service.fetchSharingKey(for: account.id) != nil {
                 let keys = try await v3.store.keys()
@@ -885,20 +905,46 @@ struct DriveShareFolderSheet: View {
         defer { busyMessage = nil }
         do {
             let keys = try await v3.store.keys()
-            var workingPinStore = pinStore
+            var workingPinStore = try await v3.loadPinStore()
+            var sealedPinsToSave: [DriveV3Sealed] = []
             for recipient in recipients where recipient.keyChangedWarning && recipient.confirmedKeyChange {
-                _ = try workingPinStore.confirmChangedKey(for: recipient.did, newKey: recipient.publicKey, keys: keys)
+                let sealed = try workingPinStore.confirmChangedKey(
+                    for: recipient.did,
+                    newKey: recipient.publicKey,
+                    keys: keys
+                )
+                sealedPinsToSave.append(sealed)
             }
-            pinStore = workingPinStore
+
+            busyMessage = "Collecting folder contents…"
+            let subtree = try await v3.collectSubtreeForSharing(folderID: folder.id)
+
+            busyMessage = "Sealing shared Space…"
             let service = DriveSharedFolderService(host: DriveSharedPetrelHost(account: account))
             let result = try await service.createSharedFolder(
                 ownerDID: account.id,
                 ownerHandle: account.handle,
                 driveKeys: keys,
                 recipients: recipients.map { ($0.did, $0.handle, $0.role) },
-                pinStore: &workingPinStore
+                pinStore: &workingPinStore,
+                existingContentsToMove: subtree.contents,
+                existingItemsToMove: subtree.items
             )
+            sealedPinsToSave.append(contentsOf: result.newPins)
+
+            busyMessage = "Saving mount & TOFU pins…"
+            if !sealedPinsToSave.isEmpty {
+                try await v3.savePins(sealedPinsToSave, updating: workingPinStore)
+            }
             pinStore = workingPinStore
+            _ = try await v3.convertFolderToShared(
+                folderID: folder.id,
+                mount: result.mount,
+                removingMovedIDs: Set(subtree.items.map(\.id))
+            )
+            model.library.changed(account.id)
+            model.onLocalChange?(account.id)
+            await model.load(synchronize: true)
             createdAddress = result.space.uriString()
         } catch is CancellationError {}
         catch DriveError.vaultLocked {
@@ -913,22 +959,48 @@ struct DriveShareFolderSheet: View {
 
 /// Manages members, roles, safety numbers, and safe member removal for an active Mode 1 shared folder.
 struct DriveManageSharedFolderSheet: View {
+    private struct PendingInviteKeyChange: Identifiable {
+        let id = UUID()
+        let did: String
+        let handle: String
+        let role: DriveSharedRole
+        let publicKey: DriveSharingPublicKey
+    }
+
+    private struct SafetyNumberTarget: Identifiable {
+        let id: String
+        let did: String
+        let handle: String?
+        let publicKey: DriveSharingPublicKey
+    }
+
     @Bindable var model: DriveBrowser
     let folder: DriveItem
 
     @State private var members: [DriveSharedMember] = []
+    @State private var memberKeys: [String: DriveSharingPublicKey] = [:]
     @State private var loadedMemberList: DriveSharedMemberList?
     @State private var loadedKeysByVersion: [Int: Data] = [:]
     @State private var activeKeyVersion: Int?
     @State private var loadedOwnerIdentity: DriveSharingIdentity?
+    @State private var inviteInput = ""
+    @State private var inviteRole: DriveSharedRole = .edit
+    @State private var pendingInviteKeyChange: PendingInviteKeyChange?
+    @State private var safetyNumberTarget: SafetyNumberTarget?
     @State private var removalMode: DriveMemberRemovalMode = .copyBeforeRemoval
     @State private var pendingRemoval: DriveSharedMember?
     @State private var isLoadingMembers = false
-    @State private var busy = false
+    @State private var busyMessage: String?
     @State private var copiedAddress = false
     @State private var copyResetToken = 0
     @State private var statusNotice: String?
     @State private var error: String?
+
+    private var busy: Bool { busyMessage != nil }
+
+    private var editorCount: Int {
+        members.filter(\.role.canWrite).count
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -937,18 +1009,18 @@ struct DriveManageSharedFolderSheet: View {
                     .font(.system(size: 20, weight: .semibold))
                     .foregroundStyle(DriveTheme.systemAccent)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Manage Shared Folder")
-                        .font(.title2.bold())
-                    Text(folder.name)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                    Text("Manage Shared Folder — \(folder.name)")
+                        .font(.title3.bold())
                         .lineLimit(1)
+                        .truncationMode(.middle)
                 }
                 Spacer(minLength: 0)
             }
 
             if let mount = folder.sharedMount {
                 let displayKeyVersion = activeKeyVersion ?? mount.latestKeyVersion
+                let memberTotal = max(members.count, mount.memberCount)
+                let editorTotal = members.isEmpty ? (mount.role.canWrite ? 1 : 0) : editorCount
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
@@ -967,7 +1039,7 @@ struct DriveManageSharedFolderSheet: View {
 
                         DriveSharedRoleBadge(role: mount.role)
                         Spacer()
-                        Text("\(max(members.count, mount.memberCount)) \(max(members.count, mount.memberCount) == 1 ? "member" : "members")")
+                        Text("\(memberTotal)/\(DriveSharedFolder.maxMembers) members · \(editorTotal)/\(DriveSharedFolder.maxEditors) editors")
                             .font(.caption)
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
@@ -988,18 +1060,68 @@ struct DriveManageSharedFolderSheet: View {
                 )
 
                 if mount.role == .admin {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Picker("When removing an editor", selection: $removalMode) {
-                            Text("Copy their unique files first (Recommended)").tag(DriveMemberRemovalMode.copyBeforeRemoval)
-                            Text("Remove now (copy afterward if available)").tag(DriveMemberRemovalMode.removeNow)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            TextField("Collaborator handle or DID (e.g. carol.bsky.social)", text: $inviteInput)
+                                .textFieldStyle(.roundedBorder)
+                                .disabled(busy || isLoadingMembers)
+                                .onSubmit { Task { await addCollaborator(mount: mount) } }
+                            Picker("Role", selection: $inviteRole) {
+                                Text("Editor").tag(DriveSharedRole.edit)
+                                Text("Viewer").tag(DriveSharedRole.view)
+                            }
+                            .labelsHidden()
+                            .frame(width: 96)
+                            .disabled(busy || isLoadingMembers)
+                            Button("Add") {
+                                Task { await addCollaborator(mount: mount) }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(
+                                busy
+                                    || isLoadingMembers
+                                    || loadedMemberList == nil
+                                    || inviteInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            )
                         }
-                        .pickerStyle(.radioGroup)
-                        .disabled(busy)
 
-                        Text("Removing a member rotates to folder key v\(displayKeyVersion + 1) so they cannot decrypt future writes. Removal cannot take back files they already read or saved.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        if let pending = pendingInviteKeyChange {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(DriveTheme.conflictAmber)
+                                    Text("Sharing key changed for @\(pending.handle) since first seen.")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(DriveTheme.conflictAmber)
+                                    Spacer()
+                                    Button("Safety Number…") {
+                                        safetyNumberTarget = SafetyNumberTarget(
+                                            id: pending.did,
+                                            did: pending.did,
+                                            handle: pending.handle,
+                                            publicKey: pending.publicKey
+                                        )
+                                    }
+                                    .buttonStyle(.link)
+                                    .font(.caption)
+                                }
+                                HStack(spacing: 8) {
+                                    Button("Cancel") {
+                                        pendingInviteKeyChange = nil
+                                    }
+                                    .controlSize(.small)
+                                    Button("Confirm New Key & Add") {
+                                        Task { await confirmChangedKeyAndAdd(pending, mount: mount) }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                    .disabled(busy)
+                                }
+                            }
+                            .padding(9)
+                            .background(DriveTheme.conflictAmber.opacity(0.10), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control))
+                        }
                     }
                 }
 
@@ -1031,44 +1153,32 @@ struct DriveManageSharedFolderSheet: View {
                                 if index > 0 {
                                     Divider()
                                 }
-                                HStack(spacing: 10) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            Text(member.handle ?? member.did)
-                                                .font(.callout.weight(.medium))
-                                                .lineLimit(1)
-                                            DriveSharedRoleBadge(role: member.role)
-                                        }
-                                        if member.handle != nil {
-                                            Text(member.did)
-                                                .font(.system(.caption, design: .monospaced))
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                                .truncationMode(.middle)
-                                                .textSelection(.enabled)
-                                        }
-                                    }
-                                    Spacer(minLength: 8)
-                                    if member.role != .admin && mount.role == .admin {
-                                        Button("Remove…", role: .destructive) {
-                                            pendingRemoval = member
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.small)
-                                        .disabled(busy)
-                                    }
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 9)
+                                memberRow(member, mount: mount)
                             }
                         }
                     }
-                    .frame(height: min(CGFloat(members.count) * 56 + 8, 184))
+                    .frame(height: min(CGFloat(members.count) * 58 + 8, 210))
                     .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
                     .overlay(
                         RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
                             .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
                     )
+                }
+
+                if mount.role == .admin {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Picker("When removing or demoting an editor", selection: $removalMode) {
+                            Text("Copy their unique files first (Recommended)").tag(DriveMemberRemovalMode.copyBeforeRemoval)
+                            Text("Remove now (copy afterward if available)").tag(DriveMemberRemovalMode.removeNow)
+                        }
+                        .pickerStyle(.radioGroup)
+                        .disabled(busy)
+
+                        Text("Removing or demoting an editor rotates to folder key v\(displayKeyVersion + 1) so they cannot decrypt future writes or continue editing.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
 
                 if let statusNotice {
@@ -1111,7 +1221,7 @@ struct DriveManageSharedFolderSheet: View {
                     }
                     .disabled(busy || isLoadingMembers)
 
-                    if busy { ProgressView("Rotating key…").controlSize(.small) }
+                    if let busyMessage { ProgressView(busyMessage).controlSize(.small) }
                     Spacer()
                     Button("Done") { model.dialog = nil }
                         .buttonStyle(.borderedProminent)
@@ -1130,12 +1240,26 @@ struct DriveManageSharedFolderSheet: View {
             }
         }
         .padding(22)
-        .frame(width: 540)
+        .frame(width: 580)
         .background(DriveTheme.workspaceCanvas)
         .interactiveDismissDisabled(busy)
         .task {
             if let mount = folder.sharedMount {
                 await loadMembership(for: mount)
+            }
+        }
+        .sheet(item: $safetyNumberTarget) { target in
+            if let ownerIdentity = loadedOwnerIdentity, let account = model.account {
+                DriveSafetyNumberSheet(
+                    localDID: account.id,
+                    localKey: ownerIdentity.publicKey,
+                    remoteDID: target.did,
+                    remoteHandle: target.handle,
+                    remoteKey: target.publicKey
+                ) {
+                    Task { await markSafetyNumberVerified(for: target.did) }
+                    safetyNumberTarget = nil
+                }
             }
         }
         .alert(
@@ -1153,6 +1277,174 @@ struct DriveManageSharedFolderSheet: View {
         } message: { member in
             Text("ATProtoDrive will \(removalMode == .copyBeforeRemoval ? "copy unique blobs from \(member.handle ?? member.did) to your account first, " : "")rotate the folder key, sign the updated member list, and revoke their Space permissions.")
         }
+    }
+
+    private func memberInitials(for member: DriveSharedMember) -> String {
+        let source = (member.handle ?? member.did).trimmingCharacters(in: CharacterSet(charactersIn: "@ "))
+        let parts = source.split(whereSeparator: { $0 == "." || $0 == "-" || $0 == "_" || $0 == " " })
+        if parts.count >= 2, let first = parts[0].first, let second = parts[1].first {
+            return "\(first)\(second)".uppercased()
+        }
+        return String(source.prefix(2)).uppercased()
+    }
+
+    private func memberRow(_ member: DriveSharedMember, mount: DriveSharedMount) -> some View {
+        let isLocalAccount = member.did == model.account?.id
+        let roleBinding = Binding<DriveSharedRole>(
+            get: { member.role },
+            set: { newRole in
+                guard newRole != member.role, newRole != .admin else { return }
+                Task { await changeRole(of: member, to: newRole, mount: mount) }
+            }
+        )
+        return HStack(spacing: 10) {
+            Text(memberInitials(for: member))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(member.role == .admin ? Color.indigo : DriveTheme.systemAccent)
+                .frame(width: 28, height: 28)
+                .background(
+                    (member.role == .admin ? Color.indigo : DriveTheme.systemAccent).opacity(0.14),
+                    in: Circle()
+                )
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(member.handle.map { "@\($0)" } ?? member.did)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                    if isLocalAccount {
+                        Text("You")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    if member.role == .admin || mount.role != .admin {
+                        DriveSharedRoleBadge(role: member.role)
+                    }
+                }
+                if member.handle != nil {
+                    Text(member.did)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if member.role == .admin {
+                Text("Owner")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+            } else {
+                if mount.role == .admin {
+                    Picker("Role", selection: roleBinding) {
+                        Text("Editor").tag(DriveSharedRole.edit)
+                        Text("Viewer").tag(DriveSharedRole.view)
+                    }
+                    .labelsHidden()
+                    .frame(width: 90)
+                    .controlSize(.small)
+                    .disabled(busy)
+                }
+
+                if !isLocalAccount {
+                    Button("Safety Number") {
+                        Task { await openSafetyNumber(for: member) }
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                    .disabled(busy)
+                }
+
+                if mount.role == .admin {
+                    Button("Remove", role: .destructive) {
+                        pendingRemoval = member
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(busy)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+    }
+
+    @MainActor
+    private func openSafetyNumber(for member: DriveSharedMember) async {
+        guard let account = model.account else { return }
+        if let cached = memberKeys[member.did] {
+            safetyNumberTarget = SafetyNumberTarget(
+                id: member.did,
+                did: member.did,
+                handle: member.handle,
+                publicKey: cached
+            )
+            return
+        }
+        busyMessage = "Loading sharing key…"
+        error = nil
+        defer { busyMessage = nil }
+        do {
+            let service = DriveSharedFolderService(host: DriveSharedPetrelHost(account: account))
+            guard let fetched = try await service.fetchSharingKey(for: member.did) else {
+                throw DriveError.recipientSharingNotEnabled(did: member.handle ?? member.did)
+            }
+            memberKeys[member.did] = fetched
+            safetyNumberTarget = SafetyNumberTarget(
+                id: member.did,
+                did: member.did,
+                handle: member.handle,
+                publicKey: fetched
+            )
+        } catch is CancellationError {
+            return
+        } catch {
+            self.error = DriveBrowser.describe(error)
+        }
+    }
+
+    @MainActor
+    private func markSafetyNumberVerified(for did: String) async {
+        guard let v3 = model.remoteStorage as? DriveV3Storage else { return }
+        do {
+            let keys = try await v3.store.keys()
+            var pinStore = try await v3.loadPinStore()
+            if pinStore.pins[did] != nil {
+                let sealed = try pinStore.markVerified(for: did, keys: keys)
+                try await v3.savePin(sealed, updating: pinStore)
+            } else if let pubKey = memberKeys[did] {
+                let sealed = try pinStore.confirmChangedKey(for: did, newKey: pubKey, keys: keys, verified: true)
+                try await v3.savePin(sealed, updating: pinStore)
+            }
+            statusNotice = "Safety number verified."
+        } catch {
+            self.error = DriveBrowser.describe(error)
+        }
+    }
+
+    @MainActor
+    private func persistMountUpdate(
+        originalMount: DriveSharedMount,
+        keyVersion: Int,
+        memberList: DriveSharedMemberList
+    ) async throws {
+        guard let account = model.account, let v3 = model.remoteStorage as? DriveV3Storage else { return }
+        let updatedRole = memberList.role(for: account.id) ?? originalMount.role
+        let updatedMount = DriveSharedMount(
+            spaceURI: originalMount.spaceURI,
+            ownerDID: originalMount.ownerDID,
+            latestKeyVersion: keyVersion,
+            role: updatedRole,
+            memberCount: memberList.members.count,
+            isEncrypted: originalMount.isEncrypted
+        )
+        _ = try await v3.updateSharedMount(folderID: folder.id, mount: updatedMount)
+        model.library.changed(account.id)
+        model.onLocalChange?(account.id)
+        await model.load(synchronize: true)
     }
 
     @MainActor
@@ -1174,6 +1466,7 @@ struct DriveManageSharedFolderSheet: View {
                 ownerPublicKey = identity.publicKey
             } else if let fetched = try await service.fetchSharingKey(for: mount.ownerDID) {
                 ownerPublicKey = fetched
+                memberKeys[mount.ownerDID] = fetched
             } else {
                 throw DriveError.notConfigured
             }
@@ -1206,6 +1499,337 @@ struct DriveManageSharedFolderSheet: View {
     }
 
     @MainActor
+    private func addCollaborator(mount: DriveSharedMount) async {
+        guard let account = model.account,
+              let v3 = model.remoteStorage as? DriveV3Storage,
+              mount.role == .admin,
+              mount.ownerDID == account.id,
+              let currentMemberList = loadedMemberList,
+              let currentVersion = activeKeyVersion,
+              let currentFolderKey = loadedKeysByVersion[currentVersion]
+        else {
+            error = "Refresh membership while unlocked as the folder owner before adding a collaborator."
+            return
+        }
+
+        let raw = AccountStore.normalizeHandle(inviteInput)
+        guard !raw.isEmpty else { return }
+
+        busyMessage = "Adding collaborator…"
+        error = nil
+        statusNotice = nil
+        pendingInviteKeyChange = nil
+        defer { busyMessage = nil }
+
+        do {
+            let targetDID: String
+            if raw.hasPrefix("did:") {
+                targetDID = raw
+            } else {
+                targetDID = try await account.client.resolveHandleToDID(handle: raw)
+            }
+            guard !currentMemberList.members.contains(where: { $0.did == targetDID }) else {
+                error = "This account is already a member of “\(folder.name)”."
+                return
+            }
+
+            let keys = try await v3.store.keys()
+            let host = DriveSharedPetrelHost(account: account)
+            let service = DriveSharedFolderService(host: host)
+            guard let targetKey = try await service.fetchSharingKey(for: targetDID) else {
+                throw DriveError.recipientSharingNotEnabled(did: raw)
+            }
+            memberKeys[targetDID] = targetKey
+
+            var pinStore = try await v3.loadPinStore()
+            let (verification, _) = try pinStore.evaluate(did: targetDID, observedKey: targetKey, keys: keys)
+            if case .keyChanged = verification {
+                pendingInviteKeyChange = PendingInviteKeyChange(
+                    did: targetDID,
+                    handle: raw,
+                    role: inviteRole,
+                    publicKey: targetKey
+                )
+                return
+            }
+
+            let space = try SpaceRef(uriString: mount.spaceURI)
+            var workingPinStore = try await v3.loadPinStore()
+            let result = try await service.addMember(
+                did: targetDID,
+                handle: raw,
+                role: inviteRole,
+                to: space,
+                ownerDID: account.id,
+                driveKeys: keys,
+                currentKeyVersion: currentVersion,
+                currentFolderKey: currentFolderKey,
+                currentMemberList: currentMemberList,
+                pinStore: &workingPinStore
+            )
+            if !result.newPins.isEmpty {
+                try await v3.savePins(result.newPins, updating: workingPinStore)
+            }
+            loadedKeysByVersion[result.newKeyVersion] = result.folderKey
+            activeKeyVersion = result.newKeyVersion
+            loadedMemberList = result.updatedMemberList
+            members = result.updatedMemberList.members
+            inviteInput = ""
+            try await persistMountUpdate(
+                originalMount: mount,
+                keyVersion: result.newKeyVersion,
+                memberList: result.updatedMemberList
+            )
+            statusNotice = "Added @\(raw) as \(inviteRole.label) (key v\(result.newKeyVersion))."
+        } catch is CancellationError {
+            return
+        } catch DriveError.vaultLocked {
+            model.handleVaultLocked()
+        } catch {
+            self.error = DriveBrowser.describe(error)
+        }
+    }
+
+    @MainActor
+    private func confirmChangedKeyAndAdd(_ pending: PendingInviteKeyChange, mount: DriveSharedMount) async {
+        guard let account = model.account,
+              let v3 = model.remoteStorage as? DriveV3Storage,
+              let currentMemberList = loadedMemberList,
+              let currentVersion = activeKeyVersion,
+              let currentFolderKey = loadedKeysByVersion[currentVersion]
+        else { return }
+
+        busyMessage = "Adding collaborator…"
+        error = nil
+        statusNotice = nil
+        defer { busyMessage = nil }
+
+        do {
+            let keys = try await v3.store.keys()
+            var workingPinStore = try await v3.loadPinStore()
+            let confirmedPin = try workingPinStore.confirmChangedKey(
+                for: pending.did,
+                newKey: pending.publicKey,
+                keys: keys
+            )
+            let space = try SpaceRef(uriString: mount.spaceURI)
+            let service = DriveSharedFolderService(host: DriveSharedPetrelHost(account: account))
+            let result = try await service.addMember(
+                did: pending.did,
+                handle: pending.handle,
+                role: pending.role,
+                to: space,
+                ownerDID: account.id,
+                driveKeys: keys,
+                currentKeyVersion: currentVersion,
+                currentFolderKey: currentFolderKey,
+                currentMemberList: currentMemberList,
+                pinStore: &workingPinStore
+            )
+            try await v3.savePins([confirmedPin] + result.newPins, updating: workingPinStore)
+            loadedKeysByVersion[result.newKeyVersion] = result.folderKey
+            activeKeyVersion = result.newKeyVersion
+            loadedMemberList = result.updatedMemberList
+            members = result.updatedMemberList.members
+            pendingInviteKeyChange = nil
+            inviteInput = ""
+            try await persistMountUpdate(
+                originalMount: mount,
+                keyVersion: result.newKeyVersion,
+                memberList: result.updatedMemberList
+            )
+            statusNotice = "Confirmed key change and added @\(pending.handle) as \(pending.role.label)."
+        } catch is CancellationError {
+            return
+        } catch DriveError.vaultLocked {
+            model.handleVaultLocked()
+        } catch {
+            self.error = DriveBrowser.describe(error)
+        }
+    }
+
+    @MainActor
+    private func changeRole(of member: DriveSharedMember, to newRole: DriveSharedRole, mount: DriveSharedMount) async {
+        guard let account = model.account,
+              mount.role == .admin,
+              mount.ownerDID == account.id,
+              let currentMemberList = loadedMemberList,
+              let currentVersion = activeKeyVersion,
+              let currentFolderKey = loadedKeysByVersion[currentVersion],
+              let ownerIdentity = loadedOwnerIdentity
+        else {
+            error = "Refresh membership while unlocked as the folder owner before changing roles."
+            return
+        }
+
+        busyMessage = newRole == .view ? "Demoting & rotating key…" : "Updating role…"
+        error = nil
+        statusNotice = nil
+        defer { busyMessage = nil }
+
+        do {
+            let space = try SpaceRef(uriString: mount.spaceURI)
+            let host = DriveSharedPetrelHost(account: account)
+            let service = DriveSharedFolderService(host: host)
+
+            var recipientKeys: [String: DriveSharingPublicKey] = [account.id: ownerIdentity.publicKey]
+            for existing in currentMemberList.members where existing.did != account.id {
+                if let cached = memberKeys[existing.did] {
+                    recipientKeys[existing.did] = cached
+                } else if let fetched = try await service.fetchSharingKey(for: existing.did) {
+                    memberKeys[existing.did] = fetched
+                    recipientKeys[existing.did] = fetched
+                } else {
+                    throw DriveError.recipientSharingNotEnabled(did: existing.handle ?? existing.did)
+                }
+            }
+
+            var demotedLastHead: Int?
+            var demotedItems: [DriveV3Item] = []
+            var demotedContents: [UUID: [DriveV3Content]] = [:]
+            var ownerBlobCIDs: Set<String> = []
+
+            if member.role == .edit && newRole == .view {
+                let collected = try await collectEditorArtifacts(
+                    editorDID: member.did,
+                    in: space,
+                    host: host,
+                    ownerDID: account.id
+                )
+                demotedLastHead = collected.lastHead
+                demotedItems = collected.items
+                demotedContents = collected.contents
+                ownerBlobCIDs = collected.ownerBlobCIDs
+            }
+
+            let result = try await service.changeMemberRole(
+                did: member.did,
+                to: newRole,
+                in: space,
+                ownerDID: account.id,
+                ownerIdentity: ownerIdentity,
+                currentKeyVersion: currentVersion,
+                currentFolderKey: currentFolderKey,
+                currentMemberList: currentMemberList,
+                recipientKeys: recipientKeys,
+                demotedEditorLastHead: demotedLastHead,
+                demotedEditorItems: demotedItems,
+                demotedEditorContents: demotedContents,
+                ownerExistingBlobCIDs: ownerBlobCIDs,
+                mode: removalMode
+            )
+
+            loadedKeysByVersion[result.newKeyVersion] = result.newFolderKey
+            activeKeyVersion = result.newKeyVersion
+            loadedMemberList = result.updatedMemberList
+            members = result.updatedMemberList.members
+            try await persistMountUpdate(
+                originalMount: mount,
+                keyVersion: result.newKeyVersion,
+                memberList: result.updatedMemberList
+            )
+
+            let label = member.handle.map { "@\($0)" } ?? member.did
+            if member.role == .edit && newRole == .view {
+                statusNotice = "Changed \(label) to Viewer and rotated folder key to v\(result.newKeyVersion)."
+            } else {
+                statusNotice = "Changed \(label) to \(newRole.label) (key v\(result.newKeyVersion))."
+            }
+        } catch is CancellationError {
+            return
+        } catch DriveError.vaultLocked {
+            model.handleVaultLocked()
+        } catch {
+            self.error = DriveBrowser.describe(error)
+        }
+    }
+
+    private func collectEditorArtifacts(
+        editorDID: String,
+        in space: SpaceRef,
+        host: DriveSharedPetrelHost,
+        ownerDID: String
+    ) async throws -> (lastHead: Int?, items: [DriveV3Item], contents: [UUID: [DriveV3Content]], ownerBlobCIDs: Set<String>) {
+        let orderedKeys = try loadedKeysByVersion
+            .sorted { $0.key > $1.key }
+            .map { try DriveV3Keys(drive: $0.value, space: space.uriString()) }
+
+        var lastHead: Int?
+        var items: [DriveV3Item] = []
+        var contents: [UUID: [DriveV3Content]] = [:]
+        var ownerBlobCIDs: Set<String> = []
+
+        let headRecords = try await host.listRecords(in: space, repo: editorDID, kind: .head)
+        for listed in headRecords {
+            guard let raw = listed.record else { continue }
+            for keySet in orderedKeys {
+                if let head = try? DriveV3Codec.head(raw, key: listed.key, keySet) {
+                    lastHead = max(lastHead ?? 0, head.sequence)
+                    break
+                }
+            }
+        }
+
+        let itemRecords = try await host.listRecords(in: space, repo: editorDID, kind: .item)
+        for listed in itemRecords {
+            guard let raw = listed.record else { continue }
+            for keySet in orderedKeys {
+                if let (entry, _) = try? DriveV3Codec.entry(raw, key: listed.key, keySet),
+                   case .item(let item) = entry {
+                    items.append(item)
+                    break
+                }
+            }
+        }
+
+        let memberContentRecords = try await host.listRecords(in: space, repo: editorDID, kind: .content)
+        let memberContentByKey = Dictionary(
+            memberContentRecords.compactMap { entry in
+                entry.record.map { (entry.key, $0) }
+            },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        for item in items {
+            for version in item.versions {
+                var opened: [DriveV3Content] = []
+                for ref in version.content {
+                    guard let raw = memberContentByKey[ref.key] else { continue }
+                    for keySet in orderedKeys {
+                        if let content = try? DriveV3Codec.content(raw, ref: ref, keySet) {
+                            opened.append(content)
+                            break
+                        }
+                    }
+                }
+                if !opened.isEmpty {
+                    contents[version.id] = opened
+                }
+            }
+        }
+
+        if removalMode == .copyBeforeRemoval {
+            let ownerContentRecords = try await host.listRecords(in: space, repo: ownerDID, kind: .content)
+            for listed in ownerContentRecords {
+                guard let raw = listed.record,
+                      case .object(let fields) = try? raw.toData(),
+                      case .array(let blobs) = fields["blobs"] else { continue }
+                for blob in blobs {
+                    if case .object(let dict) = blob {
+                        if case .link(let refLink) = dict["ref"] {
+                            ownerBlobCIDs.insert(refLink.cid.string)
+                        } else if case .object(let refObj) = dict["ref"],
+                                  let cid = refObj["$link"]?.stringValue {
+                            ownerBlobCIDs.insert(cid)
+                        }
+                    }
+                }
+            }
+        }
+
+        return (lastHead, items, contents, ownerBlobCIDs)
+    }
+
+    @MainActor
     private func removeMember(_ member: DriveSharedMember, mount: DriveSharedMount) async {
         guard let account = model.account,
               mount.role == .admin,
@@ -1219,10 +1843,10 @@ struct DriveManageSharedFolderSheet: View {
             return
         }
 
-        busy = true
+        busyMessage = "Rotating key…"
         error = nil
         statusNotice = nil
-        defer { busy = false }
+        defer { busyMessage = nil }
 
         do {
             let space = try SpaceRef(uriString: mount.spaceURI)
@@ -1231,15 +1855,15 @@ struct DriveManageSharedFolderSheet: View {
 
             var recipientKeys: [String: DriveSharingPublicKey] = [account.id: ownerIdentity.publicKey]
             for remaining in currentMemberList.members where remaining.did != member.did && remaining.did != account.id {
-                guard let pubKey = try await service.fetchSharingKey(for: remaining.did) else {
+                if let cached = memberKeys[remaining.did] {
+                    recipientKeys[remaining.did] = cached
+                } else if let pubKey = try await service.fetchSharingKey(for: remaining.did) {
+                    memberKeys[remaining.did] = pubKey
+                    recipientKeys[remaining.did] = pubKey
+                } else {
                     throw DriveError.recipientSharingNotEnabled(did: remaining.handle ?? remaining.did)
                 }
-                recipientKeys[remaining.did] = pubKey
             }
-
-            let orderedKeys = try loadedKeysByVersion
-                .sorted { $0.key > $1.key }
-                .map { try DriveV3Keys(drive: $0.value, space: space.uriString()) }
 
             var removedLastHead: Int?
             var removedItems: [DriveV3Item] = []
@@ -1247,72 +1871,16 @@ struct DriveManageSharedFolderSheet: View {
             var ownerBlobCIDs: Set<String> = []
 
             if member.role.canWrite {
-                let headRecords = try await host.listRecords(in: space, repo: member.did, kind: .head)
-                for listed in headRecords {
-                    guard let raw = listed.record else { continue }
-                    for keySet in orderedKeys {
-                        if let head = try? DriveV3Codec.head(raw, key: listed.key, keySet) {
-                            removedLastHead = max(removedLastHead ?? 0, head.sequence)
-                            break
-                        }
-                    }
-                }
-
-                let itemRecords = try await host.listRecords(in: space, repo: member.did, kind: .item)
-                for listed in itemRecords {
-                    guard let raw = listed.record else { continue }
-                    for keySet in orderedKeys {
-                        if let (entry, _) = try? DriveV3Codec.entry(raw, key: listed.key, keySet),
-                           case .item(let item) = entry {
-                            removedItems.append(item)
-                            break
-                        }
-                    }
-                }
-
-                let memberContentRecords = try await host.listRecords(in: space, repo: member.did, kind: .content)
-                let memberContentByKey = Dictionary(
-                    memberContentRecords.compactMap { entry in
-                        entry.record.map { (entry.key, $0) }
-                    },
-                    uniquingKeysWith: { _, latest in latest }
+                let collected = try await collectEditorArtifacts(
+                    editorDID: member.did,
+                    in: space,
+                    host: host,
+                    ownerDID: account.id
                 )
-                for item in removedItems {
-                    for version in item.versions {
-                        var opened: [DriveV3Content] = []
-                        for ref in version.content {
-                            guard let raw = memberContentByKey[ref.key] else { continue }
-                            for keySet in orderedKeys {
-                                if let content = try? DriveV3Codec.content(raw, ref: ref, keySet) {
-                                    opened.append(content)
-                                    break
-                                }
-                            }
-                        }
-                        if !opened.isEmpty {
-                            removedContents[version.id] = opened
-                        }
-                    }
-                }
-
-                if removalMode == .copyBeforeRemoval {
-                    let ownerContentRecords = try await host.listRecords(in: space, repo: account.id, kind: .content)
-                    for listed in ownerContentRecords {
-                        guard let raw = listed.record,
-                              case .object(let fields) = try? raw.toData(),
-                              case .array(let blobs) = fields["blobs"] else { continue }
-                        for blob in blobs {
-                            if case .object(let dict) = blob {
-                                if case .link(let refLink) = dict["ref"] {
-                                    ownerBlobCIDs.insert(refLink.cid.string)
-                                } else if case .object(let refObj) = dict["ref"],
-                                          let cid = refObj["$link"]?.stringValue {
-                                    ownerBlobCIDs.insert(cid)
-                                }
-                            }
-                        }
-                    }
-                }
+                removedLastHead = collected.lastHead
+                removedItems = collected.items
+                removedContents = collected.contents
+                ownerBlobCIDs = collected.ownerBlobCIDs
             }
 
             let result = try await service.removeMember(
@@ -1336,6 +1904,12 @@ struct DriveManageSharedFolderSheet: View {
             let opened = try result.newFolderKeyRecord.openWithFolderKey(result.newFolderKey, spaceURI: space.uriString())
             loadedMemberList = opened.memberList
             members = opened.memberList.members
+
+            try await persistMountUpdate(
+                originalMount: mount,
+                keyVersion: result.newKeyVersion,
+                memberList: opened.memberList
+            )
 
             let label = member.handle ?? member.did
             if !result.atRiskItemNames.isEmpty {
