@@ -46,7 +46,7 @@ extension DriveSection {
 }
 
 public enum GlobalDestination: String, Hashable, Sendable, Codable {
-    case localDrive, localRecent, localStarred, localTrash, recovery, localActivity
+    case localDrive, localRecent, localStarred, localTrash, recovery, localActivity, finderSync
     case openPublicRepository, openSpace, addAccount
 }
 
@@ -119,7 +119,7 @@ public enum BrowserSource: Hashable, Sendable, Codable {
             switch destination {
             case .openPublicRepository, .openSpace:
                 return true
-            case .localDrive, .localRecent, .localStarred, .localTrash, .recovery, .localActivity, .addAccount:
+            case .localDrive, .localRecent, .localStarred, .localTrash, .recovery, .localActivity, .finderSync, .addAccount:
                 return false
             }
         }
@@ -297,6 +297,7 @@ public enum DriveDeepLinkRoute: Equatable, Hashable, Sendable {
     case sync(target: DriveDeepLinkTarget)
     case reconnect(accountDID: String?)
     case settings(tab: DriveSettingsTab, accountDID: String?)
+    case finderSync(domainID: String?, connectAccount: Bool)
     case backups(accountDID: String?)
     case activity(accountDID: String?)
 
@@ -381,6 +382,13 @@ public enum DriveDeepLinkRoute: Equatable, Hashable, Sendable {
             return .reconnect(accountDID: explicitTarget.accountDID ?? remainingPath.first?.nonEmptyOrNil)
         case "finder":
             return .settings(tab: .finder, accountDID: explicitTarget.accountDID)
+        case "finder-sync":
+            let connect = query["connect"]?.lowercased()
+            let showConnect = connect == "1" || connect == "true" || connect == "yes"
+            return .finderSync(
+                domainID: explicitTarget.domainID ?? remainingPath.first?.nonEmptyOrNil,
+                connectAccount: showConnect
+            )
         case "settings", "preferences":
             let rawTab = (query["tab"] ?? remainingPath.first)?.lowercased()
             let tab = rawTab.flatMap(DriveSettingsTab.init(rawValue:)) ?? .general
@@ -436,6 +444,14 @@ public enum DriveDeepLinkRoute: Equatable, Hashable, Sendable {
             components.path = "/\(tab.rawValue)"
             if let accountDID = accountDID?.nonEmptyOrNil {
                 items.append(URLQueryItem(name: "account", value: accountDID))
+            }
+        case .finderSync(let domainID, let connectAccount):
+            components.host = "finder-sync"
+            if let domainID = domainID?.nonEmptyOrNil {
+                items.append(URLQueryItem(name: "domain", value: domainID))
+            }
+            if connectAccount {
+                items.append(URLQueryItem(name: "connect", value: "1"))
             }
         case .backups(let accountDID):
             components.host = "backups"

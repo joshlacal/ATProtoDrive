@@ -192,6 +192,8 @@ public final class BrowserSession {
 
     var isLocationPickerPresented = false
     public var isAddAccountSheetPresented = false
+    public var finderUtilitySelectedDomainID: String?
+    public var isFinderUtilityConnectAccountExpanded = false
     var isOpenPublicRepositorySheetPresented = false
     var isOpenSpaceSheetPresented = false
     var activeDriveDropTarget: DriveSidebarDropTarget?
@@ -201,6 +203,19 @@ public final class BrowserSession {
     private(set) var requestedDriveLensToken = 0
     var pendingDriveAction: DrivePendingAction?
     private(set) var pendingDriveActionToken = 0
+
+    public func openFinderSyncUtility(
+        selectingDomainID domainID: String? = nil,
+        showConnectAccount: Bool = false
+    ) {
+        if let domainID, !domainID.isEmpty {
+            finderUtilitySelectedDomainID = domainID
+        }
+        if showConnectAccount {
+            isFinderUtilityConnectAccountExpanded = true
+        }
+        goToLocation(.global(.finderSync))
+    }
 
     func requestDriveLens(_ lens: DriveWorkspaceLens, for accountDID: String) {
         if selectedSource?.accountDriveDID != accountDID {
