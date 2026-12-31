@@ -1,9 +1,18 @@
+#if os(macOS)
 import AppKit
+#else
+import CoreGraphics
+import ImageIO
+#endif
 import FileProvider
 import Foundation
 import Testing
 import UniformTypeIdentifiers
+#if os(iOS)
+@testable import DriveMobile
+#else
 @testable import ATProtoDrive
+#endif
 
 private final class TestItemTemplate: NSObject, NSFileProviderItem, @unchecked Sendable {
     let itemIdentifier: NSFileProviderItemIdentifier
@@ -77,6 +86,41 @@ struct DriveFileProviderEngineTests {
         )
         return (engine, recorder, stateStore)
     }
+
+    #if os(iOS)
+    @Test func mobileLargeFileIsStreamedAndCancellationLeavesNoOutput() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let (engine, _, _) = makeLocalEngine(dir)
+        let source = try dir.file("large.bin", bytes: Data())
+        let writer = try FileHandle(forWritingTo: source)
+        let count = 128
+        for index in 0..<count {
+            try writer.write(contentsOf: Data(repeating: UInt8(index), count: DriveFormat.blockSize))
+        }
+        try writer.close()
+        let length = Int64(DriveFormat.blockSize * count)
+        let file = try await engine.createItem(
+            basedOn: TestItemTemplate(name: "large.bin", type: .data, size: length),
+            fields: [.filename, .contents], contents: source)
+        let folder = dir.root.appendingPathComponent("materializations")
+        let cancelled = Progress(totalUnitCount: length)
+        cancelled.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await engine.fetchContents(for: file.itemIdentifier, destinationDirectory: folder, progress: cancelled)
+        }
+        #expect(!FileManager.default.fileExists(atPath: folder.path))
+        let fetched = try await engine.fetchContents(for: file.itemIdentifier, destinationDirectory: folder)
+        let reader = try FileHandle(forReadingFrom: fetched.url)
+        defer { try? reader.close() }
+        for index in 0..<count {
+            let part = try reader.read(upToCount: DriveFormat.blockSize)
+            #expect(part == Data(repeating: UInt8(index), count: DriveFormat.blockSize))
+        }
+        #expect(try reader.offset() == UInt64(length))
+        #expect(DriveFileProviderEngine.maxConcurrentBlockDownloads * DriveFormat.blockSize <= 3 * 1024 * 1024)
+    }
+    #endif
 
     @Test func enumerateRootSubfolderTrashAndPagination() async throws {
         let dir = try DriveTestDirectory()
@@ -385,6 +429,7 @@ struct DriveFileProviderEngineTests {
         #expect(reappeared?.isItemTrashed == false)
     }
 
+    #if os(macOS)
     @Test func thumbnailAndCustomStarAction() async throws {
         let dir = try DriveTestDirectory()
         defer { dir.cleanUp() }
@@ -418,6 +463,7 @@ struct DriveFileProviderEngineTests {
         #expect(unstarred?.decorations?.contains(DriveDecorationID.starred) != true)
     }
 
+    #endif
     @Test func scopedConflictBadgesOnlyMarkConflictingItemsAndAncestorsAndClearOnResolution() async throws {
         let dir = try DriveTestDirectory()
         defer { dir.cleanUp() }
@@ -827,6 +873,83 @@ struct DriveFileProviderEngineTests {
         #expect(await stateStore.hasSnapshot(forGeneration: catalog.revision, stateVersion: page2.syncAnchor.stateVersion))
     }
 
+    @Test func catalogLevelConflictReconcilesAcrossReplicaDomainStateAndSharedConfig() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let accountDID = "did:plc:engineconflict-\(UUID().uuidString.lowercased())"
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: accountDID)
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let offlineRoot = dir.root.appendingPathComponent("Offline")
+        let locksRoot = dir.root.appendingPathComponent("Locks")
+
+        let serverA = DriveTestSpace().drive()
+        var initial = DriveCatalog()
+        _ = try initial.createFolder(named: "Initial", parent: nil)
+        _ = try await serverA.save(initial, replacing: DriveCatalog(), from: dir.disk)
+        let divergedServerB = DriveTestSpace().drive()
+
+        actor RemoteBox {
+            var current: any DriveStorage
+            init(_ storage: any DriveStorage) { self.current = storage }
+            func set(_ storage: any DriveStorage) { self.current = storage }
+            func get() -> any DriveStorage { current }
+        }
+        let remoteBox = RemoteBox(serverA)
+
+        let replica = DriveReplica(root: offlineRoot, account: accountDID)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: stateRoot)
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        let recorder = SignalRecorder()
+
+        let engine = DriveFileProviderEngine(
+            domainID: domainID,
+            displayName: "My Drive - conflict.test",
+            backend: .cloud(
+                accountDID: accountDID,
+                replica: replica,
+                remoteProvider: { await remoteBox.get() },
+                remoteLockURL: DriveCrossProcessLock.remoteLockURL(forAccountDID: accountDID, locksRoot: locksRoot)
+            ),
+            stateStore: stateStore,
+            configStore: configStore,
+            onNotifyChange: { id, ws in recorder.record(id, ws) }
+        )
+
+        try await engine.ensureInitialized()
+        #expect(await stateStore.hasConflict() == false)
+        #expect(configStore.loadStatus(for: domainID)?.state == .upToDate)
+
+        // Point remote to a diverged drive (revision 0 < base revision 1) to trigger DriveError.offlineConflict.
+        await remoteBox.set(divergedServerB)
+        await engine.invalidateRemoteStorage()
+        let notificationsBefore = recorder.count
+        await #expect(throws: DriveError.offlineConflict) {
+            _ = try await engine.syncWithRemote(force: true)
+        }
+
+        // Authoritative replica, domain state store, sync anchor, and shared config status must all mirror the conflict.
+        let conflictedSnapshot = try #require(try await replica.snapshot())
+        #expect(conflictedSnapshot.status.catalogLevelConflict == true)
+        #expect(conflictedSnapshot.status.hasConflicts == true)
+        #expect(await stateStore.hasCatalogLevelConflict() == true)
+        #expect(await stateStore.hasConflict() == true)
+        #expect(await stateStore.currentAnchor(generation: conflictedSnapshot.catalog.revision).conflictFlag == true)
+        #expect(configStore.loadStatus(for: domainID)?.state == .conflict)
+        #expect(recorder.count > notificationsBefore)
+
+        // Resolving via preserveAndRefresh + sync clears all three stores back to upToDate.
+        _ = try await replica.preserveAndRefresh(with: divergedServerB, owner: accountDID, library: dir.disk)
+        _ = try await engine.syncWithRemote(force: true)
+        let resolvedSnapshot = try #require(try await replica.snapshot())
+        #expect(resolvedSnapshot.status.catalogLevelConflict == false)
+        #expect(resolvedSnapshot.status.hasConflicts == false)
+        #expect(await stateStore.hasCatalogLevelConflict() == false)
+        #expect(await stateStore.hasConflict() == false)
+        #expect(await stateStore.currentAnchor(generation: resolvedSnapshot.catalog.revision).conflictFlag == false)
+        #expect(configStore.loadStatus(for: domainID)?.state == .upToDate)
+    }
+
     private func makeTestPDFData() throws -> Data {
         let output = NSMutableData()
         guard let consumer = CGDataConsumer(data: output as CFMutableData) else {
@@ -899,6 +1022,7 @@ struct DriveFileProviderEngineTests {
         #expect(hiddenThumb == nil)
     }
 
+    #if os(macOS)
     @Test func cloudQuickLookThumbnailSkipsUnhydratedFilesToAvoidSurpriseDownloads() async throws {
         let dir = try DriveTestDirectory()
         defer { dir.cleanUp() }
@@ -1090,6 +1214,7 @@ struct DriveFileProviderEngineTests {
         #expect(stillPinned.userInfo?["atdPinned"] as? Bool == true)
     }
 
+    #endif
     @Test func itemMetadataCapabilitiesSharedReadOnlyUploadingErrorAndErrorDomains() async throws {
         let dir = try DriveTestDirectory()
         defer { dir.cleanUp() }
@@ -1228,7 +1353,11 @@ struct DriveFileProviderEngineTests {
             )
             Issue.record("Expected versionNoLongerAvailable")
         } catch let fpError as NSFileProviderError {
+            #if os(iOS)
+            #expect(fpError.code == .noSuchItem)
+            #else
             #expect(fpError.code == .versionNoLongerAvailable)
+            #endif
         }
 
         // Trash the folder (making the nested file indirectly trashed), then delete the nested child cleanly
@@ -1255,6 +1384,7 @@ struct DriveFileProviderEngineTests {
         #expect(await !stateStore.hiddenTrashIDs().isEmpty)
     }
 
+    #if os(macOS)
     @Test func teamDriveEnsureInitializedAuthRetryUsesReplicaOwnerKey() async throws {
         let dir = try DriveTestDirectory()
         defer { dir.cleanUp() }
@@ -1314,6 +1444,7 @@ struct DriveFileProviderEngineTests {
         #expect(teamFile.isShared == true)
     }
 
+    #endif
     @Test func crossProcessDomainStateAndStatusStoresSerializeConcurrentWriters() async throws {
         let dir = try DriveTestDirectory()
         defer { dir.cleanUp() }
@@ -1378,6 +1509,7 @@ struct DriveFileProviderEngineTests {
         #expect(DriveDeepLink.settingsURL(tab: "finder").absoluteString == "atprotodrive://settings/finder")
     }
 
+    #if os(macOS)
     @Test func extensionInfoPlistCustomActionsAndActivationPredicatesEvaluateAgainstItems() throws {
         // Locate ATProtoDriveFileProvider/Info.plist relative to this test file
         let thisFile = URL(fileURLWithPath: #filePath)
@@ -1487,6 +1619,7 @@ struct DriveFileProviderEngineTests {
         #expect(!matches(DriveCustomActionID.evictLocal, items: [trashedItem]))
     }
 
+    #endif
     @Test func isUploadingUpdatesMetadataVersionAndMatchesMakeStamp() throws {
         var catalog = DriveCatalog()
         let itemID = UUID()
@@ -1541,6 +1674,7 @@ struct DriveFileProviderEngineTests {
         #expect(uploadingStamp != idleStamp)
     }
 
+    #if os(macOS)
     @Test func syncWithRemoteSignalsWorkingSetDuringActiveUploadAndClearsOnCompletion() async throws {
         actor GatedCloudStorage: DriveStorage {
             let underlying: any DriveStorage
@@ -1705,4 +1839,5 @@ struct DriveFileProviderEngineTests {
         #expect(!finalItem.isUploading)
         #expect(finalItem.isUploaded)
     }
+    #endif
 }

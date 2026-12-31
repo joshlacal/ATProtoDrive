@@ -278,19 +278,32 @@ struct LabyrinthRecoveryCode: Equatable, Sendable {
         return previous
     }
 
-    /// Formats a clean, printable/exportable plain-text Labyrinth recovery card.
+    /// Formats a clean, printable/exportable plain-text Labyrinth recovery card
+    /// for either a live My Drive Space or an offline `.atdlock` encrypted backup.
     static func formatRecoveryCardText(
         code: LabyrinthRecoveryCode,
-        accountHandle: String?,
-        spaceURI: String?
+        accountHandle: String? = nil,
+        spaceURI: String? = nil,
+        archiveFilename: String? = nil
     ) -> String {
         let row1 = (0..<4).map { code.segment(at: $0) }.joined(separator: "-")
         let row2 = (4..<8).map { code.segment(at: $0) }.joined(separator: "-")
-        var lines: [String] = [
-            "ATProtoDrive — Labyrinth My Drive Recovery Card",
-            "================================================",
-            "",
-        ]
+        let trimmedArchive = archiveFilename?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isArchive = trimmedArchive.map { !$0.isEmpty } ?? false
+        var lines: [String] = isArchive
+            ? [
+                "ATProtoDrive — Labyrinth Encrypted Backup Recovery Card",
+                "=======================================================",
+                "",
+            ]
+            : [
+                "ATProtoDrive — Labyrinth My Drive Recovery Card",
+                "================================================",
+                "",
+            ]
+        if let trimmedArchive, !trimmedArchive.isEmpty {
+            lines.append("Backup:  \(trimmedArchive)")
+        }
         if let accountHandle, !accountHandle.isEmpty {
             lines.append("Account: \(accountHandle)")
         }
@@ -305,8 +318,13 @@ struct LabyrinthRecoveryCode: Equatable, Sendable {
         lines.append("Groups 1–4: \(row1)")
         lines.append("Groups 5–8: \(row2)")
         lines.append("")
-        lines.append("Keep this recovery card somewhere separate and safe.")
-        lines.append("ATProtoDrive cannot recover your encrypted My Drive if this code is lost.")
+        if isArchive {
+            lines.append("Keep this recovery card somewhere separate and safe from the .atdlock file.")
+            lines.append("ATProtoDrive cannot open this encrypted backup if this code is lost.")
+        } else {
+            lines.append("Keep this recovery card somewhere separate and safe.")
+            lines.append("ATProtoDrive cannot recover your encrypted My Drive if this code is lost.")
+        }
         return lines.joined(separator: "\n") + "\n"
     }
 }

@@ -51,6 +51,7 @@ struct DriveFileCommands: Sendable {
     let moveToTrashTitle: String
     let copy: (@MainActor @Sendable () -> Void)?
     let paste: (@MainActor @Sendable () -> Void)?
+    let selectAll: (@MainActor @Sendable () -> Void)?
 
     init(
         newFolder: (@MainActor @Sendable () -> Void)? = nil,
@@ -68,7 +69,8 @@ struct DriveFileCommands: Sendable {
         moveToTrash: (@MainActor @Sendable () -> Void)? = nil,
         moveToTrashTitle: String = "Move to Trash",
         copy: (@MainActor @Sendable () -> Void)? = nil,
-        paste: (@MainActor @Sendable () -> Void)? = nil
+        paste: (@MainActor @Sendable () -> Void)? = nil,
+        selectAll: (@MainActor @Sendable () -> Void)? = nil
     ) {
         self.newFolder = newFolder
         self.newFolderWithSelection = newFolderWithSelection
@@ -86,6 +88,7 @@ struct DriveFileCommands: Sendable {
         self.moveToTrashTitle = moveToTrashTitle
         self.copy = copy
         self.paste = paste
+        self.selectAll = selectAll
     }
 }
 
@@ -116,6 +119,7 @@ struct DriveCommandEligibility: Equatable, Sendable {
     let moveToTrashTitle: String
     let canCopy: Bool
     let canPaste: Bool
+    let canSelectAll: Bool
 
     static func evaluate(
         loaded: Bool,
@@ -129,7 +133,8 @@ struct DriveCommandEligibility: Equatable, Sendable {
         singleItemIsArchive: Bool,
         canInlineRenameSingle: Bool,
         isMountedInFinder: Bool,
-        canPasteFromPasteboard: Bool
+        canPasteFromPasteboard: Bool,
+        visibleCount: Int = 0
     ) -> DriveCommandEligibility {
         let activeSelection = loaded && selectionCount > 0
         let activeNonTrashSelection = activeSelection && !inTrash
@@ -151,7 +156,8 @@ struct DriveCommandEligibility: Equatable, Sendable {
             canMoveToTrash: activeSelection && !readOnly && !hasModalOperation && (!inTrash || canDelete),
             moveToTrashTitle: inTrash ? "Delete Permanently…" : "Move to Trash",
             canCopy: activeNonTrashSelection && !readOnly,
-            canPaste: canAdd && canPasteFromPasteboard
+            canPaste: canAdd && canPasteFromPasteboard,
+            canSelectAll: loaded && visibleCount > 0 && !hasModalOperation
         )
     }
 }
@@ -173,6 +179,8 @@ extension FocusedValues {
 }
 
 public struct BrowserCommands: Commands {
+    private let accountStore: AccountStore
+    private let recentRepositoryStore: RecentRepositoryStore
     @AppStorage(BrowserPreferences.showDeveloperToolsKey) private var showDeveloperTools = false
     @FocusedValue(\.driveTextDraft) private var editor
     @FocusedValue(\.folderBrowser) private var folderBrowser
@@ -195,12 +203,39 @@ public struct BrowserCommands: Commands {
     @FocusedValue(\.driveOpen) private var driveOpen
     @FocusedValue(\.enclosingFolderSession) private var enclosingFolderSession
 
+    private var effectiveShowDeveloperTools: Bool {
+        showDeveloperTools || session?.forceDeveloperTools == true
+    }
+
     private var isTextResponderOrSheet: Bool {
         guard let window = NSApp.keyWindow else { return true }
         return window.sheetParent != nil || window.attachedSheet != nil || window.firstResponder is NSTextView
     }
 
-    public init() {}
+    public init(
+        accountStore: AccountStore,
+        recentRepositoryStore: RecentRepositoryStore
+    ) {
+        self.accountStore = accountStore
+        self.recentRepositoryStore = recentRepositoryStore
+    }
+
+    @ViewBuilder
+    private func goDestinationButton(for row: DriveSidebarRow) -> some View {
+        Button(row.title, systemImage: row.symbolName) {
+            switch row.source {
+            case .global(.openPublicRepository):
+                session?.presentOmniPalette(intent: .openPublicRepository)
+            case .global(.openSpace):
+                session?.presentOmniPalette(intent: .openSpace)
+            case .global(.addAccount):
+                session?.isAddAccountSheetPresented = true
+            default:
+                session?.goToLocation(row.source)
+            }
+        }
+        .disabled(editor != nil || session == nil || session?.isLocationPickerPresented == true)
+    }
 
     public var body: some Commands {
         SidebarCommands()
@@ -339,20 +374,27 @@ public struct BrowserCommands: Commands {
             }
 
             Divider()
-            ForEach(DriveSidebarProjection.rows(accounts: [], openedRepositories: [], showDeveloperTools: showDeveloperTools)) { row in
-                Button(row.title, systemImage: row.symbolName) {
-                    switch row.source {
-                    case .global(.openPublicRepository):
-                        session?.presentOmniPalette(intent: .openPublicRepository)
-                    case .global(.openSpace):
-                        session?.presentOmniPalette(intent: .openSpace)
-                    case .global(.addAccount):
-                        session?.isAddAccountSheetPresented = true
-                    default:
-                        session?.goToLocation(row.source)
+            let goGroups = DriveSidebarProjection.groupedRows(
+                from: DriveSidebarProjection.rows(
+                    accounts: DriveSidebarProjection.accountSummaries(from: accountStore),
+                    openedRepositories: (session?.openedPublicRepositories ?? []) + recentRepositoryStore.entries,
+                    showDeveloperTools: effectiveShowDeveloperTools
+                )
+            )
+            ForEach(goGroups) { group in
+                if group.section == .library {
+                    Section(group.title) {
+                        ForEach(group.rows) { row in
+                            goDestinationButton(for: row)
+                        }
+                    }
+                } else {
+                    Menu(group.title) {
+                        ForEach(group.rows) { row in
+                            goDestinationButton(for: row)
+                        }
                     }
                 }
-                .disabled(editor != nil || session == nil || session?.isLocationPickerPresented == true)
             }
         }
 
@@ -416,33 +458,50 @@ public struct BrowserCommands: Commands {
         }
 
         CommandGroup(replacing: .pasteboard) {
+            let isFileCanvas = !isTextResponderOrSheet && fileCommands != nil
+
             Button("Cut") {
+                guard isTextResponderOrSheet || fileCommands == nil else { return }
                 NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: nil)
             }
             .keyboardShortcut("x", modifiers: .command)
+            .disabled(isFileCanvas)
 
             Button("Copy") {
-                if !isTextResponderOrSheet, let copy = fileCommands?.copy {
-                    copy()
+                if !isTextResponderOrSheet, let fileCommands {
+                    fileCommands.copy?()
                 } else {
                     NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil)
                 }
             }
             .keyboardShortcut("c", modifiers: .command)
+            .disabled(isFileCanvas && fileCommands?.copy == nil)
 
             Button("Paste") {
-                if !isTextResponderOrSheet, let paste = fileCommands?.paste {
-                    paste()
+                if !isTextResponderOrSheet, let fileCommands {
+                    fileCommands.paste?()
                 } else {
                     NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
                 }
             }
             .keyboardShortcut("v", modifiers: .command)
+            .disabled(isFileCanvas && fileCommands?.paste == nil)
+
+            Button("Delete") {
+                guard isTextResponderOrSheet || fileCommands == nil else { return }
+                NSApp.sendAction(#selector(NSText.delete(_:)), to: nil, from: nil)
+            }
+            .disabled(isFileCanvas)
 
             Button("Select All") {
-                NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
+                if !isTextResponderOrSheet, let fileCommands {
+                    fileCommands.selectAll?()
+                } else {
+                    NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
+                }
             }
             .keyboardShortcut("a", modifiers: .command)
+            .disabled(isFileCanvas && fileCommands?.selectAll == nil)
         }
 
         CommandGroup(after: .pasteboard) {

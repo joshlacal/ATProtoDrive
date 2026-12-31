@@ -323,6 +323,8 @@ enum DriveFiles {
     /// All writes are beneath a new private directory. Nothing is published before
     /// every requested block is present, verified and closed. An existing file wins.
     static func export(_ subset: DriveCatalog, from storage: any DriveReadable, to directory: URL,
+                       trustOrigin: DriveTrustOrigin = .localPersonal,
+                       applyQuarantine: DriveQuarantine.Applier = DriveQuarantine.applyAttribute(to:),
                        maximumExpandedBytes: Int64 = DriveFormat.maximumExpandedBytes,
                        expansionBaselineBytes: Int64 = DriveFormat.expansionBaselineBytes,
                        maximumExpansionFactor: Int64 = DriveFormat.maximumExpansionFactor,
@@ -395,6 +397,8 @@ enum DriveFiles {
             try Task.checkCancellation()
             guard let outputURL = paths[item.id] else { throw DriveError.invalidLocation }
             try manager.setAttributes([.modificationDate: item.current?.date ?? item.modified], ofItemAtPath: outputURL.path)
+            // Bundles such as .app are folders, so tag those as well as files.
+            try DriveQuarantine.applyIfRequired(for: trustOrigin, to: outputURL, applier: applyQuarantine)
         }
         let ready = roots.count == 1 ? paths[roots[0].id] ?? stage : stage
         try manager.moveItem(at: ready, to: output)
@@ -407,6 +411,8 @@ enum DriveFiles {
         _ subset: DriveCatalog,
         from storage: any DriveReadable,
         to destinationURL: URL,
+        trustOrigin: DriveTrustOrigin = .localPersonal,
+        applyQuarantine: DriveQuarantine.Applier = DriveQuarantine.applyAttribute(to:),
         maximumExpandedBytes: Int64 = DriveFormat.maximumExpandedBytes,
         expansionBaselineBytes: Int64 = DriveFormat.expansionBaselineBytes,
         maximumExpansionFactor: Int64 = DriveFormat.maximumExpansionFactor,
@@ -477,6 +483,8 @@ enum DriveFiles {
             try Task.checkCancellation()
             guard let outputURL = paths[item.id] else { throw DriveError.invalidLocation }
             try manager.setAttributes([.modificationDate: item.current?.date ?? item.modified], ofItemAtPath: outputURL.path)
+            // Bundles such as .app are folders, so tag those as well as files.
+            try DriveQuarantine.applyIfRequired(for: trustOrigin, to: outputURL, applier: applyQuarantine)
         }
         guard let ready = paths[roots[0].id] else { throw DriveError.invalidLocation }
         try manager.moveItem(at: ready, to: destinationURL)
