@@ -118,8 +118,8 @@ The live public enumeration smoke test is opt-in: prefix the test command with `
 
 GitHub Actions enforces tiered checks on pull requests targeting `main` without changing the local sibling-directory layout:
 
-- **`.github/workflows/ci.yml`** runs on every pull request and push to `main` alongside the pre-commit lint workflow (`.github/workflows/lint.yml`):
-  - **`Linux Rust & Script Checks` (`ubuntu-latest`)**: validates `.github/sibling-pins.json`, tests and lints `.github/scripts/`, runs `./script/verify_release_no_xctest.sh`, checks out the pinned Rust siblings (`labyrinth`, `Petrel`, `catbird-atproto`), and runs `cargo clippy --locked --all-features --all-targets -- -D warnings`, `cargo test --locked --all-features`, and a Linux `atd-recover` smoke test against `Practice.atdlock` (`script/` `shellcheck`/`ruff` and `DriveLabyrinth/` `rustfmt` are enforced by `.github/workflows/lint.yml`).
+- **`.github/workflows/ci.yml`** runs on every pull request and push to `main` alongside the lint workflow (`.github/workflows/lint.yml`, which runs **`Pre-commit checks`** on `ubuntu-latest` and **`Swift Lint & Format`** on macOS):
+  - **`Linux Rust & Script Checks` (`ubuntu-latest`)**: validates `.github/sibling-pins.json`, tests and lints `.github/scripts/`, runs `./script/verify_release_no_xctest.sh`, checks out the pinned Rust siblings (`labyrinth`, `Petrel`, `catbird-atproto`), and runs `cargo clippy --locked --all-features --all-targets -- -D warnings`, `cargo test --locked --all-features`, and a Linux `atd-recover` smoke test against `Practice.atdlock` (`script/` and `.github/scripts/` `shellcheck`/`ruff`, `DriveLabyrinth/` `rustfmt`, and macOS `swiftlint`/`swift-format` are enforced by `.github/workflows/lint.yml`).
   - **`macOS Build, Tests & Recovery` (`macos-15`)**: checks out all four pinned siblings (`Petrel`, `Swan`, `labyrinth`, `catbird-atproto`) adjacent to `ATProtoDrive`, runs `xcodebuild test` with `-skipMacroValidation` and `CODE_SIGNING_ALLOWED=NO`, exports the standalone recovery fixtures via `xcrun xcresulttool`, and verifies them with `script/test_recovery.py`.
 - **`.github/workflows/swan-integration.yml`** (`macOS Swan Integration` on `macos-15`) runs `./script/test_swan.sh` on pull requests touching `ATProtoDrive/Drive/`, `ATProtoDrive/Spaces/`, `Integration/Swan/`, `script/test_swan.sh`, or `.github/sibling-pins.json`, as well as on pushes to `main` and nightly schedules.
 - **Updating sibling pins**: edit the 40-character commit SHA in `.github/sibling-pins.json` on a pull request (updating `DriveLabyrinth/Cargo.lock` or `Package.resolved` in the same PR if transitive dependencies change) and let CI validate the full Linux, macOS, and Swan suites before merging. See [Continuous integration](docs/drive-and-recovery.md#continuous-integration) for branch protection ruleset details.
@@ -139,10 +139,10 @@ pre-commit run --all-files
 pre-commit run --hook-stage pre-push --all-files
 ```
 
-- **Python (`script/`):** `ruff check` and `ruff format --check` configured via `ruff.toml`.
-- **Shell (`script/*.sh`):** `shellcheck` configured via `.shellcheckrc`.
+- **Python (`script/` and `.github/scripts/`):** `ruff check` and `ruff format --check` configured via `ruff.toml`.
+- **Shell (`script/*.sh` and `.github/scripts/*.sh`):** `shellcheck` configured via `.shellcheckrc`.
 - **Rust (`DriveLabyrinth/`):** `rustfmt --edition 2024 --check` (`DriveLabyrinth/rustfmt.toml`) on commit, and `cargo clippy --locked --all-targets -- -D warnings` (`[lints]` in `DriveLabyrinth/Cargo.toml`, honoring `CTL_AGENT`) on `pre-push` when `../labyrinth` is present.
-- **Swift (macOS):** `swiftlint` (`.swiftlint.yml` with checked-in baseline `.swiftlint-baseline.json`, regenerated via `./script/update_swiftlint_baseline.sh`) and `swift-format` (`.swift-format`) run on staged Swift files on macOS and skip cleanly on Linux CI.
+- **Swift (macOS):** `swiftlint` (`.swiftlint.yml` with checked-in baseline `.swiftlint-baseline.json`, regenerated via `./script/update_swiftlint_baseline.sh`) and `swift-format` (`.swift-format`) run locally on macOS (failing closed when `CI=true` on macOS if a binary is missing) and are enforced in CI by the dedicated **`Swift Lint & Format`** macOS job in `.github/workflows/lint.yml` (required by branch protection on `main` alongside **`Pre-commit checks`** and `ci.yml`). The Ubuntu `Pre-commit checks` job explicitly skips the Swift hooks via `SKIP=swiftlint,swift-format`.
 
 ---
 

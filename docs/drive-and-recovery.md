@@ -241,13 +241,13 @@ pre-commit run --hook-stage pre-push --all-files
 Direct per-language lint and format checks (matching the hooks):
 
 ```sh
-ruff check script/
-ruff format --check script/
-shellcheck script/*.sh
+ruff check script/ .github/scripts/
+ruff format --check script/ .github/scripts/
+shellcheck script/*.sh .github/scripts/*.sh
 rustfmt --edition 2024 --config-path DriveLabyrinth/rustfmt.toml --check DriveLabyrinth/src/lib.rs DriveLabyrinth/src/recovery.rs DriveLabyrinth/src/recovery/tests.rs DriveLabyrinth/src/bin/atd-recover.rs
 ```
 
-On macOS, the `swiftlint` (`.swiftlint.yml` with checked-in baseline `.swiftlint-baseline.json` so pre-existing findings are tracked while new violations fail strictly; regenerate with `./script/update_swiftlint_baseline.sh`) and `swift-format` (`.swift-format`) hooks run on staged Swift files when installed. The `pre-push` `cargo-clippy` hook honors `CTL_AGENT` (`ctl run --slot cargo --`) and skips cleanly when the sibling `../labyrinth` checkout is absent.
+On macOS, the `swiftlint` (`.swiftlint.yml` with checked-in baseline `.swiftlint-baseline.json` so pre-existing findings are tracked while new violations fail strictly; regenerate with `./script/update_swiftlint_baseline.sh`) and `swift-format` (`.swift-format`) hooks run on staged Swift files locally (and fail closed when `CI=true` on macOS if a required binary is missing). In GitHub Actions, the dedicated **`Swift Lint & Format`** macOS job in [`.github/workflows/lint.yml`](../.github/workflows/lint.yml) enforces both `swiftlint` and `xcrun swift-format` across all Swift targets on every pull request and push to `main` and is required by branch protection. The `pre-push` `cargo-clippy` hook honors `CTL_AGENT` (`ctl run --slot cargo --`) and skips cleanly when the sibling `../labyrinth` checkout is absent.
 
 Run full app, test, and Rust crate verification from the ATProtoDrive repository with the [sibling checkouts and toolchains](../README.md#prerequisites). The examples use the shared workspace’s registered `CTL_AGENT` and build slots. A standalone checkout without this control plane can run the underlying commands directly.
 
@@ -303,12 +303,12 @@ codesign -dvv .build/export/ATProtoDrive.app/Contents/Helpers/ATProtoDriveSyncAg
 
 GitHub Actions automates the offline verification gates on every pull request targeting `main` while keeping local sibling-path checkouts intact:
 
-- **PR gate workflow ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)):** runs alongside [`.github/workflows/lint.yml`](../.github/workflows/lint.yml) (`Pre-commit checks`, which enforces `pre-commit` formatting, `script/` `ruff`/`shellcheck`, and `DriveLabyrinth/` `rustfmt`):
+- **PR gate workflow ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)):** runs alongside [`.github/workflows/lint.yml`](../.github/workflows/lint.yml), which executes **`Pre-commit checks`** (`ubuntu-latest`, enforcing `pre-commit` formatting, `script/` and `.github/scripts/` `ruff`/`shellcheck`, and `DriveLabyrinth/` `rustfmt` while skipping Swift hooks via `SKIP=swiftlint,swift-format`) and **`Swift Lint & Format`** (macOS, enforcing `swiftlint` with `.swiftlint.yml`/`.swiftlint-baseline.json` and `xcrun swift-format` with `.swift-format` across all five Swift directories):
   - **`Linux Rust & Script Checks`** (`ubuntu-latest`): validates [`.github/sibling-pins.json`](../.github/sibling-pins.json), tests and lints `.github/scripts/`, runs `script/verify_release_no_xctest.sh`, checks out the pinned Rust siblings (`labyrinth`, `Petrel`, `catbird-atproto`), and executes `cargo clippy --locked --all-features --all-targets -- -D warnings`, `cargo test --locked --all-features`, and `script/test_recovery.py` against `Practice.atdlock`.
   - **`macOS Build, Tests & Recovery`** (`macos-15`): checks out all four pinned siblings beside `ATProtoDrive`, runs `xcodebuild test -project ATProtoDrive.xcodeproj -scheme ATProtoDrive -destination 'platform=macOS' -skipMacroValidation -derivedDataPath .build/DerivedData CODE_SIGNING_ALLOWED=NO`, builds release `atd-recover`, exports the standalone recovery attachments via `xcrun xcresulttool`, and verifies them with `script/test_recovery.py`. Code-signing verification (`codesign --verify --deep --strict`) and opt-in live OAuth / public smoke tests remain manual because GitHub-hosted runners build unsigned.
 - **Swan integration workflow ([`.github/workflows/swan-integration.yml`](../.github/workflows/swan-integration.yml)):** runs `./script/test_swan.sh` on `macos-15` when a pull request modifies `ATProtoDrive/Drive/`, `ATProtoDrive/Spaces/`, `Integration/Swan/`, `script/test_swan.sh`, or `.github/sibling-pins.json`, as well as on pushes to `main` and nightly schedules.
 - **Updating pinned sibling revisions:** edit the 40-character lowercase hex commit SHA for `Petrel`, `Swan`, `labyrinth`, or `catbird-atproto` in [`.github/sibling-pins.json`](../.github/sibling-pins.json) on a pull request. If the new sibling revision changes Rust or Swift dependencies, update `DriveLabyrinth/Cargo.lock` or `ATProtoDrive.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved` in the same pull request so `--locked` builds succeed.
-- **Branch protection ruleset:** [`.github/rulesets/main-protection.json`](../.github/rulesets/main-protection.json) defines the `main` branch ruleset requiring both `Linux Rust & Script Checks` and `macOS Build, Tests & Recovery` before merge. Apply or update it with repository admin credentials via:
+- **Branch protection ruleset:** [`.github/rulesets/main-protection.json`](../.github/rulesets/main-protection.json) defines the `main` branch ruleset requiring `Linux Rust & Script Checks`, `macOS Build, Tests & Recovery`, `Pre-commit checks`, and `Swift Lint & Format` before merge. Apply or update it with repository admin credentials via:
 
 ```sh
 gh api repos/joshlacal/ATProtoDrive/rulesets --method POST --input .github/rulesets/main-protection.json

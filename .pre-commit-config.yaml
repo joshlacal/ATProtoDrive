@@ -25,16 +25,16 @@ repos:
     rev: v0.17.8
     hooks:
       - id: ruff-check
-        files: ^script/
+        files: ^(script|\.github/scripts)/
       - id: ruff-format
         args: ["--check", "--diff"]
-        files: ^script/
+        files: ^(script|\.github/scripts)/
 
   - repo: https://github.com/shellcheck-py/shellcheck-py
     rev: v0.12.0.1
     hooks:
       - id: shellcheck
-        files: ^script/.*\.sh$
+        files: ^(script|\.github/scripts)/.*\.sh$
 
   - repo: local
     hooks:
@@ -56,6 +56,10 @@ repos:
             exit 0
           fi
           if ! command -v swiftlint >/dev/null 2>&1; then
+            if [[ "${CI:-}" == "true" ]]; then
+              echo "swiftlint: required binary not found in CI on macOS" >&2
+              exit 1
+            fi
             echo "swiftlint: not installed; skipping (install with: brew install swiftlint)" >&2
             exit 0
           fi
@@ -79,6 +83,10 @@ repos:
           elif xcrun --find swift-format >/dev/null 2>&1; then
             exec xcrun swift-format lint --configuration .swift-format -- "$@"
           else
+            if [[ "${CI:-}" == "true" ]]; then
+              echo "swift-format: required binary not found in CI on macOS" >&2
+              exit 1
+            fi
             echo "swift-format: not installed; skipping (install Xcode 16+ or brew install swift-format)" >&2
             exit 0
           fi
