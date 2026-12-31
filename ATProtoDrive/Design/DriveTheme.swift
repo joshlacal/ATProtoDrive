@@ -491,9 +491,138 @@ public struct DriveFocusRingModifier: ViewModifier {
     }
 }
 
+/// Semantic chrome surface role for `driveChromeBackground(_:)`.
+public enum DriveChromeRole: Sendable {
+    case header
+    case footer
+}
+
+/// Applies a calibrated semantic banner fill and optional contrast-boosted tinted border,
+/// honoring Light/Dark polarity, Increase Contrast, and Reduce Transparency.
+public struct DriveBannerSurfaceModifier: ViewModifier {
+    let tint: Color
+    let cornerRadius: CGFloat
+    let bordered: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    public init(
+        tint: Color,
+        cornerRadius: CGFloat = DriveTheme.Radius.card,
+        bordered: Bool = true
+    ) {
+        self.tint = tint
+        self.cornerRadius = cornerRadius
+        self.bordered = bordered
+    }
+
+    public func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius)
+        content
+            .background(
+                DriveTheme.bannerFill(
+                    for: tint,
+                    colorScheme: colorScheme,
+                    contrast: contrast,
+                    reduceTransparency: reduceTransparency
+                ),
+                in: shape
+            )
+            .overlay {
+                if bordered {
+                    shape.strokeBorder(
+                        tint.opacity(contrast == .increased ? 0.55 : 0.28),
+                        lineWidth: 1
+                    )
+                }
+            }
+    }
+}
+
+/// Applies a calibrated recessed surface fill and optional contrast-aware hairline border,
+/// honoring Light/Dark polarity, Increase Contrast, and Reduce Transparency.
+public struct DriveRecessedSurfaceModifier: ViewModifier {
+    let cornerRadius: CGFloat
+    let bordered: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    public init(
+        cornerRadius: CGFloat = DriveTheme.Radius.card,
+        bordered: Bool = true
+    ) {
+        self.cornerRadius = cornerRadius
+        self.bordered = bordered
+    }
+
+    public func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius)
+        content
+            .background(
+                DriveTheme.recessedFill(
+                    colorScheme: colorScheme,
+                    reduceTransparency: reduceTransparency
+                ),
+                in: shape
+            )
+            .overlay {
+                if bordered {
+                    shape.strokeBorder(
+                        DriveTheme.hairlineColor(contrast: contrast),
+                        lineWidth: 1
+                    )
+                }
+            }
+    }
+}
+
+/// Applies calibrated header or footer chrome background fill, honoring Light/Dark polarity and Reduce Transparency.
+public struct DriveChromeBackgroundModifier: ViewModifier {
+    let role: DriveChromeRole
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    public init(role: DriveChromeRole = .header) {
+        self.role = role
+    }
+
+    public func body(content: Content) -> some View {
+        content
+            .background(
+                role == .header
+                    ? DriveTheme.chromeFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency)
+                    : DriveTheme.footerFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency)
+            )
+    }
+}
+
 public extension View {
     func driveFocusRing(_ isFocused: Bool, cornerRadius: CGFloat = DriveTheme.Radius.control) -> some View {
         modifier(DriveFocusRingModifier(isFocused: isFocused, cornerRadius: cornerRadius))
+    }
+
+    func driveBannerSurface(
+        tint: Color,
+        cornerRadius: CGFloat = DriveTheme.Radius.card,
+        bordered: Bool = true
+    ) -> some View {
+        modifier(DriveBannerSurfaceModifier(tint: tint, cornerRadius: cornerRadius, bordered: bordered))
+    }
+
+    func driveRecessedSurface(
+        cornerRadius: CGFloat = DriveTheme.Radius.card,
+        bordered: Bool = true
+    ) -> some View {
+        modifier(DriveRecessedSurfaceModifier(cornerRadius: cornerRadius, bordered: bordered))
+    }
+
+    func driveChromeBackground(_ role: DriveChromeRole = .header) -> some View {
+        modifier(DriveChromeBackgroundModifier(role: role))
     }
 
     func driveMonospacedDigits() -> some View {

@@ -568,12 +568,7 @@ public struct ServerAndAccountView: View {
                 HStack(spacing: 10) {
                     Text(formattedHandle(account.handle.isEmpty ? account.id : account.handle))
                         .font(.body.weight(.medium))
-                    Label(status.displayTitle, systemImage: status.symbolName)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(statusColor(status))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(statusColor(status).opacity(0.14), in: Capsule())
+                    DriveStatusPill(status.displayTitle, systemImage: status.symbolName, tint: statusColor(status))
                 }
             }
 
@@ -1095,15 +1090,10 @@ public struct ServerAndAccountView: View {
                         Text("Identity & Session Recovery")
                             .font(.headline)
                         Spacer()
-                        Text(isAwaitingOAuth ? "Reconnecting…" : "Reconnect Required")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(isAwaitingOAuth ? DriveTheme.systemAccent : DriveTheme.conflictAmber)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(
-                                (isAwaitingOAuth ? DriveTheme.systemAccent : DriveTheme.conflictAmber).opacity(0.14),
-                                in: Capsule()
-                            )
+                        DriveStatusPill(
+                            isAwaitingOAuth ? "Reconnecting…" : "Reconnect Required",
+                            tint: isAwaitingOAuth ? DriveTheme.systemAccent : DriveTheme.conflictAmber
+                        )
                     }
                     .padding(.bottom, 8)
 
@@ -1482,13 +1472,7 @@ public struct ServerAndAccountView: View {
 
                 Spacer(minLength: 12)
 
-                Text(stateText)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(stateColor)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(stateColor.opacity(0.13), in: Capsule())
-                    .fixedSize()
+                DriveStatusPill(stateText, tint: stateColor)
 
                 Text(probeResult?.latencyText ?? "—")
                     .font(.system(.caption, design: .monospaced))
@@ -1565,12 +1549,7 @@ public struct ServerAndAccountView: View {
             HStack(spacing: 8) {
                 switch entry.status {
                 case .matched:
-                    Text("Matched")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(DriveTheme.encryptedGreen)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(DriveTheme.encryptedGreen.opacity(0.13), in: Capsule())
+                    DriveStatusPill("Matched", tint: DriveTheme.encryptedGreen)
                 case .missing:
                     Button("Re-Consent") {
                         performReconnect(account: account)

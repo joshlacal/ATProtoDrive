@@ -390,7 +390,7 @@ public struct ActivityView: View {
         }
         .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
         .padding(.vertical, 8)
-        .background(DriveTheme.conflictAmber.opacity(0.08))
+        .driveBannerSurface(tint: DriveTheme.conflictAmber, cornerRadius: 0)
     }
 
     @ViewBuilder
@@ -574,7 +574,7 @@ public struct ActivityView: View {
         }
         .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
         .padding(.vertical, 10)
-        .background(.bar)
+        .driveChromeBackground(.header)
         .focusedSceneValue(\.browserFocusSearchAction, !confirmingClear ? find.action : nil)
         .onChange(of: find.request) { _, _ in
             guard !confirmingClear else { return }
@@ -1039,17 +1039,7 @@ private struct ActivityJobRow: View {
             return job.effectivePhaseLabel
         }()
 
-        return HStack(spacing: 4) {
-            Image(systemName: job.state.symbolName)
-                .font(.caption2)
-            Text(labelText)
-                .font(.caption.weight(.medium))
-        }
-        .foregroundStyle(stateTint)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(stateTint.opacity(0.12), in: Capsule())
-        .fixedSize()
+        return DriveStatusPill(labelText, systemImage: job.state.symbolName, tint: stateTint)
     }
 
     private var relaunchDetailBox: some View {
@@ -1074,11 +1064,7 @@ private struct ActivityJobRow: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .background(DriveTheme.conflictAmber.opacity(0.08), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control))
-        .overlay(
-            RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
-                .strokeBorder(DriveTheme.conflictAmber.opacity(0.28), lineWidth: 1)
-        )
+        .driveBannerSurface(tint: DriveTheme.conflictAmber, cornerRadius: DriveTheme.Radius.control)
     }
 
     private var progressFraction: Double? {

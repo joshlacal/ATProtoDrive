@@ -9,6 +9,9 @@ struct DriveWorkspaceLensHeaderBar: View {
     let location: String
     let close: () -> Void
 
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
     var body: some View {
         HStack(spacing: 12) {
             Button {
@@ -58,7 +61,7 @@ struct DriveWorkspaceLensHeaderBar: View {
         .background(DriveTheme.elevatedControlFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
         .overlay(
             RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
         )
     }
 
@@ -75,11 +78,11 @@ struct DriveWorkspaceLensHeaderBar: View {
                 .padding(.vertical, 4)
                 .background(
                     RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
-                        .fill(isSelected ? DriveTheme.inputSurface.opacity(0.95) : Color.clear)
+                        .fill(isSelected ? (reduceTransparency ? DriveTheme.controlSurface : DriveTheme.inputSurface) : Color.clear)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
-                        .strokeBorder(isSelected ? DriveTheme.hairlineDivider : Color.clear, lineWidth: 1)
+                        .strokeBorder(isSelected ? DriveTheme.hairlineColor(contrast: contrast) : Color.clear, lineWidth: 1)
                 )
                 .foregroundStyle(isSelected ? Color.primary : (tint ?? Color.secondary))
         }
@@ -130,19 +133,9 @@ struct DriveWorkspaceLensHeaderBar: View {
                 }
             case .vault:
                 if model.isEncrypted {
-                    Label("Encrypted", systemImage: "lock.shield.fill")
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(DriveTheme.encryptedGreen)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 3)
-                        .background(DriveTheme.encryptedGreen.opacity(0.12), in: Capsule())
+                    DriveStatusPill("Encrypted", systemImage: "lock.shield.fill", tint: DriveTheme.encryptedGreen)
                 } else {
-                    Label("Not Encrypted", systemImage: "lock.open")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 3)
-                        .background(DriveTheme.subtleSurfaceFill, in: Capsule())
+                    DriveStatusPill("Not Encrypted", systemImage: "lock.open", tint: .secondary)
                 }
             case .storage:
                 EmptyView()
@@ -168,6 +161,7 @@ struct DriveOfflineSyncLensView: View {
     let reveal: (DriveItem) -> Void
 
     @Environment(DriveFinderController.self) private var finderController: DriveFinderController?
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var filterText = ""
     @State private var availabilityFilter: AvailabilityFilter = .all
     @State private var confirmingRemoveOffline = false
@@ -448,7 +442,7 @@ struct DriveOfflineSyncLensView: View {
                 .background(DriveTheme.elevatedControlFill, in: .capsule)
                 .overlay(
                     Capsule()
-                        .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                        .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
                 )
             }
         }
@@ -476,7 +470,10 @@ struct DriveOfflineSyncLensView: View {
             )
             .overlay(
                 Capsule()
-                    .strokeBorder(selected ? DriveTheme.systemAccent.opacity(0.6) : DriveTheme.hairlineDivider, lineWidth: 1)
+                    .strokeBorder(
+                        selected ? DriveTheme.systemAccent.opacity(contrast == .increased ? 0.85 : 0.6) : DriveTheme.hairlineColor(contrast: contrast),
+                        lineWidth: 1
+                    )
             )
         }
         .buttonStyle(.plain)
@@ -515,7 +512,7 @@ struct DriveOfflineSyncLensView: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 10)
-        .background(DriveTheme.destructiveRed.opacity(0.08))
+        .driveBannerSurface(tint: DriveTheme.destructiveRed, cornerRadius: 0)
     }
 
     private var offlineConflictInlineNotice: some View {
@@ -536,7 +533,7 @@ struct DriveOfflineSyncLensView: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 10)
-        .background(DriveTheme.conflictAmber.opacity(0.10))
+        .driveBannerSurface(tint: DriveTheme.conflictAmber, cornerRadius: 0)
     }
 
     private var offlineTableHeader: some View {
@@ -779,6 +776,7 @@ private struct LabyrinthVaultInlineContent: View {
     let location: String
     let compactInspector: Bool
 
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var descriptor: DriveSpaceVaultDescriptor?
     @State private var hasStoredKeychainCode = false
     @State private var revealedCode: String?
@@ -908,7 +906,7 @@ private struct LabyrinthVaultInlineContent: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                    .strokeBorder(compactInspector ? Color.clear : DriveTheme.hairlineDivider, lineWidth: 1)
+                    .strokeBorder(compactInspector ? Color.clear : DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
             )
         }
 
@@ -1146,11 +1144,7 @@ private struct LabyrinthVaultInlineContent: View {
             }
         }
         .padding(12)
-        .background((hasPendingEdits ? DriveTheme.conflictAmber : DriveTheme.destructiveRed).opacity(0.08), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-        .overlay(
-            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                .strokeBorder((hasPendingEdits ? DriveTheme.conflictAmber : DriveTheme.destructiveRed).opacity(0.28), lineWidth: 1)
-        )
+        .driveBannerSurface(tint: hasPendingEdits ? DriveTheme.conflictAmber : DriveTheme.destructiveRed)
     }
 
     private var lockConfirmationMessage: String {
@@ -1175,11 +1169,7 @@ private struct LabyrinthVaultInlineContent: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(10)
-        .background(DriveTheme.conflictAmber.opacity(0.09), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-        .overlay(
-            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                .strokeBorder(DriveTheme.conflictAmber.opacity(0.28), lineWidth: 1)
-        )
+        .driveBannerSurface(tint: DriveTheme.conflictAmber)
 
         if let pendingCode, let pendingChallenge {
             VStack(alignment: .leading, spacing: 12) {

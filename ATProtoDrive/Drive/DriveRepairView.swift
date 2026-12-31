@@ -6,6 +6,9 @@ struct DriveRepairView: View {
     /// In a sheet over an offline copy. Otherwise it takes the place of the files.
     var isSheet = false
 
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
     /// Formats the ancestor folder trail for an item inside a repair catalog, or `nil` at root.
     nonisolated static func parentBreadcrumb(for item: DriveItem, in catalog: DriveCatalog?) -> String? {
         guard let catalog else { return nil }
@@ -18,8 +21,12 @@ struct DriveRepairView: View {
             HStack(spacing: 12) {
                 ZStack {
                     RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                        .fill(DriveTheme.conflictAmber.opacity(0.14))
+                        .fill(DriveTheme.badgeFill(for: DriveTheme.conflictAmber, colorScheme: colorScheme, contrast: contrast))
                         .frame(width: 40, height: 40)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                                .strokeBorder(DriveTheme.conflictAmber.opacity(contrast == .increased ? 0.55 : 0.28), lineWidth: 1)
+                        )
                     Image(systemName: "clock.arrow.trianglehead.counterclockwise.rotate.90")
                         .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(DriveTheme.conflictAmber)
@@ -58,7 +65,7 @@ struct DriveRepairView: View {
                 .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
                 .overlay(
                     RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                        .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                        .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
                 )
             }
 
@@ -95,7 +102,7 @@ struct DriveRepairView: View {
                 .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
                 .overlay(
                     RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                        .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                        .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
                 )
 
                 let referenceCatalog = plan.localCatalog ?? plan.catalog
@@ -152,11 +159,7 @@ struct DriveRepairView: View {
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(DriveTheme.destructiveRed.opacity(0.09), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-                .overlay(
-                    RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                        .strokeBorder(DriveTheme.destructiveRed.opacity(0.28), lineWidth: 1)
-                )
+                .driveBannerSurface(tint: DriveTheme.destructiveRed)
             }
 
             Divider()
@@ -220,11 +223,7 @@ struct DriveRepairView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(DriveTheme.inputSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control))
-        .overlay(
-            RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
-                .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
-        )
+        .driveRecessedSurface(cornerRadius: DriveTheme.Radius.control)
     }
 
     private func itemGroup(title: String, tint: Color, items: [DriveItem], catalog: DriveCatalog?) -> some View {
@@ -287,11 +286,7 @@ struct DriveRepairView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(height: min(CGFloat(items.count) * 34 + 8, 138))
-            .background(DriveTheme.inputSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-            .overlay(
-                RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                    .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
-            )
+            .driveRecessedSurface()
         }
     }
 }

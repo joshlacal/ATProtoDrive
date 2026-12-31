@@ -9,6 +9,7 @@ struct DriveAccountView: View {
     let library: DriveLibrary
     let queue: TransferQueue
     @Environment(AccountStore.self) private var accounts
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var address = ""
     @State private var owned = false
     @State private var managing: SpaceItem?
@@ -168,7 +169,7 @@ struct DriveAccountView: View {
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
                                 .background(DriveTheme.subtleSurfaceFill, in: Capsule())
-                                .overlay(Capsule().strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1))
+                                .overlay(Capsule().strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1))
                             DriveRememberAddress(space: SpaceItem(ref: opened, accountDID: account.id), storage: storage)
                                 .id(openedURI)
                                 .controlSize(.small)
@@ -200,7 +201,7 @@ struct DriveAccountView: View {
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 8)
-                        .background(DriveTheme.destructiveRed.opacity(0.08))
+                        .driveBannerSurface(tint: DriveTheme.destructiveRed, cornerRadius: 0)
                         Divider()
                     }
                     DriveWorkspace(session: session, refreshToken: refreshToken, storage: storage, library: library,
@@ -318,12 +319,7 @@ struct DriveAccountView: View {
                                         .fontWeight(.medium)
                                         .lineLimit(1)
                                         .truncationMode(.middle)
-                                        Text(owned ? "Owner" : "Viewer")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(owned ? Color.indigo : Color.secondary)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 1)
-                                            .background((owned ? Color.indigo : Color.secondary).opacity(0.13), in: Capsule())
+                                        DriveStatusPill(owned ? "Owner" : "Viewer", tint: owned ? .indigo : .secondary)
                                     }
                                     if owned {
                                         Text(summary?.metadataLine ?? uri)
@@ -597,6 +593,7 @@ private struct DriveShareMembersView: View {
     let summary: DriveShareSummary?
     let onDelete: @MainActor () async -> String?
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var members: [SpaceMemberEntry]?
     @State private var handles: [String: String] = [:]
     @State private var selected: SpaceMemberEntry?
@@ -644,7 +641,7 @@ private struct DriveShareMembersView: View {
                 .padding(9)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(DriveTheme.inputSurface, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-                .overlay(RoundedRectangle(cornerRadius: DriveTheme.Radius.card).strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: DriveTheme.Radius.card).strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1))
                 .textSelection(.enabled)
 
             Text("Removing a reader affects this copy only. They can keep files they already saved, and access already granted may last until their credential expires.")
@@ -770,7 +767,7 @@ private struct DriveShareMembersView: View {
                     }
                     .frame(height: min(CGFloat(members.count) * 66 + 8, 190))
                     .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-                    .overlay(RoundedRectangle(cornerRadius: DriveTheme.Radius.card).strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1))
+                    .overlay(RoundedRectangle(cornerRadius: DriveTheme.Radius.card).strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1))
                 }
             } else if busy {
                 HStack(spacing: 8) {
@@ -857,12 +854,7 @@ private struct DriveShareMembersView: View {
         } else {
             ("No File Access", "slash.circle", DriveTheme.conflictAmber)
         }
-        return Label(title, systemImage: icon)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(tint.opacity(0.13), in: Capsule())
+        return DriveStatusPill(title, systemImage: icon, tint: tint)
     }
 
     private func submitAddReaders() {
