@@ -168,21 +168,6 @@ struct DriveWorkspace: View {
     @State private var stageRailWidth: CGFloat = 256
     @State private var stageExpanded = false
 
-    @discardableResult
-    nonisolated static func copyRecoveryCode(
-        _ code: String,
-        clearAfter: TimeInterval = SecurePasteboard.defaultClearDelay,
-        pasteboard: any PasteboardWriting = AppKitPasteboard(),
-        schedule: SecurePasteboard.Scheduler = SecurePasteboard.defaultScheduler
-    ) -> Int? {
-        SecurePasteboard.copySecret(
-            code,
-            clearAfter: clearAfter,
-            pasteboard: pasteboard,
-            schedule: schedule
-        )
-    }
-
     init(session: BrowserSession, refreshToken: Int, storage: any DriveStorage,
          library: DriveLibrary, queue: TransferQueue, account: AccountStore.Account? = nil,
          readOnly: Bool = false, teamDrive: TeamDriveMetadata? = nil) {

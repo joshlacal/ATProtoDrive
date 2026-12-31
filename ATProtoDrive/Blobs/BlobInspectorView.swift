@@ -750,8 +750,7 @@ public struct BlobInspectorView: View {
     }
 
     private func copyValue(_ value: String, fieldKey: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
+        PasteboardHelper.copyString(value)
         copiedField = fieldKey
         let request = inspectionID
         Task {

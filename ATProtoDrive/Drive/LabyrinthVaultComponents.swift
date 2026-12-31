@@ -220,7 +220,7 @@ struct LabyrinthRecoveryCodeField: View {
 
     private func pasteFromClipboard() {
         guard !disabled else { return }
-        guard let raw = NSPasteboard.general.string(forType: .string),
+        guard let raw = PasteboardHelper.readString(),
               !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else {
             validationMessage = "Your clipboard is empty. Copy your 40-character recovery code, then click Paste."
@@ -550,7 +550,10 @@ struct LabyrinthRevealedCodeCard: View {
                     copyFeedback.generation == nil ? "Copy Code" : "Copied",
                     systemImage: copyFeedback.generation == nil ? "doc.on.doc" : "checkmark"
                 ) {
-                    let generation = LabyrinthRecoveryCardView.copyRecoveryCode(displayCode)
+                    let generation = PasteboardHelper.copySecret(
+                        displayCode,
+                        clearAfter: TimeInterval(DriveCodeCopyFeedback.lifetime)
+                    )
                     copyFeedback.record(generation)
                     if generation != nil {
                         statusMessage = "Copied — clipboard clears automatically after \(DriveCodeCopyFeedback.lifetime)s."
@@ -561,7 +564,7 @@ struct LabyrinthRevealedCodeCard: View {
                     guard let generation = copyFeedback.generation else { return }
                     while copyFeedback.generation == generation {
                         do { try await Task.sleep(for: .seconds(1)) } catch { return }
-                        copyFeedback.refresh(observing: generation, current: NSPasteboard.general.changeCount)
+                        copyFeedback.refresh(observing: generation, current: PasteboardHelper.changeCount())
                     }
                 }
 
@@ -646,21 +649,6 @@ struct LabyrinthRecoveryCardView: View {
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
 
-    @discardableResult
-    nonisolated static func copyRecoveryCode(
-        _ code: String,
-        clearAfter: TimeInterval = TimeInterval(DriveCodeCopyFeedback.lifetime),
-        pasteboard: any PasteboardWriting = AppKitPasteboard(),
-        schedule: SecurePasteboard.Scheduler = SecurePasteboard.defaultScheduler
-    ) -> Int? {
-        SecurePasteboard.copySecret(
-            code,
-            clearAfter: clearAfter,
-            pasteboard: pasteboard,
-            schedule: schedule
-        )
-    }
-
     var isReady: Bool {
         hasRecordedCard && challenge.isSatisfied(first: firstAnswer, second: secondAnswer)
     }
@@ -702,7 +690,10 @@ struct LabyrinthRecoveryCardView: View {
                         copyFeedback.generation == nil ? "Copy Code" : "Copied",
                         systemImage: copyFeedback.generation == nil ? "doc.on.doc" : "checkmark"
                     ) {
-                        let generation = Self.copyRecoveryCode(code.groupedHyphenated)
+                        let generation = PasteboardHelper.copySecret(
+                            code.groupedHyphenated,
+                            clearAfter: TimeInterval(DriveCodeCopyFeedback.lifetime)
+                        )
                         copyFeedback.record(generation)
                         if generation != nil {
                             hasRecordedCard = true
@@ -716,7 +707,7 @@ struct LabyrinthRecoveryCardView: View {
                         guard let generation = copyFeedback.generation else { return }
                         while copyFeedback.generation == generation {
                             do { try await Task.sleep(for: .seconds(1)) } catch { return }
-                            copyFeedback.refresh(observing: generation, current: NSPasteboard.general.changeCount)
+                            copyFeedback.refresh(observing: generation, current: PasteboardHelper.changeCount())
                         }
                     }
 

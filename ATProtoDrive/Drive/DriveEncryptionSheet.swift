@@ -35,21 +35,6 @@ struct DriveEncryptionSheet: View {
             && model.busy == nil
     }
 
-    @discardableResult
-    nonisolated static func copyRecoveryCode(
-        _ code: String,
-        clearAfter: TimeInterval = SecurePasteboard.defaultClearDelay,
-        pasteboard: any PasteboardWriting = AppKitPasteboard(),
-        schedule: SecurePasteboard.Scheduler = SecurePasteboard.defaultScheduler
-    ) -> Int? {
-        SecurePasteboard.copySecret(
-            code,
-            clearAfter: clearAfter,
-            pasteboard: pasteboard,
-            schedule: schedule
-        )
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             sheetHeader

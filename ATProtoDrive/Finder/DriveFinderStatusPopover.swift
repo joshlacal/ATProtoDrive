@@ -449,10 +449,8 @@ struct DriveFinderStatusPopover: View {
                                 .help(path)
                             Spacer(minLength: 4)
                             Button {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(
-                                    finderController.domainRootURLs[domainID]?.path ?? path,
-                                    forType: .string
+                                PasteboardHelper.copyString(
+                                    finderController.domainRootURLs[domainID]?.path ?? path
                                 )
                                 copiedPath = true
                                 Task {

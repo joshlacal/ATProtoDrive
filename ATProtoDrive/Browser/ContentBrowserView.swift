@@ -756,9 +756,7 @@ struct DisconnectedAccountView: View {
                         .truncationMode(.middle)
 
                     Button {
-                        let pasteboard = NSPasteboard.general
-                        pasteboard.clearContents()
-                        pasteboard.setString(account.id, forType: .string)
+                        PasteboardHelper.copyString(account.id)
                         copiedDID = true
                         Task {
                             try? await Task.sleep(for: .seconds(1.5))

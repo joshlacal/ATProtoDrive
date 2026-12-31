@@ -216,8 +216,9 @@ struct LabyrinthVaultCeremonyTests {
         let pasteboard = InMemoryPasteboard()
         let scheduled = ScheduledBox()
 
-        let generation = LabyrinthRecoveryCardView.copyRecoveryCode(
+        let generation = PasteboardHelper.copySecret(
             Self.sampleHyphenGroupedCode,
+            clearAfter: TimeInterval(DriveCodeCopyFeedback.lifetime),
             pasteboard: pasteboard,
             schedule: { delay, block in
                 scheduled.lock.lock()
@@ -311,7 +312,7 @@ struct LabyrinthVaultCeremonyTests {
 
         var feedback = DriveCodeCopyFeedback()
         let firstGeneration = try #require(
-            DriveEncryptionSheet.copyRecoveryCode(
+            PasteboardHelper.copySecret(
                 Self.sampleHyphenGroupedCode,
                 pasteboard: pasteboard,
                 schedule: schedule
@@ -324,19 +325,20 @@ struct LabyrinthVaultCeremonyTests {
         #expect(pasteboard.markerTypes.contains(SecurePasteboard.concealedType))
         #expect(pasteboard.markerTypes.contains(SecurePasteboard.transientType))
 
-        feedback.refresh(observing: firstGeneration, current: pasteboard.changeCount)
+        feedback.refresh(observing: firstGeneration, current: PasteboardHelper.changeCount(pasteboard: pasteboard))
         #expect(feedback.generation == firstGeneration)
 
         // Overwriting the clipboard before expiry clears the transient "Copied" state.
-        #expect(pasteboard.copyString("unrelated clipboard entry"))
-        feedback.refresh(observing: firstGeneration, current: pasteboard.changeCount)
+        #expect(PasteboardHelper.copyString("unrelated clipboard entry", pasteboard: pasteboard))
+        feedback.refresh(observing: firstGeneration, current: PasteboardHelper.changeCount(pasteboard: pasteboard))
         #expect(feedback.generation == nil)
         #expect(feedback.hasCopied)
 
-        // Copying via LabyrinthRecoveryCardView also marks concealed/transient and clears on expiry.
+        // Copying with DriveCodeCopyFeedback.lifetime also marks concealed/transient and clears on expiry.
         let secondGeneration = try #require(
-            LabyrinthRecoveryCardView.copyRecoveryCode(
+            PasteboardHelper.copySecret(
                 Self.sampleHyphenGroupedCode,
+                clearAfter: TimeInterval(DriveCodeCopyFeedback.lifetime),
                 pasteboard: pasteboard,
                 schedule: schedule
             )
@@ -349,7 +351,7 @@ struct LabyrinthVaultCeremonyTests {
         let autoClear = try #require(scheduledActions.withLock { $0.last })
         autoClear()
         #expect(pasteboard.readString() == nil)
-        feedback.refresh(observing: secondGeneration, current: pasteboard.changeCount)
+        feedback.refresh(observing: secondGeneration, current: PasteboardHelper.changeCount(pasteboard: pasteboard))
         #expect(feedback.generation == nil)
     }
 

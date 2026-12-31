@@ -420,6 +420,10 @@ public enum SecurePasteboard {
 }
 
 public enum PasteboardHelper {
+    public static func changeCount(pasteboard: any PasteboardWriting = AppKitPasteboard()) -> Int {
+        pasteboard.changeCount
+    }
+
     @discardableResult
     public static func copyString(_ string: String, pasteboard: any PasteboardWriting = AppKitPasteboard()) -> Bool {
         pasteboard.copyString(string)

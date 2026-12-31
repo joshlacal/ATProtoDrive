@@ -1481,7 +1481,7 @@ struct DriveArchiveSheet: View {
                     while copyFeedback.generation == generation {
                         do { try await Task.sleep(for: .seconds(1)) } catch { return }
                         copyTickNow = Date()
-                        copyFeedback.refresh(observing: generation, current: NSPasteboard.general.changeCount)
+                        copyFeedback.refresh(observing: generation, current: PasteboardHelper.changeCount())
                     }
                 }
             }
@@ -1614,7 +1614,7 @@ struct DriveArchiveSheet: View {
                             Spacer()
                             if code.isEmpty {
                                 Button("Paste", systemImage: "doc.on.clipboard") {
-                                    if let pasted = NSPasteboard.general.string(forType: .string) {
+                                    if let pasted = PasteboardHelper.readString() {
                                         code = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
                                     }
                                 }
@@ -2038,30 +2038,17 @@ struct DriveArchiveSheet: View {
         explorer.reset()
     }
 
-    @discardableResult
-    nonisolated static func copyRecoveryCode(
-        _ code: String,
-        clearAfter: TimeInterval = TimeInterval(DriveCodeCopyFeedback.lifetime),
-        pasteboard: any PasteboardWriting = AppKitPasteboard(),
-        schedule: SecurePasteboard.Scheduler = SecurePasteboard.defaultScheduler
-    ) -> Int? {
-        SecurePasteboard.copySecret(
-            code,
-            clearAfter: clearAfter,
-            pasteboard: pasteboard,
-            schedule: schedule
-        )
-    }
-
     private func copyCode() {
-        let generation = Self.copyRecoveryCode(code)
+        let generation = PasteboardHelper.copySecret(
+            code,
+            clearAfter: TimeInterval(DriveCodeCopyFeedback.lifetime)
+        )
         copyTickNow = Date()
         copyFeedback.record(generation, at: copyTickNow)
     }
 
     private func copyFilename() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(backupName.filename, forType: .string)
+        PasteboardHelper.copyString(backupName.filename)
         copiedFilename = true
         filenameCopyTask?.cancel()
         filenameCopyTask = Task {

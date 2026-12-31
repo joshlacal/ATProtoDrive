@@ -449,8 +449,7 @@ public struct SpacesBrowserView: View {
 
                                 if isHovered || copiedSpaceURI == uri {
                                     Button {
-                                        NSPasteboard.general.clearContents()
-                                        NSPasteboard.general.setString(uri, forType: .string)
+                                        PasteboardHelper.copyString(uri)
                                         copiedSpaceURI = uri
                                         Task {
                                             try? await Task.sleep(for: .seconds(1.5))

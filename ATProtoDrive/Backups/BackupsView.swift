@@ -936,8 +936,7 @@ public struct BackupsView: View {
     }
 
     private func copyToPasteboard(_ value: String, notice: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
+        PasteboardHelper.copyString(value)
         showTransientStatus(notice)
     }
 

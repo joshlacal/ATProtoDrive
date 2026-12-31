@@ -1570,8 +1570,7 @@ public struct SpaceDetailView: View {
     }
 
     private func copyValue(_ value: String, target: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
+        PasteboardHelper.copyString(value)
         copiedTarget = target
         Task {
             try? await Task.sleep(for: .seconds(1.5))

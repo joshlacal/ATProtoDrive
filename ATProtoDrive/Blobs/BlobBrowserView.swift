@@ -1113,8 +1113,7 @@ public struct BlobBrowserView: View {
     }
 
     private func copyCID(_ cid: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(cid, forType: .string)
+        PasteboardHelper.copyString(cid)
         copiedCID = cid
         Task {
             try? await Task.sleep(for: .seconds(1.5))
