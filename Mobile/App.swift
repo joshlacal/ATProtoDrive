@@ -63,6 +63,9 @@ private final class MobileDrive {
     var statuses = [String: DriveDomainSyncStatus]()
     var sizes = [String: Int64]()
     private var restored = false
+    private static let retryableErrors: [NSFileProviderError.Code] = [
+        .notAuthenticated, .serverUnreachable, .cannotSynchronize,
+    ]
 
     func perform(_ action: @escaping @MainActor () async throws -> Void) async {
         guard !busy else { return }
@@ -176,7 +179,13 @@ private final class MobileDrive {
             stateStore: DriveDomainStateStore(domainID: id, root: config.root), configStore: config)
         try await engine.ensureInitialized()
         _ = try await engine.syncWithRemote()
-        try await NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet)
+        guard let manager = NSFileProviderManager(for: domain) else { return }
+        // Files holds a failed save until its error is cleared. A completed sync proves that the
+        // vault, sign-in and server all work, so release saves stopped by any of them.
+        for code in Self.retryableErrors {
+            try? await manager.signalErrorResolved(NSFileProviderError(code))
+        }
+        try await manager.signalEnumerator(for: .workingSet)
     }
 
     func lock(_ did: String) async throws {
@@ -247,7 +256,10 @@ private struct DriveHome: View {
                     ForEach(drive.accounts.reconnectRequiredAccounts) { account in
                         Section(account.handle) {
                             Button("Reconnect") {
-                                Task { await drive.perform { try await drive.accounts.reconnect(did: account.id) } }
+                                Task {
+                                    await drive.perform { try await drive.accounts.reconnect(did: account.id) }
+                                    await drive.refresh()
+                                }
                             }
                             Button("Disconnect", role: .destructive) { removal = account.id }
                         }
