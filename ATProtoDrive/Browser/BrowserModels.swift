@@ -203,35 +203,6 @@ public struct BrowserPath: Hashable, Sendable, Codable {
     }
 }
 
-public struct BrowserItem: Identifiable, Hashable, Sendable {
-    public enum Kind: String, Hashable, Sendable { case repository, collection, record, blob, utility }
-    public let id: String
-    public let title: String
-    public let subtitle: String?
-    public let symbolName: String
-    public let kind: Kind
-    public let reference: ResourceReference?
-    public let accessClassification: AccessClassification?
-
-    public init(
-        id: String,
-        title: String,
-        subtitle: String? = nil,
-        symbolName: String,
-        kind: Kind,
-        reference: ResourceReference? = nil,
-        accessClassification: AccessClassification? = nil
-    ) {
-        self.id = id
-        self.title = title
-        self.subtitle = subtitle
-        self.symbolName = symbolName
-        self.kind = kind
-        self.reference = reference
-        self.accessClassification = accessClassification
-    }
-}
-
 public struct BrowserSort: Hashable, Sendable, Codable {
     public var field: String
     public var ascending: Bool

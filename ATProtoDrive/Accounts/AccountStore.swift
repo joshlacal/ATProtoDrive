@@ -337,13 +337,6 @@ public final class AccountStore {
         return await account.canUpload()
     }
 
-    /// Resolves the specific owning account for a given space item.
-    /// If the owning account is not present in `accounts`, returns `nil` (never falls back to another account).
-    nonisolated public static func resolveDetailAccount(for space: SpaceItem, in accounts: [Account]) -> Account? {
-        accounts.first(where: { $0.id == space.accountDID })
-    }
-
-
     public var activeAccount: Account? {
         if let activeAccountID, let account = accounts.first(where: { $0.id == activeAccountID }) {
             return account
@@ -1277,14 +1270,6 @@ public final class AccountStore {
             stateToken: state,
             createdAt: createdAt ?? now()
         )
-    }
-
-    func addAccountForTesting(_ account: Account) {
-        recordAccountMutation(for: account.id)
-        pendingRestoreAccounts.removeAll { $0.id == account.id }
-        disconnectedAccounts.removeAll { $0.id == account.id }
-        accounts.removeAll { $0.id == account.id }
-        accounts.append(account)
     }
 
     func applyAuthenticatedAccountForTesting(_ account: Account) {

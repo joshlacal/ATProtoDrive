@@ -520,6 +520,7 @@ struct DriveSharedConfigStore: Sendable {
         return config
     }
 
+#if DEBUG
     func saveConfig(_ config: DriveFinderConfig) async throws {
         var sanitized = config
         sanitized.sanitize()
@@ -531,6 +532,7 @@ struct DriveSharedConfigStore: Sendable {
             try PrivateFileStorage.writePrivateFile(data, to: configURL)
         }
     }
+#endif
 
     func updateConfig(_ mutate: @Sendable (inout DriveFinderConfig) -> Void) async throws -> DriveFinderConfig {
         try await DriveCrossProcessLock.withLock(at: lockURL) {
