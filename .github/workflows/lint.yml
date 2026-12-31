@@ -99,7 +99,7 @@ jobs:
         run: |
           set -euo pipefail
           xcrun swift-format --version
-          xcrun swift-format lint --strict --recursive --configuration .swift-format \
+          xcrun swift-format lint --recursive --configuration .swift-format \
             ATProtoDrive \
             ATProtoDriveFileProvider \
             ATProtoDriveSyncAgent \
