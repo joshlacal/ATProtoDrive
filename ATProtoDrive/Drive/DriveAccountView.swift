@@ -9,9 +9,15 @@ struct DriveAccountView: View {
     let library: DriveLibrary
     let queue: TransferQueue
     @Environment(AccountStore.self) private var accounts
+    private struct MountingFolderRequest: Identifiable, Equatable {
+        let ref: SpaceRef
+        var id: String { ref.uriString() }
+    }
+
     @State private var address = ""
     @State private var owned = false
     @State private var managing: SpaceItem?
+    @State private var mountingFolder: MountingFolderRequest?
     @State private var forgetting: SpaceItem?
     @State private var deleting: SpaceItem?
     @State private var deletingBusy = false
@@ -32,6 +38,13 @@ struct DriveAccountView: View {
 
     var body: some View {
         content
+            .task(id: opened?.uriString()) {
+                if let opened, DriveSpaces.isEncryptedSharedFolder(opened) {
+                    error = nil
+                    mountingFolder = MountingFolderRequest(ref: opened)
+                    session.navigate(to: BrowserPath(source: source))
+                }
+            }
             .sheet(item: $managing) { space in
                 DriveShareMembersView(
                     space: space,
@@ -39,6 +52,18 @@ struct DriveAccountView: View {
                     summary: summaries[space.ref.uriString()],
                     onDelete: {
                         await deleteShare(space, recordError: false)
+                    }
+                )
+            }
+            .sheet(item: $mountingFolder) { request in
+                DriveMountSharedFolderSheet(
+                    account: account,
+                    space: request.ref,
+                    library: library,
+                    onMounted: { _ in
+                        mountingFolder = nil
+                        library.changed(account.id)
+                        session.selectSource(.account(did: account.id, destination: .drive))
                     }
                 )
             }
@@ -487,6 +512,11 @@ struct DriveAccountView: View {
     private func open(_ uri: String) {
         guard let ref = DriveShareLink.parseAddressOrLink(uri) else {
             self.error = "Enter a valid ATProtoDrive share link or at:space/ address."
+            return
+        }
+        if DriveSpaces.isEncryptedSharedFolder(ref) {
+            self.error = nil
+            self.mountingFolder = MountingFolderRequest(ref: ref)
             return
         }
         do {

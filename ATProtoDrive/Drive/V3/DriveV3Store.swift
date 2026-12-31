@@ -514,4 +514,35 @@ actor DriveV3Store: SpaceVaultLockParticipant {
         }
         return state
     }
+
+    // MARK: Contact Pins
+
+    func loadPinStore() async throws -> DrivePinStore {
+        let keys = try await keys()
+        let listed = try await host.list(.pin, values: true)
+        var pins: [String: DriveContactPin] = [:]
+        var hashes: [String: Data] = [:]
+        for entry in listed {
+            guard let raw = entry.record else { continue }
+            let (pin, hash) = try DriveContactPin.open(raw, key: entry.key, with: keys)
+            pins[pin.did] = pin
+            hashes[DrivePinStore.digestKey(for: entry.key)] = hash
+        }
+        return DrivePinStore(pins: pins, sealedHashes: hashes)
+    }
+
+    func persistPins(_ sealedPins: [DriveV3Sealed]) async throws {
+        guard !sealedPins.isEmpty else { return }
+        try await host.checkPolicy()
+        var writes: [DriveV3Write] = []
+        writes.reserveCapacity(sealedPins.count)
+        for sealed in sealedPins {
+            try Task.checkCancellation()
+            let exists = try await host.read(.pin, key: sealed.key) != nil
+            writes.append(exists
+                ? .update(.pin, key: sealed.key, sealed.record)
+                : .create(.pin, key: sealed.key, sealed.record))
+        }
+        try await host.apply(writes)
+    }
 }

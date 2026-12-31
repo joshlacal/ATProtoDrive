@@ -866,6 +866,51 @@ struct DriveCatalog: Codable, Equatable, Sendable {
         items[id] = item
     }
 
+    mutating func markShared(_ id: UUID, mount: DriveSharedMount, now: Date = Date()) throws {
+        guard let item = items[id], item.isFolder, !isTrashed(item) else { throw DriveError.missing }
+        var shared = DriveItem(
+            id: item.id,
+            parent: item.parent,
+            name: item.name,
+            kind: .shared,
+            date: item.created,
+            versions: item.versions,
+            sharedMount: mount
+        )
+        shared.modified = now
+        shared.starred = item.starred
+        shared.trashedAt = item.trashedAt
+        items[id] = shared
+    }
+
+    mutating func updateSharedMount(_ id: UUID, mount: DriveSharedMount, now: Date = Date()) throws {
+        guard var item = items[id], item.isSharedFolder, !isTrashed(item) else { throw DriveError.missing }
+        item.sharedMount = mount
+        item.modified = now
+        items[id] = item
+    }
+
+    mutating func mountSharedFolder(
+        named name: String,
+        parent: UUID? = nil,
+        mount: DriveSharedMount,
+        now: Date = Date()
+    ) throws -> UUID {
+        _ = try folder(parent)
+        if var existing = items.values.first(where: {
+            $0.isSharedFolder && $0.trashedAt == nil && $0.sharedMount?.spaceURI == mount.spaceURI
+        }) {
+            existing.sharedMount = mount
+            existing.modified = now
+            items[existing.id] = existing
+            return existing.id
+        }
+        let resolvedName = try uniqueName(name, in: parent)
+        let item = DriveItem(parent: parent, name: resolvedName, kind: .shared, date: now, sharedMount: mount)
+        try insert(item)
+        return item.id
+    }
+
     /// Duplicate each selected subtree once, beside its source. Search results
     /// can span parents, so neither the destination nor the name pool is shared.
     mutating func duplicateBesideOriginals(_ selection: Set<UUID>) throws -> Set<UUID> {
