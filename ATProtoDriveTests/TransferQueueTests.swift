@@ -38,6 +38,10 @@ private actor AttemptCounter {
         count += 1
         return count
     }
+
+    func current() -> Int {
+        count
+    }
 }
 
 private actor BoolBox {
@@ -1268,6 +1272,358 @@ struct TransferQueueTests {
         #expect(parked.state == .interrupted)
         #expect(parked.phaseDescription == nil)
         #expect(parked.effectivePhaseLabel == "Interrupted")
+    }
+
+    @Test("Scoped clearCompleted removes only matching completed jobs across Local Only, single-account, multi-account, and All Accounts")
+    func scopedClearCompletedPreservesOtherAccounts() async throws {
+        let queue = TransferQueue.inMemory()
+        let aliceScope = ActivityAccountScope.account("did:plc:alice")
+        let bobScope = ActivityAccountScope.account("did:plc:bob")
+
+        let localCompletedID = queue.enqueueAndRun(kind: .backupExport, title: "local-done.atdlock") { _ in nil }
+        await queue.waitForJob(id: localCompletedID)
+
+        let aliceCompletedID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "alice-done.jpg",
+            requiredAccountDIDs: ["did:plc:alice"]
+        ) { _ in nil }
+        await queue.waitForJob(id: aliceCompletedID)
+
+        let bobCompletedID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "bob-done.jpg",
+            requiredAccountDIDs: ["did:plc:bob"]
+        ) { _ in nil }
+        await queue.waitForJob(id: bobCompletedID)
+
+        let sharedCompletedID = queue.enqueueAndRun(
+            kind: .backupExport,
+            title: "shared-done.atdlock",
+            requiredAccountDIDs: ["did:plc:alice", "did:plc:bob"]
+        ) { _ in nil }
+        await queue.waitForJob(id: sharedCompletedID)
+
+        let aliceFailedID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "alice-failed.jpg",
+            requiredAccountDIDs: ["did:plc:alice"]
+        ) { _ in
+            throw TransferTestError.transientFailure
+        }
+        await queue.waitForJob(id: aliceFailedID)
+
+        #expect(queue.completedCount == 4)
+        #expect(queue.completedCount(matching: ActivityAccountScope.allAccounts.matches) == 4)
+        #expect(queue.completedCount(matching: ActivityAccountScope.localOnly.matches) == 1)
+        #expect(queue.completedCount(matching: aliceScope.matches) == 2)
+        #expect(queue.completedCount(matching: bobScope.matches) == 2)
+
+        queue.clearCompleted(matching: ActivityAccountScope.localOnly.matches)
+        #expect(queue.job(id: localCompletedID) == nil)
+        #expect(queue.job(id: aliceCompletedID) != nil)
+        #expect(queue.job(id: bobCompletedID) != nil)
+        #expect(queue.job(id: sharedCompletedID) != nil)
+        #expect(queue.job(id: aliceFailedID) != nil)
+        #expect(queue.completedCount(matching: ActivityAccountScope.localOnly.matches) == 0)
+        #expect(queue.completedCount == 3)
+
+        queue.clearCompleted(matching: aliceScope.matches)
+        #expect(queue.job(id: aliceCompletedID) == nil)
+        #expect(queue.job(id: sharedCompletedID) == nil)
+        #expect(queue.job(id: bobCompletedID)?.state == .completed)
+        #expect(queue.job(id: aliceFailedID)?.state == .failed)
+        #expect(queue.canRetry(jobID: aliceFailedID))
+        #expect(queue.completedCount(matching: aliceScope.matches) == 0)
+        #expect(queue.completedCount(matching: bobScope.matches) == 1)
+
+        queue.clearCompleted(matching: ActivityAccountScope.allAccounts.matches)
+        #expect(queue.job(id: bobCompletedID) == nil)
+        #expect(queue.job(id: aliceFailedID)?.state == .failed)
+        #expect(queue.completedCount == 0)
+    }
+
+    @Test("Scoped clearFinished deletes only matching finished jobs and preserves hidden accounts' retry state")
+    func scopedClearFinishedPreservesHiddenAccountsAndRetryState() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-scoped-clear-finished")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let aliceStarted = AsyncSignal()
+        let aliceRelease = AsyncSignal()
+        let queue = TransferQueue(store: TransferStore(fileURL: fileURL))
+        let aliceScope = ActivityAccountScope.account("did:plc:alice")
+        let bobScope = ActivityAccountScope.account("did:plc:bob")
+
+        let localCompletedID = queue.enqueueAndRun(kind: .backupExport, title: "local-done.atdlock") { _ in nil }
+        await queue.waitForJob(id: localCompletedID)
+
+        let localFailedID = queue.enqueueAndRun(kind: .backupExport, title: "local-failed.atdlock") { _ in
+            throw TransferTestError.transientFailure
+        }
+        await queue.waitForJob(id: localFailedID)
+
+        let aliceCompletedID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "alice-done.png",
+            requiredAccountDIDs: ["did:plc:alice"]
+        ) { _ in nil }
+        await queue.waitForJob(id: aliceCompletedID)
+
+        let aliceFailedID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "alice-failed.png",
+            requiredAccountDIDs: ["did:plc:alice"]
+        ) { _ in
+            throw TransferTestError.transientFailure
+        }
+        await queue.waitForJob(id: aliceFailedID)
+
+        let aliceActiveID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "alice-active.png",
+            requiredAccountDIDs: ["did:plc:alice"]
+        ) { _ in
+            await aliceStarted.signal()
+            await aliceRelease.wait()
+            return nil
+        }
+        await aliceStarted.wait()
+
+        let bobCompletedID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "bob-done.png",
+            requiredAccountDIDs: ["did:plc:bob"]
+        ) { _ in nil }
+        await queue.waitForJob(id: bobCompletedID)
+
+        let bobFailedID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "bob-failed.png",
+            requiredAccountDIDs: ["did:plc:bob"]
+        ) { _ in
+            throw TransferTestError.transientFailure
+        }
+        await queue.waitForJob(id: bobFailedID)
+
+        #expect(queue.finishedCount == 6)
+        #expect(queue.finishedCount(matching: ActivityAccountScope.localOnly.matches) == 2)
+        #expect(queue.finishedCount(matching: aliceScope.matches) == 2)
+        #expect(queue.finishedCount(matching: bobScope.matches) == 2)
+        #expect(queue.retryableCount == 3)
+        #expect(queue.retryableCount(matching: ActivityAccountScope.localOnly.matches) == 1)
+        #expect(queue.retryableCount(matching: aliceScope.matches) == 1)
+        #expect(queue.retryableCount(matching: bobScope.matches) == 1)
+
+        // Clearing Alice's finished jobs removes only Alice's finished records and retry closures.
+        queue.clearFinished(matching: aliceScope.matches)
+        #expect(queue.job(id: aliceCompletedID) == nil)
+        #expect(queue.job(id: aliceFailedID) == nil)
+        #expect(!queue.canRetry(jobID: aliceFailedID))
+        #expect(queue.job(id: aliceActiveID)?.state.isActive == true)
+        #expect(queue.job(id: localCompletedID) != nil)
+        #expect(queue.job(id: localFailedID) != nil)
+        #expect(queue.canRetry(jobID: localFailedID))
+        #expect(queue.job(id: bobCompletedID) != nil)
+        #expect(queue.job(id: bobFailedID) != nil)
+        #expect(queue.canRetry(jobID: bobFailedID))
+
+        // Clearing Local Only removes local finished records while preserving Bob's records and retry state.
+        queue.clearFinished(matching: ActivityAccountScope.localOnly.matches)
+        #expect(queue.job(id: localCompletedID) == nil)
+        #expect(queue.job(id: localFailedID) == nil)
+        #expect(!queue.canRetry(jobID: localFailedID))
+        #expect(queue.job(id: bobCompletedID) != nil)
+        #expect(queue.job(id: bobFailedID) != nil)
+        #expect(queue.canRetry(jobID: bobFailedID))
+
+        await queue.flushPersistence()
+        let persisted = try TransferStore(fileURL: fileURL).load(normalizeInFlight: false)
+        #expect(Set(persisted.map(\.id)) == Set([aliceActiveID, bobCompletedID, bobFailedID]))
+
+        // Clearing All Accounts removes Bob's remaining finished jobs while keeping Alice's active job.
+        queue.clearFinished(matching: ActivityAccountScope.allAccounts.matches)
+        #expect(queue.jobs.map(\.id) == [aliceActiveID])
+        #expect(!queue.canRetry(jobID: bobFailedID))
+
+        await aliceRelease.signal()
+        await queue.waitForJob(id: aliceActiveID)
+    }
+
+    @Test("Scoped retryAllRetryable restarts only retryable jobs matching the active account scope")
+    func scopedRetryAllRetryableOnlyRestartsMatchingScope() async throws {
+        let queue = TransferQueue.inMemory()
+        let localAttempts = AttemptCounter()
+        let aliceAttempts = AttemptCounter()
+        let bobAttempts = AttemptCounter()
+        let aliceScope = ActivityAccountScope.account("did:plc:alice")
+        let bobScope = ActivityAccountScope.account("did:plc:bob")
+
+        let localID = queue.enqueueAndRun(kind: .backupExport, title: "local.atdlock") { _ in
+            if await localAttempts.increment() == 1 {
+                throw TransferTestError.transientFailure
+            }
+            return nil
+        }
+        await queue.waitForJob(id: localID)
+
+        let aliceID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "alice.bin",
+            requiredAccountDIDs: ["did:plc:alice"]
+        ) { _ in
+            if await aliceAttempts.increment() == 1 {
+                throw TransferTestError.transientFailure
+            }
+            return nil
+        }
+        await queue.waitForJob(id: aliceID)
+
+        let bobID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "bob.bin",
+            requiredAccountDIDs: ["did:plc:bob"]
+        ) { _ in
+            if await bobAttempts.increment() == 1 {
+                throw TransferTestError.transientFailure
+            }
+            return nil
+        }
+        await queue.waitForJob(id: bobID)
+
+        #expect(queue.retryableCount == 3)
+        #expect(queue.retryableCount(matching: ActivityAccountScope.localOnly.matches) == 1)
+        #expect(queue.retryableCount(matching: aliceScope.matches) == 1)
+        #expect(queue.retryableCount(matching: bobScope.matches) == 1)
+
+        // Retry Alice only: Local and Bob remain failed and retryable.
+        queue.retryAllRetryable(matching: aliceScope.matches)
+        await queue.waitForJob(id: aliceID)
+        #expect(queue.job(id: aliceID)?.state == .completed)
+        #expect(await aliceAttempts.current() == 2)
+        #expect(queue.job(id: localID)?.state == .failed)
+        #expect(await localAttempts.current() == 1)
+        #expect(queue.canRetry(jobID: localID))
+        #expect(queue.job(id: bobID)?.state == .failed)
+        #expect(await bobAttempts.current() == 1)
+        #expect(queue.canRetry(jobID: bobID))
+
+        // Retry Local Only: Bob still remains failed and retryable.
+        queue.retryAllRetryable(matching: ActivityAccountScope.localOnly.matches)
+        await queue.waitForJob(id: localID)
+        #expect(queue.job(id: localID)?.state == .completed)
+        #expect(await localAttempts.current() == 2)
+        #expect(queue.job(id: bobID)?.state == .failed)
+        #expect(await bobAttempts.current() == 1)
+        #expect(queue.canRetry(jobID: bobID))
+
+        // Retry All Accounts: restarts Bob's remaining failed job.
+        queue.retryAllRetryable(matching: ActivityAccountScope.allAccounts.matches)
+        await queue.waitForJob(id: bobID)
+        #expect(queue.job(id: bobID)?.state == .completed)
+        #expect(await bobAttempts.current() == 2)
+    }
+
+    @Test("Scoped aggregateBytesPerSecond isolates throughput to the selected account scope")
+    func scopedAggregateBytesPerSecondIsolatesActiveAccountThroughput() async throws {
+        let clock = MutableTestClock(Date(timeIntervalSince1970: 1_760_000_000))
+        let queue = TransferQueue.inMemory(now: { clock.now() })
+        let aliceScope = ActivityAccountScope.account("did:plc:alice")
+        let bobScope = ActivityAccountScope.account("did:plc:bob")
+        let charlieScope = ActivityAccountScope.account("did:plc:charlie")
+
+        let bobSample1Sent = AsyncSignal()
+        let bobSample2Gate = AsyncSignal()
+        let bobSample2Sent = AsyncSignal()
+        let bobRelease = AsyncSignal()
+
+        let aliceSample1Sent = AsyncSignal()
+        let aliceSample2Gate = AsyncSignal()
+        let aliceSample2Sent = AsyncSignal()
+        let aliceRelease = AsyncSignal()
+
+        let bobID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "bob-archive.bin",
+            requiredAccountDIDs: ["did:plc:bob"]
+        ) { report in
+            report(.running, 0, 10_000)
+            await bobSample1Sent.signal()
+            await bobSample2Gate.wait()
+            report(.running, 1_000, 10_000)
+            await bobSample2Sent.signal()
+            await bobRelease.wait()
+            return nil
+        }
+
+        await bobSample1Sent.wait()
+        try await Self.waitUntil { queue.job(id: bobID)?.state == .running }
+        clock.advance(by: 1.0)
+        await bobSample2Gate.signal()
+        await bobSample2Sent.wait()
+        try await Self.waitUntil { queue.telemetry(for: bobID) != nil }
+
+        let aliceID = queue.enqueueAndRun(
+            kind: .backupExport,
+            title: "alice-backup.atdlock",
+            requiredAccountDIDs: ["did:plc:alice"]
+        ) { report in
+            report(.verifying, 0, 10_000)
+            await aliceSample1Sent.signal()
+            await aliceSample2Gate.wait()
+            report(.verifying, 2_500, 10_000)
+            await aliceSample2Sent.signal()
+            await aliceRelease.wait()
+            return nil
+        }
+
+        await aliceSample1Sent.wait()
+        try await Self.waitUntil { queue.job(id: aliceID)?.state == .verifying }
+        clock.advance(by: 1.0)
+        await aliceSample2Gate.signal()
+        await aliceSample2Sent.wait()
+        try await Self.waitUntil { queue.telemetry(for: aliceID) != nil }
+
+        #expect(queue.aggregateBytesPerSecond(matching: ActivityAccountScope.localOnly.matches) == 0)
+        #expect(queue.aggregateBytesPerSecond(matching: charlieScope.matches) == 0)
+        #expect(queue.aggregateBytesPerSecond(matching: bobScope.matches) == 1_000)
+        #expect(queue.aggregateBytesPerSecond(matching: aliceScope.matches) == 2_500)
+        #expect(queue.aggregateBytesPerSecond(matching: ActivityAccountScope.allAccounts.matches) == 3_500)
+        #expect(queue.aggregateBytesPerSecond == 3_500)
+
+        await bobRelease.signal()
+        await aliceRelease.signal()
+        await queue.waitForJob(id: bobID)
+        await queue.waitForJob(id: aliceID)
+    }
+
+    private static func waitUntil(
+        timeout: Duration = .seconds(5),
+        condition: @MainActor () -> Bool
+    ) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while !condition() {
+            guard ContinuousClock.now < deadline else {
+                Issue.record("Timed out waiting for TransferQueue condition")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+}
+
+private final class MutableTestClock: Sendable {
+    private let state: Mutex<Date>
+
+    init(_ initialDate: Date) {
+        self.state = Mutex(initialDate)
+    }
+
+    func now() -> Date {
+        state.withLock { $0 }
+    }
+
+    func advance(by seconds: TimeInterval) {
+        state.withLock { $0 = $0.addingTimeInterval(seconds) }
     }
 }
 

@@ -169,11 +169,11 @@ public final class TransferQueue {
     }
 
     public var finishedCount: Int {
-        jobs.filter(\.state.isFinished).count
+        finishedCount(matching: { _ in true })
     }
 
     public var completedCount: Int {
-        jobs.filter { $0.state == .completed }.count
+        completedCount(matching: { _ in true })
     }
 
     public var attentionCount: Int {
@@ -181,12 +181,29 @@ public final class TransferQueue {
     }
 
     public var retryableCount: Int {
-        jobs.filter { canRetry(jobID: $0.id) }.count
+        retryableCount(matching: { _ in true })
     }
 
     public var aggregateBytesPerSecond: Double {
+        aggregateBytesPerSecond(matching: { _ in true })
+    }
+
+    public func finishedCount(matching predicate: (TransferJobRecord) -> Bool) -> Int {
+        jobs.filter { $0.state.isFinished && predicate($0) }.count
+    }
+
+    public func completedCount(matching predicate: (TransferJobRecord) -> Bool) -> Int {
+        jobs.filter { $0.state == .completed && predicate($0) }.count
+    }
+
+    public func retryableCount(matching predicate: (TransferJobRecord) -> Bool) -> Int {
+        jobs.filter { predicate($0) && canRetry(jobID: $0.id) }.count
+    }
+
+    public func aggregateBytesPerSecond(matching predicate: (TransferJobRecord) -> Bool) -> Double {
         jobs.reduce(0.0) { total, job in
-            guard job.state == .running || job.state == .verifying,
+            guard predicate(job),
+                  job.state == .running || job.state == .verifying,
                   let rate = telemetryByJobID[job.id]?.bytesPerSecond,
                   rate.isFinite, rate > 0 else {
                 return total
@@ -570,17 +587,17 @@ public final class TransferQueue {
         jobs[index].updatedAt = now()
     }
 
-    /// Retries every job that currently has an in-memory retry closure.
-    public func retryAllRetryable() {
-        let retryIDs = jobs.filter { canRetry(jobID: $0.id) }.map(\.id)
+    /// Retries every job matching `predicate` that currently has an in-memory retry closure.
+    public func retryAllRetryable(matching predicate: (TransferJobRecord) -> Bool = { _ in true }) {
+        let retryIDs = jobs.filter { predicate($0) && canRetry(jobID: $0.id) }.map(\.id)
         for id in retryIDs {
             retry(jobID: id)
         }
     }
 
-    /// Removes only completed jobs from the queue, preserving active, failed, interrupted, and cancelled records.
-    public func clearCompleted() {
-        let completedIDs = Set(jobs.filter { $0.state == .completed }.map(\.id))
+    /// Removes only completed jobs matching `predicate` from the queue, preserving active, failed, interrupted, cancelled, and non-matching records.
+    public func clearCompleted(matching predicate: (TransferJobRecord) -> Bool = { _ in true }) {
+        let completedIDs = Set(jobs.filter { $0.state == .completed && predicate($0) }.map(\.id))
         guard !completedIDs.isEmpty else { return }
         jobs.removeAll { completedIDs.contains($0.id) }
         for id in completedIDs {
@@ -608,9 +625,9 @@ public final class TransferQueue {
         schedulePersistence(immediate: true)
     }
 
-    /// Removes all finished (non-active) jobs from the queue and persists the remaining jobs.
-    public func clearFinished() {
-        let finishedIDs = Set(jobs.filter(\.state.isFinished).map(\.id))
+    /// Removes all finished (non-active) jobs matching `predicate` from the queue and persists the remaining jobs.
+    public func clearFinished(matching predicate: (TransferJobRecord) -> Bool = { _ in true }) {
+        let finishedIDs = Set(jobs.filter { $0.state.isFinished && predicate($0) }.map(\.id))
         guard !finishedIDs.isEmpty else { return }
         jobs.removeAll { finishedIDs.contains($0.id) }
         for id in finishedIDs {
