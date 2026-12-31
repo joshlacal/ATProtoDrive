@@ -15,6 +15,7 @@ public struct SpacesBrowserView: View {
     public let session: BrowserSession?
 
     @Environment(AccountStore.self) private var accountStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selectedSpaceID: SpaceItem.ID?
     @State private var selectedRepo: RepoEntry?
     @State private var searchText: String = ""
@@ -120,6 +121,7 @@ public struct SpacesBrowserView: View {
                 selectedSpaceID = nil
                 selectedRepo = nil
                 searchText = ""
+                showingCreateSpace = false
                 session?.inspectedSpaceRecord = nil
             }
             .onChange(of: selectedSpaceID) { oldValue, newValue in
@@ -138,18 +140,6 @@ public struct SpacesBrowserView: View {
             }
             .onDisappear {
                 session?.inspectedSpaceRecord = nil
-            }
-            .sheet(isPresented: $showingCreateSpace) {
-                CreateSpaceSheet(account: account) { createdRef in
-                    Task {
-                        await model.load(account: account)
-                        if let createdItem = model.spaces.first(where: { $0.ref.uriString() == createdRef.uriString() }) {
-                            selectedSpaceID = createdItem.id
-                            selectedRepo = nil
-                            session?.inspectedSpaceRecord = nil
-                        }
-                    }
-                }
             }
             .confirmationDialog(
                 "Delete Space",
@@ -239,13 +229,18 @@ public struct SpacesBrowserView: View {
             // Row 1: Primary action pills + capsule search field
             HStack(spacing: 10) {
                 Button {
-                    showingCreateSpace = true
+                    selectedSpaceID = nil
+                    selectedRepo = nil
+                    session?.inspectedSpaceRecord = nil
+                    withAnimation(DriveTheme.Motion.quick(reduceMotion: reduceMotion)) {
+                        showingCreateSpace = true
+                    }
                 } label: {
                     Label("New Space", systemImage: "plus")
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.regular)
-                .help("Create New Space…")
+                .help("Create New Space")
 
                 Button {
                     session?.presentOmniPalette(intent: .openSpace)
@@ -377,6 +372,34 @@ public struct SpacesBrowserView: View {
         filteredSpaces: [SpaceItem]
     ) -> some View {
         VStack(spacing: 0) {
+            if showingCreateSpace {
+                InlineCreateSpaceBand(
+                    account: account,
+                    onCancel: {
+                        withAnimation(DriveTheme.Motion.quick(reduceMotion: reduceMotion)) {
+                            showingCreateSpace = false
+                        }
+                    },
+                    onCreated: { createdRef in
+                        withAnimation(DriveTheme.Motion.quick(reduceMotion: reduceMotion)) {
+                            showingCreateSpace = false
+                        }
+                        Task {
+                            await model.load(account: account)
+                            if let createdItem = model.spaces.first(where: { $0.ref.uriString() == createdRef.uriString() }) {
+                                selectedSpaceID = createdItem.id
+                                selectedRepo = nil
+                                session?.inspectedSpaceRecord = nil
+                            }
+                        }
+                    }
+                )
+                .id(account.id)
+                .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+
+                DriveHairline()
+            }
+
             // Inline error banner when spaces already exist
             if let error = model.error, !model.spaces.isEmpty {
                 InlineErrorBanner(message: error, actionTitle: "Retry") {
@@ -406,8 +429,10 @@ public struct SpacesBrowserView: View {
                     Text("Create a permissioned Space or open one by its at:space/ URI.")
                 } actions: {
                     HStack(spacing: 8) {
-                        Button("New Space…") {
-                            showingCreateSpace = true
+                        Button("New Space") {
+                            withAnimation(DriveTheme.Motion.quick(reduceMotion: reduceMotion)) {
+                                showingCreateSpace = true
+                            }
                         }
                         .buttonStyle(.borderedProminent)
                         Button("Open Space by URI…") {
@@ -643,6 +668,368 @@ private struct SpaceListRow: View {
                 .foregroundStyle(.tertiary)
         }
         .padding(.vertical, 6)
+    }
+}
+
+struct InlineCreateSpaceBand: View {
+    private enum SpaceTypePreset: Hashable {
+        case drive
+        case custom
+    }
+
+    private enum FieldFocus: Hashable {
+        case customNSID
+        case skey
+    }
+
+    @Environment(AccountStore.self) private var accountStore
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    let account: AccountStore.Account
+    var compact = false
+    var onCancel: () -> Void
+    var onCreated: (SpaceRef) -> Void
+
+    @State private var selectedPreset: SpaceTypePreset = .drive
+    @State private var customSpaceType = ""
+    @State private var skey = "self"
+    @State private var policy: SpacePolicyOption = .memberList
+    @State private var isSubmitting = false
+    @State private var errorMessage: String?
+    @FocusState private var focusedField: FieldFocus?
+
+    private var activeSpaceType: String {
+        switch selectedPreset {
+        case .drive:
+            return "space.swan.drive"
+        case .custom:
+            return customSpaceType.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    private var trimmedSKey: String {
+        skey.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var spaceTypeValidationError: String? {
+        guard !activeSpaceType.isEmpty else {
+            return selectedPreset == .custom ? "Enter a valid reverse-domain NSID (e.g. com.example.space)." : nil
+        }
+        if (try? NSID(nsidString: activeSpaceType)) == nil {
+            return "Must be a valid reverse-domain NSID (e.g. space.swan.drive)."
+        }
+        return nil
+    }
+
+    private var skeyValidationError: String? {
+        guard !trimmedSKey.isEmpty else { return nil }
+        if (try? RecordKey(keyString: trimmedSKey)) == nil {
+            return "Space key contains invalid record-key characters."
+        }
+        return nil
+    }
+
+    private var canSubmit: Bool {
+        !isSubmitting && !activeSpaceType.isEmpty && spaceTypeValidationError == nil && skeyValidationError == nil
+    }
+
+    private var previewURI: String {
+        let typePart = activeSpaceType.isEmpty ? "{spaceType}" : activeSpaceType
+        let keyPart = trimmedSKey.isEmpty ? "{auto-tid}" : trimmedSKey
+        return "at:space/\(account.id)/\(typePart)/\(keyPart)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: compact ? 10 : 12) {
+            // Row 1: Header + Policy segmented selector
+            if compact {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("New Space")
+                        .font(.subheadline.weight(.semibold))
+                    policySegmentedPicker
+                }
+            } else {
+                HStack(alignment: .center, spacing: 12) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "square.stack.3d.up.fill")
+                            .font(.callout)
+                            .foregroundStyle(DriveTheme.vaultIndigoGradient)
+                        Text("New Space")
+                            .font(.headline)
+                        Text(account.handle.isEmpty ? account.id : "@\(account.handle)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    policySegmentedPicker
+                        .frame(maxWidth: 260)
+                }
+            }
+
+            // Row 2: Space Type presets + skey input
+            if compact {
+                VStack(alignment: .leading, spacing: 8) {
+                    spaceTypeControls
+                    skeyInputControl
+                }
+            } else {
+                HStack(alignment: .center, spacing: 12) {
+                    spaceTypeControls
+                    skeyInputControl
+                        .frame(maxWidth: 220)
+                }
+            }
+
+            if let spaceTypeValidationError, selectedPreset == .custom, !customSpaceType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Label(spaceTypeValidationError, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(DriveTheme.destructiveRed)
+            }
+
+            if let skeyValidationError {
+                Label(skeyValidationError, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(DriveTheme.destructiveRed)
+            }
+
+            // Row 3: Live Space URI preview + actions
+            if compact {
+                VStack(alignment: .leading, spacing: 8) {
+                    uriPreviewChip
+                    actionButtons
+                }
+            } else {
+                HStack(alignment: .center, spacing: 12) {
+                    uriPreviewChip
+                    Spacer(minLength: 8)
+                    actionButtons
+                }
+            }
+
+            if let errorMessage {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(DriveTheme.destructiveRed)
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(DriveTheme.destructiveRed)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    DriveTheme.destructiveRed.opacity(0.10),
+                    in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous)
+                )
+            }
+        }
+        .padding(.horizontal, compact ? 8 : DriveTheme.Spacing.toolbarHorizontal)
+        .padding(.vertical, compact ? 10 : 14)
+        .background(DriveTheme.subtleSurfaceFill)
+        .onExitCommand {
+            guard !isSubmitting else { return }
+            onCancel()
+        }
+        .onAppear {
+            focusedField = .skey
+        }
+    }
+
+    private var policySegmentedPicker: some View {
+        Picker("Policy", selection: $policy) {
+            Text("Member List").tag(SpacePolicyOption.memberList)
+            Text("Personal").tag(SpacePolicyOption.personal)
+            Text("Public").tag(SpacePolicyOption.public)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .disabled(isSubmitting)
+        .help(policy.description)
+    }
+
+    private var spaceTypeControls: some View {
+        HStack(spacing: 6) {
+            if !compact {
+                Text("Type")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+
+            presetChip(title: "space.swan.drive", isSelected: selectedPreset == .drive) {
+                selectedPreset = .drive
+                errorMessage = nil
+                focusedField = .skey
+            }
+
+            presetChip(title: "Custom NSID", isSelected: selectedPreset == .custom) {
+                selectedPreset = .custom
+                errorMessage = nil
+                focusedField = .customNSID
+            }
+
+            if selectedPreset == .custom {
+                TextField("e.g. com.example.space", text: $customSpaceType)
+                    .textFieldStyle(.plain)
+                    .font(.system(.callout, design: .monospaced))
+                    .autocorrectionDisabled()
+                    .focused($focusedField, equals: .customNSID)
+                    .disabled(isSubmitting)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .frame(minWidth: compact ? 120 : 190)
+                    .background(
+                        DriveTheme.inputSurface,
+                        in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous)
+                    )
+                    .driveFocusRing(focusedField == .customNSID)
+                    .onChange(of: customSpaceType) { _, _ in
+                        if errorMessage != nil { errorMessage = nil }
+                    }
+                    .onSubmit {
+                        if canSubmit {
+                            Task { await submit() }
+                        }
+                    }
+                    .onExitCommand {
+                        guard !isSubmitting else { return }
+                        onCancel()
+                    }
+            }
+        }
+    }
+
+    private var skeyInputControl: some View {
+        HStack(spacing: 6) {
+            Text("Key")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            TextField("self (empty for auto-TID)", text: $skey)
+                .textFieldStyle(.plain)
+                .font(.system(.callout, design: .monospaced))
+                .autocorrectionDisabled()
+                .focused($focusedField, equals: .skey)
+                .disabled(isSubmitting)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    DriveTheme.inputSurface,
+                    in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous)
+                )
+                .driveFocusRing(focusedField == .skey)
+                .onChange(of: skey) { _, _ in
+                    if errorMessage != nil { errorMessage = nil }
+                }
+                .onSubmit {
+                    if canSubmit {
+                        Task { await submit() }
+                    }
+                }
+                .onExitCommand {
+                    guard !isSubmitting else { return }
+                    onCancel()
+                }
+        }
+    }
+
+    private var uriPreviewChip: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(previewURI)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(spaceTypeValidationError == nil && skeyValidationError == nil ? .primary : .secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+            Text(policy.description)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(
+            DriveTheme.recessedFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency),
+            in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous)
+                .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+        )
+    }
+
+    private var actionButtons: some View {
+        HStack(spacing: 8) {
+            if isSubmitting {
+                ProgressView()
+                    .controlSize(.small)
+            }
+
+            Button("Cancel", role: .cancel) {
+                onCancel()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(isSubmitting)
+            .keyboardShortcut(.cancelAction)
+
+            Button("Create Space") {
+                Task { await submit() }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(!canSubmit)
+            .keyboardShortcut(.defaultAction)
+        }
+    }
+
+    private func presetChip(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(.caption, design: title.contains(".") ? .monospaced : .default).weight(.medium))
+                .foregroundStyle(isSelected ? DriveTheme.onAccentForeground : Color.primary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background {
+                    if isSelected {
+                        RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous)
+                            .fill(DriveTheme.systemAccent)
+                    } else {
+                        RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous)
+                            .fill(DriveTheme.elevatedControlFill)
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        .disabled(isSubmitting)
+    }
+
+    private func submit() async {
+        guard canSubmit else { return }
+        isSubmitting = true
+        errorMessage = nil
+        defer { isSubmitting = false }
+
+        do {
+            let spaceListModel = accountStore.spaceModel(for: account.id)
+            let ref = try await spaceListModel.createSpace(
+                spaceType: activeSpaceType,
+                skey: trimmedSKey.isEmpty ? nil : trimmedSKey,
+                policy: policy,
+                account: account
+            )
+            onCreated(ref)
+        } catch {
+            if let xrpc = error as? ATProtoXRPCError {
+                errorMessage = xrpc.errorDescription ?? xrpc.error
+            } else {
+                errorMessage = error.localizedDescription
+            }
+        }
     }
 }
 
