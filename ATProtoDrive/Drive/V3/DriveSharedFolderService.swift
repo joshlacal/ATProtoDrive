@@ -37,6 +37,14 @@ struct DriveMemberRemovalResult: Equatable, Sendable {
     let rewrittenItems: [DriveV3Item]
 }
 
+struct DriveMemberUpdateResult: Equatable, Sendable {
+    let newKeyVersion: Int
+    let newFolderKey: Data
+    let newFolderKeyRecord: DriveFolderKeyRecord
+    let memberList: DriveSharedMemberList
+    let sealedPinRecords: [DriveV3Sealed]
+}
+
 struct DriveSharedFolderCreationResult: Equatable, Sendable {
     let space: SpaceRef
     let folderKey: Data
@@ -407,6 +415,171 @@ struct DriveSharedFolderService: Sendable {
             copiedBlobCIDs: copiedCIDs,
             atRiskItemNames: atRiskItems,
             rewrittenItems: rewrittenItems
+        )
+    }
+
+    // MARK: 4b. Post-Share Collaborator Addition & Role Editing
+
+    /// Adds a collaborator to an active Mode 1 shared folder by fetching and pinning their sharing key,
+    /// signing a chained `folderKey/<n+1>` record that includes the updated member list, and granting
+    /// Space read/write permissions.
+    func addMember(
+        did newMemberDID: String,
+        handle: String?,
+        role requestedRole: DriveSharedRole,
+        to space: SpaceRef,
+        ownerDID: String,
+        ownerIdentity: DriveSharingIdentity,
+        driveKeys: DriveV3Keys,
+        currentKeyVersion: Int,
+        currentFolderKey: Data,
+        currentMemberList: DriveSharedMemberList,
+        recipientKeys existingRecipientKeys: [String: DriveSharingPublicKey],
+        pinStore: inout DrivePinStore,
+        now: Date = Date()
+    ) async throws -> DriveMemberUpdateResult {
+        let normalizedDID = newMemberDID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedDID.isEmpty, normalizedDID != ownerDID else {
+            throw DriveError.invalidReaders
+        }
+        guard !currentMemberList.members.contains(where: { $0.did == normalizedDID }) else {
+            throw DriveError.conflict
+        }
+        guard let pubKey = try await fetchSharingKey(for: normalizedDID) else {
+            throw DriveError.recipientSharingNotEnabled(did: normalizedDID)
+        }
+        let (verification, sealedPin) = try pinStore.evaluate(
+            did: normalizedDID,
+            observedKey: pubKey,
+            keys: driveKeys,
+            now: now
+        )
+        var sealedPins: [DriveV3Sealed] = []
+        switch verification {
+        case .keyChanged:
+            throw DriveError.sharingKeyChanged(did: normalizedDID)
+        case .newlyPinned, .matched:
+            if let sealedPin {
+                sealedPins.append(sealedPin)
+            }
+        }
+
+        // Mode 1: only the owner holds .admin; coerce non-owner admin requests to .edit.
+        let role: DriveSharedRole = requestedRole == .admin ? .edit : requestedRole
+        let addedMember = DriveSharedMember(did: normalizedDID, handle: handle, role: role, addedAt: now)
+        let nextMemberList = try DriveSharedMemberList(
+            members: currentMemberList.members + [addedMember],
+            formerEditors: currentMemberList.formerEditors.filter { $0.did != normalizedDID }
+        )
+
+        var recipientKeys = existingRecipientKeys
+        recipientKeys[ownerDID] = ownerIdentity.publicKey
+        recipientKeys[normalizedDID] = pubKey
+
+        let nextKeyVersion = currentKeyVersion + 1
+        let nextFolderKey = try DriveFolderKeyRecord.generateFolderKey()
+        let nextKeyRecord = try DriveFolderKeyRecord.create(
+            spaceURI: space.uriString(),
+            keyVersion: nextKeyVersion,
+            folderKey: nextFolderKey,
+            previousKey: currentFolderKey,
+            memberList: nextMemberList,
+            recipientKeys: recipientKeys,
+            ownerDID: ownerDID,
+            ownerIdentity: ownerIdentity
+        )
+        let sealedKeyRecord = try nextKeyRecord.toRecord()
+
+        try await host.applyWrites(
+            [.create(.folderKey, key: sealedKeyRecord.key, sealedKeyRecord.record)],
+            in: space,
+            repo: ownerDID
+        )
+        try await host.putMembers(
+            [(did: normalizedDID, read: true, write: role.canWrite)],
+            in: space
+        )
+
+        return DriveMemberUpdateResult(
+            newKeyVersion: nextKeyVersion,
+            newFolderKey: nextFolderKey,
+            newFolderKeyRecord: nextKeyRecord,
+            memberList: nextMemberList,
+            sealedPinRecords: sealedPins
+        )
+    }
+
+    /// Updates an existing collaborator's role (`Editor` <-> `Viewer`) in an active Mode 1 shared folder,
+    /// recording `formerEditors` when demoting an editor so prior work remains valid while future writes
+    /// are rejected, signing `folderKey/<n+1>`, and updating Space permissions.
+    func updateMemberRole(
+        did memberDID: String,
+        to requestedRole: DriveSharedRole,
+        in space: SpaceRef,
+        ownerDID: String,
+        ownerIdentity: DriveSharingIdentity,
+        currentKeyVersion: Int,
+        currentFolderKey: Data,
+        currentMemberList: DriveSharedMemberList,
+        recipientKeys existingRecipientKeys: [String: DriveSharingPublicKey],
+        demotedEditorLastHead: Int? = nil,
+        now: Date = Date()
+    ) async throws -> DriveMemberUpdateResult {
+        guard memberDID != ownerDID else { throw DriveError.invalidReaders }
+        guard let existingIndex = currentMemberList.members.firstIndex(where: { $0.did == memberDID }) else {
+            throw DriveError.missing
+        }
+        let targetRole: DriveSharedRole = requestedRole == .admin ? .edit : requestedRole
+        let existingMember = currentMemberList.members[existingIndex]
+
+        var updatedMembers = currentMemberList.members
+        updatedMembers[existingIndex].role = targetRole
+
+        var updatedFormerEditors = currentMemberList.formerEditors.filter { $0.did != memberDID }
+        if existingMember.role.canWrite && !targetRole.canWrite, let lastHead = demotedEditorLastHead {
+            updatedFormerEditors.append(
+                DriveFormerEditor(did: memberDID, lastAcceptedHead: lastHead, removedAt: now)
+            )
+        }
+
+        let nextMemberList = try DriveSharedMemberList(
+            members: updatedMembers,
+            formerEditors: updatedFormerEditors
+        )
+
+        var recipientKeys = existingRecipientKeys
+        recipientKeys[ownerDID] = ownerIdentity.publicKey
+
+        let nextKeyVersion = currentKeyVersion + 1
+        let nextFolderKey = try DriveFolderKeyRecord.generateFolderKey()
+        let nextKeyRecord = try DriveFolderKeyRecord.create(
+            spaceURI: space.uriString(),
+            keyVersion: nextKeyVersion,
+            folderKey: nextFolderKey,
+            previousKey: currentFolderKey,
+            memberList: nextMemberList,
+            recipientKeys: recipientKeys,
+            ownerDID: ownerDID,
+            ownerIdentity: ownerIdentity
+        )
+        let sealedKeyRecord = try nextKeyRecord.toRecord()
+
+        try await host.applyWrites(
+            [.create(.folderKey, key: sealedKeyRecord.key, sealedKeyRecord.record)],
+            in: space,
+            repo: ownerDID
+        )
+        try await host.putMembers(
+            [(did: memberDID, read: true, write: targetRole.canWrite)],
+            in: space
+        )
+
+        return DriveMemberUpdateResult(
+            newKeyVersion: nextKeyVersion,
+            newFolderKey: nextFolderKey,
+            newFolderKeyRecord: nextKeyRecord,
+            memberList: nextMemberList,
+            sealedPinRecords: []
         )
     }
 

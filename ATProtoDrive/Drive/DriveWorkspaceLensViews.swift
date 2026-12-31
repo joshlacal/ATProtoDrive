@@ -144,7 +144,7 @@ struct DriveWorkspaceLensHeaderBar: View {
                         .padding(.vertical, 3)
                         .background(DriveTheme.subtleSurfaceFill, in: Capsule())
                 }
-            case .storage:
+            case .storage, .sharedFolder:
                 EmptyView()
             }
         }

@@ -209,6 +209,7 @@ enum DriveWorkspaceLens: String, CaseIterable, Identifiable, Hashable, Sendable 
     case offlineSync = "Offline Sync"
     case vault = "Labyrinth Vault"
     case storage = "Storage"
+    case sharedFolder = "Shared Folder"
 
     var id: Self { self }
 
@@ -217,8 +218,19 @@ enum DriveWorkspaceLens: String, CaseIterable, Identifiable, Hashable, Sendable 
         case .offlineSync: "icloud.and.arrow.down"
         case .vault: "lock.shield.fill"
         case .storage: "internaldrive"
+        case .sharedFolder: "folder.badge.person.crop"
         }
     }
+}
+
+struct DriveSharedSafetyNumberSelection: Equatable, Sendable {
+    let did: String
+    let handle: String?
+    let localDID: String
+    let localKey: DriveSharingPublicKey
+    let remoteKey: DriveSharingPublicKey
+    let keyChangedWarning: Bool
+    let isVerified: Bool
 }
 
 enum DriveComparisonMode: Identifiable {
@@ -551,6 +563,16 @@ final class DriveBrowser {
     }
     var deletion: DriveDeletion?
     var activeLens: DriveWorkspaceLens?
+    var sharedFolderLensFolderID: UUID?
+    var sharedFolderLensFallback: DriveItem?
+    var sharedFolderSafetyNumberSelection: DriveSharedSafetyNumberSelection?
+    @ObservationIgnored var onConfirmSharedCollaboratorVerification: ((String) -> Void)?
+    var activeSharedFolderLensItem: DriveItem? {
+        if let id = sharedFolderLensFolderID, let live = catalog.items[id] {
+            return live
+        }
+        return sharedFolderLensFallback
+    }
     var isShowingStorageLens: Bool {
         get { activeLens == .storage }
         set {
@@ -1826,6 +1848,23 @@ final class DriveBrowser {
         supportsSyncAndVaultLenses || (teamDrive != nil && (isEncrypted || cloud != nil))
     }
 
+    func openSharedFolderLens(for folder: DriveItem) {
+        guard loaded, folder.isFolder, !readOnly, account != nil else { return }
+        sharedFolderLensFolderID = folder.id
+        sharedFolderLensFallback = folder
+        sharedFolderSafetyNumberSelection = nil
+        dialog = nil
+        comparison = nil
+        usageTask?.cancel()
+        usageTask = nil
+        isMeasuringUsage = false
+        if isPreparingPreview {
+            cancelPreview()
+        }
+        clearPopOutPreview()
+        activeLens = .sharedFolder
+    }
+
     func openLens(_ lens: DriveWorkspaceLens) {
         guard loaded else { return }
         switch lens {
@@ -1835,9 +1874,19 @@ final class DriveBrowser {
             guard supportsSyncAndVaultLenses else { return }
         case .vault:
             guard supportsVaultLens else { return }
+        case .sharedFolder:
+            guard !readOnly, account != nil else { return }
+            if activeSharedFolderLensItem == nil {
+                guard let selected, selected.isFolder else { return }
+                sharedFolderLensFolderID = selected.id
+                sharedFolderLensFallback = selected
+            }
         }
         dialog = nil
         comparison = nil
+        if lens != .sharedFolder {
+            sharedFolderSafetyNumberSelection = nil
+        }
         activeLens = lens
         switch lens {
         case .storage:
@@ -1851,7 +1900,7 @@ final class DriveBrowser {
             }
             clearPopOutPreview()
             refreshOfflineAvailability()
-        case .vault:
+        case .vault, .sharedFolder:
             usageTask?.cancel()
             usageTask = nil
             isMeasuringUsage = false
@@ -1872,6 +1921,10 @@ final class DriveBrowser {
         clearPopOutPreview()
         offlineAvailabilityTask?.cancel()
         offlineAvailabilityTask = nil
+        sharedFolderLensFolderID = nil
+        sharedFolderLensFallback = nil
+        sharedFolderSafetyNumberSelection = nil
+        onConfirmSharedCollaboratorVerification = nil
         activeLens = nil
     }
 

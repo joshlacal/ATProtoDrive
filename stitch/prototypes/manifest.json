@@ -206,6 +206,21 @@
         "width": 2560,
         "height": 2048
       }
+    },
+    {
+      "slug": "shared-folder-vault-lens",
+      "title": "Encrypted Shared Folder Vault Lens",
+      "view": "DriveSharedFolderLensView",
+      "sourceFile": "ATProtoDrive/Drive/DriveSharedFolderLensView.swift",
+      "route": "inline(DriveWorkspace, model.activeLens == .sharedFolder)",
+      "wave": "flagship",
+      "stitchUrl": "https://stitch.google.com/projects/2916220313106940451?node-id=4354cce9bdf54773b263b93f65fb1071",
+      "html": "stitch/prototypes/shared-folder-vault-lens/screen.html",
+      "png": "stitch/prototypes/shared-folder-vault-lens/screen.png",
+      "imageSize": {
+        "width": 2560,
+        "height": 2048
+      }
     }
   ]
 }

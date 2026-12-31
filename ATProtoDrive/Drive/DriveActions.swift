@@ -375,12 +375,12 @@ extension DriveWorkspace {
                     if single.isSharedFolder {
                         Button("Manage Shared Folder…", systemImage: "person.2") {
                             model.selection = ids
-                            model.dialog = .manageSharedFolder(single)
+                            model.openSharedFolderLens(for: single)
                         }
                     } else {
                         Button("Share Folder…", systemImage: "folder.badge.person.crop") {
                             model.selection = ids
-                            model.dialog = .shareFolder(single)
+                            model.openSharedFolderLens(for: single)
                         }
                     }
                 }

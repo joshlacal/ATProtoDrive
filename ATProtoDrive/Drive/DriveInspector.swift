@@ -601,12 +601,12 @@ struct DriveItemDetails: View {
             if !model.readOnly && model.account != nil {
                 if item.isSharedFolder {
                     Button("Manage Access…", systemImage: "person.2") {
-                        model.dialog = .manageSharedFolder(item)
+                        model.openSharedFolderLens(for: item)
                     }
                     .buttonStyle(.link)
                 } else if item.isFolder {
                     Button("Share Folder…", systemImage: "folder.badge.person.crop") {
-                        model.dialog = .shareFolder(item)
+                        model.openSharedFolderLens(for: item)
                     }
                     .buttonStyle(.link)
                 }
