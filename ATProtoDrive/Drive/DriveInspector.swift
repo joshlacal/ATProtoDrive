@@ -504,6 +504,12 @@ struct DriveItemDetails: View {
             }
             DriveInfoRow("Created", item.created.formatted(date: .abbreviated, time: .omitted))
             DriveInfoRow("Modified", item.modified.formatted(date: .abbreviated, time: .omitted))
+            if trash, let trashedAt = item.trashedAt {
+                DriveInfoRow("Deleted", trashedAt.formatted(date: .abbreviated, time: .omitted))
+                if let expiry = item.trashExpiryLabel() {
+                    DriveInfoRow("Auto-delete", expiry)
+                }
+            }
         }
         Divider()
         sharingAndEncryptionSection

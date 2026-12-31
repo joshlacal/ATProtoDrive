@@ -1190,18 +1190,25 @@ extension DriveWorkspace {
                 } : nil
             )
         }
-        return Group {
-            if items.isEmpty { emptyView }
-            else if grid { tiles(items) }
-            else {
-                ScrollViewReader { scroll in
-                    table(items)
-                        .onChange(of: revealID, initial: true) { _, id in
-                            if let id { scroll.scrollTo(id) }
-                        }
-                        .onChange(of: filesFocused) { scrollToSearchResult(scroll) }
+        return VStack(spacing: 0) {
+            if model.query.section == .trash && model.loaded && !model.readOnly {
+                trashRetentionBanner
+                Divider()
+            }
+            Group {
+                if items.isEmpty { emptyView }
+                else if grid { tiles(items) }
+                else {
+                    ScrollViewReader { scroll in
+                        table(items)
+                            .onChange(of: revealID, initial: true) { _, id in
+                                if let id { scroll.scrollTo(id) }
+                            }
+                            .onChange(of: filesFocused) { scrollToSearchResult(scroll) }
+                    }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(.rect)
@@ -1284,13 +1291,32 @@ extension DriveWorkspace {
             }.width(min: 70, ideal: 100, max: 220)
             TableColumn(model.query.section == .trash ? "Date deleted" : "Date modified", sortUsing: DriveOrder(field: .date)) { item in
                 let date = item.trashedAt ?? item.modified
-                ViewThatFits(in: .horizontal) {
-                    Text(date, format: .dateTime.month(.abbreviated).day().year().hour().minute())
-                    Text(date, format: .dateTime.month(.abbreviated).day().year())
-                    Text(date, format: .dateTime.month(.twoDigits).day(.twoDigits).year(.twoDigits))
+                if model.query.section == .trash {
+                    VStack(alignment: .leading, spacing: 1) {
+                        ViewThatFits(in: .horizontal) {
+                            Text(date, format: .dateTime.month(.abbreviated).day().year().hour().minute())
+                            Text(date, format: .dateTime.month(.abbreviated).day().year())
+                            Text(date, format: .dateTime.month(.twoDigits).day(.twoDigits).year(.twoDigits))
+                        }
+                        .lineLimit(1).foregroundStyle(.secondary)
+                        if let expiry = item.trashExpiryLabel() {
+                            Text(expiry)
+                                .font(.caption)
+                                .monospacedDigit()
+                                .foregroundStyle((item.trashDaysRemaining() ?? DriveCatalog.trashRetentionDays) <= 5 ? DriveTheme.conflictAmber : .secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .help(date.formatted(date: .complete, time: .standard))
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        Text(date, format: .dateTime.month(.abbreviated).day().year().hour().minute())
+                        Text(date, format: .dateTime.month(.abbreviated).day().year())
+                        Text(date, format: .dateTime.month(.twoDigits).day(.twoDigits).year(.twoDigits))
+                    }
+                    .lineLimit(1).foregroundStyle(.secondary)
+                    .help(date.formatted(date: .complete, time: .standard))
                 }
-                .lineLimit(1).foregroundStyle(.secondary)
-                .help(date.formatted(date: .complete, time: .standard))
             }.width(min: 100, ideal: 135, max: 220)
             TableColumn("Size", sortUsing: DriveOrder(field: .size)) { item in
                 let label = item.displaySize
@@ -1371,6 +1397,31 @@ extension DriveWorkspace {
         return model.catalogIndex.locationPath(for: item, root: root)
     }
 
+    private var trashRetentionBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "clock.badge.exclamationmark")
+                .foregroundStyle(.secondary)
+            Text("Items in Trash are permanently deleted after 30 days and count toward storage.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .help("Items in Trash are permanently deleted after 30 days and count toward storage.")
+            Spacer(minLength: 8)
+            if model.canDelete {
+                Button("Empty Trash…", role: .destructive) {
+                    model.deletion = model.trashDeletion
+                }
+                .controlSize(.small)
+                .disabled(model.trashCount == 0 || model.hasModalOperation)
+                .fixedSize()
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(.quaternary.opacity(0.45))
+    }
+
     private var emptyView: some View {
         let filtered = !model.query.term.isEmpty || model.query.hasFilters
         let section = model.query.section
@@ -1390,7 +1441,7 @@ extension DriveWorkspace {
             : "Drop files and folders here to upload them to your personal Space."
         case .starred: "Choose Add to Starred from a file or folder’s shortcut menu."
         case .recent: "Files you add or change will appear here."
-        case .trash: "Items you move here can be restored to their original folders."
+        case .trash: "Items you move here can be restored within 30 days before they are permanently deleted."
         }
         return ContentUnavailableView {
             Label(filtered ? "No matching items" : title, systemImage: filtered ? "magnifyingglass" : section.icon)

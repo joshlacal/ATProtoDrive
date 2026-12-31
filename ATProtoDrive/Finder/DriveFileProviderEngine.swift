@@ -2345,8 +2345,11 @@ actor DriveFileProviderEngine {
         }
 
         func runSync() async throws -> Bool {
-            // Cheap head check: skip catalog block download when remote revision is unchanged and nothing is pending.
-            if !force, let beforeSnap, !beforeSnap.status.pending, let cloud = remote as? any DriveCloudStorage {
+            // Cheap head check: skip catalog block download when remote revision is unchanged,
+            // nothing is pending, and no trashed items have passed the 30-day expiry threshold.
+            let hasExpiredTrash = (remote is DriveV3Storage || remote is TeamDriveStorage)
+                && beforeSnap.map { !$0.catalog.expiredTrashIDs().isEmpty } == true
+            if !force, !hasExpiredTrash, let beforeSnap, !beforeSnap.status.pending, let cloud = remote as? any DriveCloudStorage {
                 let remoteRev = try await cloud.latestRevision()
                 let baseRev = try await replica.baseRevision()
                 lastRemoteCheckAt = Date()

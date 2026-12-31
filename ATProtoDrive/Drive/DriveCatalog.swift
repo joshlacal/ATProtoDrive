@@ -213,6 +213,25 @@ struct DriveItem: Codable, Hashable, Identifiable, Sendable {
         self.sharedMount = sharedMount
     }
 
+    /// Whole days remaining before automatic Trash deletion (`0` when due on next purge),
+    /// or `nil` when `trashedAt` is missing.
+    func trashDaysRemaining(now: Date = Date(), retentionDays: Int = DriveCatalog.trashRetentionDays) -> Int? {
+        guard let trashedAt, retentionDays > 0, DriveCatalog.isPlausibleClock(now) else { return nil }
+        let retention = TimeInterval(retentionDays) * 24 * 60 * 60
+        let remaining = trashedAt.addingTimeInterval(retention).timeIntervalSince(now)
+        if remaining <= 0 { return 0 }
+        return min(retentionDays, Int(ceil(remaining / (24 * 60 * 60))))
+    }
+
+    func trashExpiryLabel(now: Date = Date()) -> String? {
+        guard let days = trashDaysRemaining(now: now) else { return nil }
+        switch days {
+        case 0: return "Deletes soon"
+        case 1: return "1 day left"
+        default: return "\(days) days left"
+        }
+    }
+
     /// Pending restores from older clients can point to other pending restores. Resolve each
     /// link once, within its file. A source outside this history may still have a cached list.
     func resolvingCopySources() throws -> Self {
@@ -1045,6 +1064,45 @@ struct DriveCatalog: Codable, Equatable, Sendable {
         // An offline restore may still have no block list of its own. Keep the source the server knows.
         let source = old.blocks == nil ? (old.copyOf ?? old.id) : nil
         try addVersion(DriveVersion(size: old.size, blocks: old.blocks, copyOf: source), to: id)
+    }
+
+    /// Fixed 30-day automatic Trash retention window across all writable drives.
+    static let trashRetentionDays = 30
+    static let trashRetentionInterval: TimeInterval = TimeInterval(trashRetentionDays) * 24 * 60 * 60
+
+    /// Rejects implausible/uninitialized system clocks (before 2000-01-01 UTC) before auto-purging.
+    static func isPlausibleClock(_ date: Date) -> Bool {
+        let timestamp = date.timeIntervalSince1970
+        return timestamp.isFinite && timestamp >= 946_684_800
+    }
+
+    /// IDs of trashed items whose `trashedAt` timestamp is strictly older than `retention`.
+    /// Items with missing `trashedAt` timestamps are skipped rather than unexpectedly expired.
+    func expiredTrashIDs(
+        now: Date = Date(),
+        retention: TimeInterval = DriveCatalog.trashRetentionInterval
+    ) -> Set<UUID> {
+        guard Self.isPlausibleClock(now), retention.isFinite, retention > 0 else { return [] }
+        return Set(items.values.compactMap { item in
+            guard let trashedAt = item.trashedAt else { return nil }
+            return now.timeIntervalSince(trashedAt) > retention ? item.id : nil
+        })
+    }
+
+    /// Permanently removes trashed items older than `retention` (along with descendants of expired folders).
+    /// Returns the expired root IDs that were purged.
+    @discardableResult
+    mutating func purgeExpiredTrash(
+        now: Date = Date(),
+        retention: TimeInterval = DriveCatalog.trashRetentionInterval
+    ) throws -> Set<UUID> {
+        let expired = expiredTrashIDs(now: now, retention: retention)
+        guard !expired.isEmpty else { return [] }
+        var result = self
+        try result.deletePermanently(expired)
+        try result.validate()
+        self = result
+        return expired
     }
 
     /// Permanently remove all trashed items and descendants of trashed folders.

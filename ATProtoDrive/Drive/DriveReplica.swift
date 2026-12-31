@@ -650,6 +650,7 @@ actor DriveReplica: DriveBlockStorage {
     /// their local block data.
     func sync(with remote: any DriveStorage, owner: String, enable: Bool = false,
               downloadAllBlocks: Bool = true, waitForLock: Duration? = nil,
+              now: Date = Date(),
               progress: @escaping DriveProgress = { _, _ in }) async throws -> Snapshot {
         guard owner == account else { throw DriveError.accountChanged }
         let syncFD = try await lock(at: syncLockURL, wait: waitForLock)
@@ -663,14 +664,14 @@ actor DriveReplica: DriveBlockStorage {
         }
         if let space = remote as? SpaceDriveStorage, !space.hasActiveSyncPass {
             return try await space.withSyncPass(checkpoint: validCheckpoint) {
-                try await syncLocked(previous: previous, remote: remote, downloadAllBlocks: downloadAllBlocks, progress: progress)
+                try await syncLocked(previous: previous, remote: remote, downloadAllBlocks: downloadAllBlocks, now: now, progress: progress)
             }.value
         }
-        return try await syncLocked(previous: previous, remote: remote, downloadAllBlocks: downloadAllBlocks, progress: progress)
+        return try await syncLocked(previous: previous, remote: remote, downloadAllBlocks: downloadAllBlocks, now: now, progress: progress)
     }
 
     private func syncLocked(previous: State?, remote: any DriveStorage, downloadAllBlocks: Bool,
-                            progress: @escaping DriveProgress) async throws -> Snapshot {
+                            now: Date, progress: @escaping DriveProgress) async throws -> Snapshot {
         let targetMode: SyncMode
         if let previous {
             targetMode = (previous.effectiveMode == .fullOffline || downloadAllBlocks) ? .fullOffline : .onDemand
@@ -681,7 +682,7 @@ actor DriveReplica: DriveBlockStorage {
         if remote.v3Space != nil {
             // Nobody else needs the copy before it exists.
             return try await DriveV3PacedHost.$neverWaits.withValue(previous != nil) {
-                try await exchange(before: previous, with: remote, mode: targetMode, progress: progress)
+                try await exchange(before: previous, with: remote, mode: targetMode, now: now, progress: progress)
             }
         }
         let latest = try await remote.load()
@@ -709,7 +710,7 @@ actor DriveReplica: DriveBlockStorage {
     /// Before anything is sent, `state.json` gets the merged result as edits to what the server had. After an
     /// interruption the next sync continues from there. Another Mac may save meanwhile, so it is tried three times.
     private func exchange(before original: State?, with remote: any DriveStorage, mode: SyncMode, keepsEdits: Bool = true,
-                          dropped skipped: [String] = [], progress: @escaping DriveProgress) async throws -> Snapshot {
+                          dropped skipped: [String] = [], now: Date = Date(), progress: @escaping DriveProgress) async throws -> Snapshot {
         let drive: DriveV3Storage
         if let direct = remote as? DriveV3Storage {
             drive = direct
@@ -733,6 +734,9 @@ actor DriveReplica: DriveBlockStorage {
                 merged = gone.catalog
                 dropped += gone.names
                 dropped = (before.dropped ?? []) + dropped.sorted()
+            }
+            if DriveCatalog.isPlausibleClock(now), !merged.expiredTrashIDs(now: now).isEmpty {
+                _ = try? merged.purgeExpiredTrash(now: now)
             }
             let versions = merged.items.values.flatMap(\.versions)
             let download = mode == .fullOffline ? versions.filter { there.contains($0.id) && list($0.id, of: $0) == nil } : []

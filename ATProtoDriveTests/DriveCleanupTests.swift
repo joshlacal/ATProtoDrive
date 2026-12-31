@@ -129,9 +129,21 @@ struct DriveCleanupTests {
         #expect(Set(browser.catalog.items.keys) == [two, restored])
     }
 
-    @MainActor @Test func currentDrivesOfferNoDeletion() async throws {
+    @MainActor @Test func currentDrivesOfferExpectedDeletionSupport() async throws {
         defer { folder.cleanUp() }
-        #expect(await !browser(folder.disk).canDelete)
+        let local = await browser(folder.disk)
+        #expect(local.canDelete)
+        #expect(local.deletionScope == .localMac)
+
+        let readOnlyLocal = DriveBrowser(
+            storage: folder.disk,
+            library: DriveLibrary(root: folder.root.appending(path: "ReadOnlyLibrary")),
+            queue: .inMemory(),
+            readOnly: true
+        )
+        await readOnlyLocal.load()
+        #expect(!readOnlyLocal.canDelete)
+
         #expect(await !browser(DriveTestSpace().drive()).canDelete)
     }
 
@@ -147,6 +159,172 @@ struct DriveCleanupTests {
         #expect(twelve.title == "Empty Trash?")
         #expect(twelve.message
             == "12 items will be deleted permanently, on this server and on your other Macs. You can't undo this.")
+
+        #expect(DriveDeletion.items([id]).message(for: .localMac)
+            == "This also deletes its earlier versions permanently from this Mac. You can't undo this.")
+        #expect(twelve.message(for: .localMac)
+            == "12 items will be deleted permanently from this Mac. You can't undo this.")
+        #expect(DriveDeletion.version(id, of: id).message(for: .localMac)
+            == "It will be deleted permanently from this Mac. You can't undo this.")
+
+        #expect(DriveDeletion.items([id]).message(for: .teamDrive)
+            == "This also deletes its earlier versions permanently for all team members. You can't undo this.")
+        #expect(twelve.message(for: .teamDrive)
+            == "12 items will be deleted permanently for all team members. You can't undo this.")
+        #expect(DriveDeletion.version(id, of: id).message(for: .teamDrive)
+            == "It will be deleted permanently for all team members. You can't undo this.")
+    }
+
+    @MainActor @Test func localPermanentDeletionReclaimsUnreferencedBlocksOnDisk() async throws {
+        defer { folder.cleanUp() }
+        let disk = folder.disk
+        let objectsDir = disk.root.appendingPathComponent("Objects", isDirectory: true)
+
+        let kept = try await add("Kept.bin", 8_192, seed: 1, to: disk)
+        let gone = try await add("Gone.bin", 32_768, seed: 2, to: disk)
+        let shared = try await add("SharedCopy.bin", 8_192, seed: 1, to: disk)
+
+        let initialCatalog = try await disk.load()
+        let keptBlock = try #require(initialCatalog.items[kept]?.current?.blocks?.first)
+        let goneBlock = try #require(initialCatalog.items[gone]?.current?.blocks?.first)
+        #expect(keptBlock != goneBlock)
+        #expect(FileManager.default.fileExists(atPath: objectsDir.appendingPathComponent(keptBlock).path))
+        #expect(FileManager.default.fileExists(atPath: objectsDir.appendingPathComponent(goneBlock).path))
+        let sizeBefore = await DriveUsage.measureLocalDiskFootprint(at: objectsDir)
+
+        try await change(disk) { try $0.trash([gone, shared]) }
+        let browser = await browser(disk)
+        #expect(browser.canDelete)
+        browser.emptyTrash()
+        try await finish(browser)
+
+        #expect(Array(browser.catalog.items.keys) == [kept])
+        #expect(!FileManager.default.fileExists(atPath: objectsDir.appendingPathComponent(goneBlock).path))
+        #expect(FileManager.default.fileExists(atPath: objectsDir.appendingPathComponent(keptBlock).path))
+        let sizeAfter = await DriveUsage.measureLocalDiskFootprint(at: objectsDir)
+        #expect(sizeAfter < sizeBefore)
+    }
+
+    @Test func trashExpiryPurgesOlderThan30DaysAndSkipsMissingOrRecentTimestamps() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let day = Self.day
+
+        var catalog = DriveCatalog()
+        let active = DriveItem(name: "Active.txt", kind: .file, versions: [DriveVersion(size: 0, blocks: [])])
+        var expiredFile = DriveItem(name: "Expired.txt", kind: .file, versions: [DriveVersion(size: 0, blocks: [])])
+        expiredFile.trashedAt = now - 31 * day
+        var recentFile = DriveItem(name: "Recent.txt", kind: .file, versions: [DriveVersion(size: 0, blocks: [])])
+        recentFile.trashedAt = now - 29 * day
+        var expiredFolder = DriveItem(name: "OldFolder", kind: .folder)
+        expiredFolder.trashedAt = now - 45 * day
+        let nestedChild = DriveItem(parent: expiredFolder.id, name: "Nested.txt", kind: .file, versions: [DriveVersion(size: 0, blocks: [])])
+
+        for item in [active, expiredFile, recentFile, expiredFolder, nestedChild] {
+            try catalog.insert(item)
+        }
+
+        // Implausible clock must never purge.
+        let bogusClock = Date(timeIntervalSince1970: 0)
+        #expect(catalog.expiredTrashIDs(now: bogusClock).isEmpty)
+        #expect(try catalog.purgeExpiredTrash(now: bogusClock).isEmpty)
+
+        // Remaining days formatting checks.
+        #expect(active.trashDaysRemaining(now: now) == nil)
+        #expect(active.trashExpiryLabel(now: now) == nil)
+        #expect(recentFile.trashDaysRemaining(now: now) == 1)
+        #expect(recentFile.trashExpiryLabel(now: now) == "1 day left")
+        #expect(expiredFile.trashDaysRemaining(now: now) == 0)
+        #expect(expiredFile.trashExpiryLabel(now: now) == "Deletes soon")
+
+        let purged = try catalog.purgeExpiredTrash(now: now)
+        #expect(purged == [expiredFile.id, expiredFolder.id])
+        #expect(Set(catalog.items.keys) == [active.id, recentFile.id])
+
+        // Recent item remains restorable.
+        try catalog.restore([recentFile.id])
+        #expect(catalog.items[recentFile.id]?.trashedAt == nil)
+    }
+
+    @MainActor @Test func loadAutoPurgesExpiredTrashOnWritableDrivesAndReclaimsLocalBlocks() async throws {
+        defer { folder.cleanUp() }
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let disk = folder.disk
+        let objectsDir = disk.root.appendingPathComponent("Objects", isDirectory: true)
+
+        let expiredID = try await add("Expired.bin", 16_384, seed: 7, to: disk)
+        let recentID = try await add("Recent.bin", 8_192, seed: 8, to: disk)
+        let beforeCatalog = try await disk.load()
+        let expiredBlock = try #require(beforeCatalog.items[expiredID]?.current?.blocks?.first)
+
+        try await change(disk) { draft in
+            draft.items[expiredID]?.trashedAt = now - 31 * Self.day
+            draft.items[recentID]?.trashedAt = now - 10 * Self.day
+        }
+
+        // Read-only browser must not auto-purge.
+        let readOnly = DriveBrowser(
+            storage: disk,
+            library: DriveLibrary(root: folder.root.appending(path: "RO")),
+            queue: .inMemory(),
+            readOnly: true
+        )
+        await readOnly.load(synchronize: false, now: now)
+        #expect(readOnly.catalog.items[expiredID] != nil)
+
+        // Writable browser auto-purges expired items on load and reclaims their local blocks.
+        let writable = DriveBrowser(
+            storage: disk,
+            library: DriveLibrary(root: folder.root.appending(path: "RW")),
+            queue: .inMemory()
+        )
+        await writable.load(synchronize: false, now: now)
+        #expect(writable.catalog.items[expiredID] == nil)
+        #expect(writable.catalog.items[recentID] != nil)
+        #expect(!FileManager.default.fileExists(atPath: objectsDir.appendingPathComponent(expiredBlock).path))
+    }
+
+    @Test func backgroundSyncPurgesExpiredLocalAndReplicaTrash() async throws {
+        defer { folder.cleanUp() }
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+        // 1. Local Trash maintenance via DriveBackgroundSyncRunner.syncAll
+        let localDisk = folder.disk
+        let localExpired = try await add("LocalExpired.bin", 16_384, seed: 9, to: localDisk)
+        let localRecent = try await add("LocalRecent.bin", 8_192, seed: 10, to: localDisk)
+        let localExpiredBlock = try #require(try await localDisk.load().items[localExpired]?.current?.blocks?.first)
+        try await change(localDisk) { draft in
+            draft.items[localExpired]?.trashedAt = now - 32 * Self.day
+            draft.items[localRecent]?.trashedAt = now - 5 * Self.day
+        }
+        let runner = DriveBackgroundSyncRunner(
+            configStore: DriveSharedConfigStore(root: folder.root.appending(path: "SyncState")),
+            offlineRoot: folder.root.appending(path: "OfflineRunner"),
+            locksRoot: folder.root.appending(path: "Locks"),
+            libraryRoot: localDisk.root,
+            vaultStore: InMemoryDriveVaultKeyStore()
+        )
+        _ = await runner.syncAll(force: true, now: now)
+        let afterLocal = try await localDisk.load()
+        #expect(afterLocal.items[localExpired] == nil)
+        #expect(afterLocal.items[localRecent] != nil)
+        #expect(!FileManager.default.fileExists(atPath: localDisk.root.appendingPathComponent("Objects/\(localExpiredBlock)").path))
+
+        // 2. Cloud v3 replica sync purges expired trashed items
+        let storage = try desk.storage()
+        _ = try await storage.create(recoveryCode: code)
+        let cloudExpired = try await add("CloudExpired.txt", 16, seed: 11, to: storage)
+        let cloudRecent = try await add("CloudRecent.txt", 16, seed: 12, to: storage)
+        try await change(storage) { draft in
+            draft.items[cloudExpired]?.trashedAt = now - 35 * Self.day
+            draft.items[cloudRecent]?.trashedAt = now - 15 * Self.day
+        }
+        let replica = DriveReplica(root: folder.root.appending(path: "OfflinePurge"), account: owner)
+        let synced = try await replica.sync(with: storage, owner: owner, enable: true, now: now).catalog
+        #expect(synced.items[cloudExpired] == nil)
+        #expect(synced.items[cloudRecent] != nil)
+        let remoteAfter = try await storage.load()
+        #expect(remoteAfter.items[cloudExpired] == nil)
+        #expect(remoteAfter.items[cloudRecent] != nil)
     }
 
     @Test func anotherMacStillEditingWins() async throws {

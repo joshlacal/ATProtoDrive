@@ -1106,7 +1106,7 @@ final class DriveBrowser {
         if visible.contains(where: { $0.id == id }) { selection = [id] }
     }
 
-    func load(synchronize: Bool = true) async {
+    func load(synchronize: Bool = true, now: Date = Date()) async {
         guard !hasModalOperation, activeMutationLabel == nil, dialog == nil, comparison == nil, !hasActiveEditorStage else {
             pendingReload = true
             return
@@ -1152,6 +1152,7 @@ final class DriveBrowser {
             if snapshot == nil { (rolledBack, repairPlan) = (false, nil) }
             selectDestination()
             setupRequired = false
+            await purgeExpiredTrash(now: now)
             if snapshot != nil && synchronize && !catalogLevelOfflineConflict && (offlineConflicts.isEmpty || snapshot?.status.pending == true) {
                 sync()
             }
@@ -1965,6 +1966,44 @@ final class DriveBrowser {
                 self.isMeasuringUsage = false
                 self.recordError(Self.describe(error), in: .workspace)
             }
+        }
+    }
+
+    /// Automatically purges trashed items whose `trashedAt` exceeds the 30-day retention window.
+    /// Fails closed on read-only drives, implausible clocks, and Team Shared Drive policy checks.
+    @discardableResult
+    func purgeExpiredTrash(now: Date = Date()) async -> Int {
+        guard canDelete, DriveCatalog.isPlausibleClock(now) else { return 0 }
+        let before = catalog
+        let expired = before.expiredTrashIDs(now: now)
+        guard !expired.isEmpty else { return 0 }
+        let target = storage
+        let team = teamStorage
+        do {
+            if let team {
+                try await team.checkPolicy()
+            }
+            var draft = before
+            let purged = try draft.purgeExpiredTrash(now: now)
+            guard !purged.isEmpty else { return 0 }
+            let after = try await target.save(draft, replacing: before)
+            let builtIndex = await Self.buildIndex(for: after)
+            expectedUndoRevision = nil
+            install(after, index: builtIndex)
+            library.changed(libraryKey)
+            lastToken = library.token(libraryKey)
+            if let status = offlineStatus {
+                offlineStatus = .init(lastSync: status.lastSync, pending: true, conflicts: status.conflicts)
+                syncAfterWrite = true
+            }
+            if let teamDrive {
+                onTeamLocalChange?(teamDrive.spaceURI)
+            } else {
+                onLocalChange?(account?.id)
+            }
+            return purged.count
+        } catch {
+            return 0
         }
     }
 

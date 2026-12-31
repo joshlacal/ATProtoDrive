@@ -314,7 +314,25 @@ actor DiskDriveStorage: DriveBlockStorage {
         guard try load().revision == before.revision else { throw DriveError.conflict }
         try await storeContents(of: catalog, replacing: before, from: source, progress: progress)
         try commit(catalog, replacing: before.revision)
+        reclaimDroppedBlocks(from: before, to: catalog)
         return catalog
+    }
+
+    /// Reclaims local object files dropped between `before` and `after` while preserving
+    /// any block still referenced by the committed (or concurrently updated) catalog or
+    /// written by an in-flight writer after `cutoff`.
+    private func reclaimDroppedBlocks(from before: DriveCatalog, to after: DriveCatalog) {
+        guard before.isListed, after.isListed,
+              let priorBlocks = try? before.blocks(),
+              let currentBlocks = try? after.blocks() else { return }
+        let dropped = Set(priorBlocks.keys).subtracting(currentBlocks.keys)
+        guard !dropped.isEmpty else { return }
+        let cutoff = Date()
+        var needed = Set(currentBlocks.keys)
+        if let latest = try? load(), latest.isListed, let latestBlocks = try? latest.blocks() {
+            needed.formUnion(latestBlocks.keys)
+        }
+        _ = try? removeBlocks(dropped, except: needed, storedBefore: cutoff)
     }
 
     func commit(_ catalog: DriveCatalog, replacing revision: Int) throws {
