@@ -1125,6 +1125,118 @@ struct DriveArchiveTests {
         try await renderPNG(privateView, size: CGSize(width: 960, height: 680), dark: false, filename: "private-app-state-light.png")
     }
 
+    @Test func restoreToAnyDriveStorageCommitsFilesVersionsAndTrashWithoutPublishingDamagedArchives() async throws {
+        let source = try DriveTestDirectory()
+        defer { source.cleanUp() }
+        let first = try await DriveFiles.text("cloud edition v1", named: "Plan.txt", parent: nil, catalog: DriveCatalog(), storage: source.disk)
+        let fileID = try #require(first.selection.first)
+        let secondFile = try source.file("v2", bytes: Data("cloud edition v2".utf8))
+        var changes = try await DriveFiles.importItems([secondFile], into: nil, catalog: first.catalog,
+                                                       storage: source.disk, replacing: fileID).catalog
+        let folder = try changes.createFolder(named: "Archived Folder", parent: nil)
+        try changes.star([fileID], value: true)
+        try changes.trash([folder])
+        let snapshot = try await source.disk.save(changes)
+
+        let code = try LabyrinthFrames.generateCode()
+        let exported = try await DriveArchive.exportVerified(.drive(snapshot, source.disk), code: code, to: source.root)
+        #expect(exported.summary.kind == .drive)
+        #expect(exported.summary.count == 2)
+
+        let cloudTarget = DriveTestSpace().drive()
+        let result = try await DriveArchive.restore(
+            exported.url,
+            code: code,
+            to: cloudTarget,
+            repositories: source.root,
+            verified: exported.summary
+        )
+        guard case .drive(let change) = result else {
+            Issue.record("Expected Drive restore result")
+            return
+        }
+        let loaded = try await cloudTarget.load()
+        #expect(change.catalog == loaded)
+        let restoredFile = try #require(loaded.items.values.first { $0.name == "Plan.txt" })
+        #expect(restoredFile.starred && restoredFile.versions.count == 2)
+        #expect(loaded.items.values.contains { $0.name == "Archived Folder" && $0.trashedAt != nil })
+        #expect(try await DriveFiles.read(restoredFile.versions[0], from: cloudTarget, maximum: 1024) == Data("cloud edition v1".utf8))
+        #expect(try await DriveFiles.read(restoredFile.versions[1], from: cloudTarget, maximum: 1024) == Data("cloud edition v2".utf8))
+
+        // Corrupt ciphertext must never commit to cloud storage.
+        var corrupted = try Data(contentsOf: exported.url)
+        corrupted[corrupted.count / 2] ^= 0xff
+        let badURL = try source.file("damaged-cloud.atdlock", bytes: corrupted)
+        let cleanCloud = DriveTestSpace().drive()
+        await #expect(throws: (any Error).self) {
+            try await DriveArchive.restore(badURL, code: code, to: cleanCloud, repositories: source.root)
+        }
+        #expect(try await cleanCloud.load() == DriveCatalog())
+    }
+
+    @Test func shelfTrashRemovesArchiveAndClearsVerificationHistory() async throws {
+        let source = try DriveTestDirectory()
+        defer { source.cleanUp() }
+        let shelf = DriveBackupShelf(root: source.root.appendingPathComponent("Backups"))
+        let folder = try await shelf.directory()
+        let saved = try await DriveFiles.text("shelf payload", named: "Memo.txt", parent: nil, catalog: DriveCatalog(), storage: source.disk)
+        let code = try LabyrinthFrames.generateCode()
+        let exported = try await DriveArchive.exportVerified(.drive(saved.catalog, source.disk), code: code, to: folder)
+        try await shelf.recordVerification(for: exported.url, summary: exported.summary)
+
+        let listed = try await shelf.list()
+        let entry = try #require(listed.first)
+        #expect(listed.count == 1)
+        #expect(entry.verification?.itemCount == 1)
+
+        try await shelf.removeVerification(for: exported.url)
+        #expect(try await shelf.list().first?.verification == nil)
+
+        try await shelf.recordVerification(for: exported.url, summary: exported.summary)
+        let verifiedEntry = try #require(try await shelf.list().first)
+        #expect(verifiedEntry.verification != nil)
+
+        try await shelf.trash(verifiedEntry)
+        #expect(try await shelf.list().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: exported.url.path))
+    }
+
+    @Test func restoreDestinationMapsBrowserSourceAndBlocksLockedOrReadOnlyTargets() {
+        #expect(DriveArchiveRestoreDestination.local.browserSource == .global(.localDrive))
+        #expect(!DriveArchiveRestoreDestination.local.isCloud)
+
+        let cloud = DriveArchiveRestoreDestination.cloudDrive(accountDID: "did:plc:alice", handle: "alice.bsky.social")
+        #expect(cloud.browserSource == .account(did: "did:plc:alice", destination: .drive))
+        #expect(cloud.shortName == "My Drive — @alice.bsky.social")
+        #expect(cloud.isCloud)
+
+        let teamMeta = TeamDriveMetadata(
+            spaceURI: "at:space/did:plc:group/blue.catbird.drive.team/design",
+            groupDID: "did:plc:group",
+            groupHandle: "design.groups.example",
+            groupDisplayName: "Design Group",
+            driveName: "Design Team Drive",
+            roleGrants: [],
+            publicRead: false,
+            unlisted: true,
+            canWrite: true
+        )
+        let team = DriveArchiveRestoreDestination.teamDrive(
+            accountDID: "did:plc:alice",
+            accountHandle: "alice.bsky.social",
+            metadata: teamMeta
+        )
+        #expect(team.browserSource == .account(did: "did:plc:alice", destination: .teamDrives))
+        #expect(team.shortName == "Design Team Drive")
+
+        #expect(DriveArchiveRestoreReadiness.ready.isReady)
+        #expect(DriveArchiveRestoreReadiness.ready.blockingMessage == nil)
+        #expect(!DriveArchiveRestoreReadiness.locked.isReady)
+        #expect(DriveArchiveRestoreReadiness.locked.blockingMessage != nil)
+        #expect(!DriveArchiveRestoreReadiness.readOnly.isReady)
+        #expect(DriveArchiveRestoreReadiness.readOnly.blockingMessage != nil)
+    }
+
     private struct UnverifiedUpload: DriveStorage {
         let disk: DiskDriveStorage
         func load() async throws -> DriveCatalog { try await disk.load() }

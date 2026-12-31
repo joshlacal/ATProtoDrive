@@ -33,7 +33,7 @@ enum DriveArchive {
         case encrypting = "Encrypting backup"
         case verifying = "Verifying encrypted backup"
         case uploading = "Uploading and checking encrypted files"
-        case restoring = "Restoring to this Mac"
+        case restoring = "Restoring backup"
         case extracting = "Saving current files to Finder"
     }
 
@@ -202,9 +202,27 @@ enum DriveArchive {
         return try catalog.projection(of: ids, currentOnly: false)
     }
 
+    private struct StagedBlockReader: DriveReadable {
+        let directory: URL
+
+        func get(_ block: DriveBlock) async throws -> Data {
+            guard DriveFormat.isDigest(block.key) else { throw DriveError.invalidBlock }
+            return try DiskDriveStorage.readBounded(
+                directory.appendingPathComponent(block.key),
+                maximum: DriveFormat.blockSize
+            )
+        }
+    }
+
     static func export(_ source: Source, code: String, to directory: URL, name: Name = Name(),
                        phase: PhaseHandler = { _ in },
                        progress: DriveProgress = { _, _ in }) async throws -> URL {
+        try await exportVerified(source, code: code, to: directory, name: name, phase: phase, progress: progress).url
+    }
+
+    static func exportVerified(_ source: Source, code: String, to directory: URL, name: Name = Name(),
+                               phase: PhaseHandler = { _ in },
+                               progress: DriveProgress = { _, _ in }) async throws -> (url: URL, summary: Summary) {
         let access = directory.startAccessingSecurityScopedResource()
         defer { if access { directory.stopAccessingSecurityScopedResource() } }
         let scoped: [URL]
@@ -269,10 +287,10 @@ enum DriveArchive {
         try writer.finish()
         // Read back the completed ciphertext, including the terminator, before publishing.
         await phase(.verifying)
-        _ = try await inspect(stage, code: code, service: service, progress: progress)
+        let summary = try await inspect(stage, code: code, service: service, progress: progress)
         try Task.checkCancellation()
         try manager.moveItem(at: stage, to: destination)
-        return destination
+        return (url: destination, summary: summary)
     }
 
     static func inspect(_ url: URL, code: String, service: BackupService = BackupService(),
@@ -281,11 +299,12 @@ enum DriveArchive {
         return contents.summary(identity: identity)
     }
 
-    /// Always restore into the local library. A cloud upload is a separate explicit action.
-    static func restore(_ url: URL, code: String, to disk: DiskDriveStorage,
+    /// Restores a verified `.atdlock` archive into any `DriveStorage` target (Local Drive,
+    /// personal My Drive, or Team Shared Drive) or restores a repository snapshot into `repositories`.
+    static func restore(_ url: URL, code: String, to target: any DriveStorage,
                         repositories: URL, service: BackupService = BackupService(), verified: Summary? = nil,
                         selection: Set<UUID>? = nil, phase: PhaseHandler = { _ in },
-                        progress: DriveProgress = { _, _ in }) async throws -> Result {
+                        progress: @escaping DriveProgress = { _, _ in }) async throws -> Result {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         await phase(.verifying)
@@ -295,14 +314,15 @@ enum DriveArchive {
         switch opened.kind {
         case .drive:
             let recovered = try DriveCatalog.decode(opened.index)
-            var current = try await disk.load()
+            let current = try await target.load()
+            var draft = current
             let subset = try selection.map { try recovered.recoverySelection($0) } ?? recovered
-            let added = try current.append(subset, into: nil)
+            let added = try draft.append(subset, into: nil)
             let keys = Set(try subset.blocks().keys)
-            _ = try current.encoded()
+            _ = try draft.encoded()
 
             // Stage verified blocks in a private 0o700 directory during the single streaming pass;
-            // no plaintext reaches local storage until every frame and the terminator authenticate.
+            // no plaintext reaches local or cloud storage until every frame and the terminator authenticate.
             let stage = try scratchDirectory()
             defer { try? FileManager.default.removeItem(at: stage) }
             let blocks = try recovered.blocks().values.sorted { $0.key < $1.key }
@@ -323,16 +343,8 @@ enum DriveArchive {
             try Task.checkCancellation()
 
             await phase(.restoring)
-            for key in keys.sorted() {
-                try Task.checkCancellation()
-                let data = try DiskDriveStorage.readBounded(
-                    stage.appendingPathComponent(key),
-                    maximum: DriveFormat.blockSize
-                )
-                try await disk.put(data, key: key)
-            }
-            let restored = try current.nextRevision()
-            try await disk.commit(restored, replacing: current.revision, waitForLock: nil)
+            let stagedReader = StagedBlockReader(directory: stage)
+            let restored = try await target.save(draft, replacing: current, from: stagedReader, progress: progress)
             return .drive(DriveChange(restored, added))
         case .repository:
             guard selection == nil,

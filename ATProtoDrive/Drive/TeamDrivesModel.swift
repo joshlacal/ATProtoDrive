@@ -875,6 +875,43 @@ final class TeamDrivesModel {
         return try TeamDriveStorage(space: ref, groupDID: drive.groupDID, calls: calls)
     }
 
+    /// Resolves valid discovered and locally configured Team Shared Drives across all connected accounts.
+    struct AccountTeamDrive: Identifiable, Hashable, Sendable {
+        let accountDID: String
+        let accountHandle: String
+        let drive: DiscoveredTeamDriveSpace
+
+        var id: String { "\(accountDID)|\(drive.spaceURI)" }
+    }
+
+    static func discoverDrives(
+        for accounts: [AccountStore.Account],
+        userDefaults: UserDefaults = .standard
+    ) async -> [AccountTeamDrive] {
+        var discovered: [AccountTeamDrive] = []
+        for account in accounts {
+            if Task.isCancelled { break }
+            let model = TeamDrivesModel(userDefaults: userDefaults)
+            await model.load(account: account)
+            for drive in model.drives where drive.policyValid {
+                discovered.append(
+                    AccountTeamDrive(
+                        accountDID: account.id,
+                        accountHandle: account.handle,
+                        drive: drive
+                    )
+                )
+            }
+        }
+        return discovered.sorted { lhs, rhs in
+            let nameOrder = lhs.drive.metadata.displayTitle.localizedStandardCompare(rhs.drive.metadata.displayTitle)
+            if nameOrder != .orderedSame {
+                return nameOrder == .orderedAscending
+            }
+            return lhs.accountHandle.localizedStandardCompare(rhs.accountHandle) == .orderedAscending
+        }
+    }
+
     // MARK: - Inspection
 
     func inspectTeamDriveSpace(

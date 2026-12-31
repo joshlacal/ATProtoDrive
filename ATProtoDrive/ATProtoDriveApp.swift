@@ -335,8 +335,8 @@ private struct BrowserSceneRoot: View {
             }
         }
         .sheet(item: $pendingArchive) { file in
-            DriveArchiveSheet(source: nil, library: library, store: backupStore, queue: transferQueue, initialURL: file.url) {
-                session.selectSource(.global(.localDrive))
+            DriveArchiveSheet(source: nil, library: library, store: backupStore, queue: transferQueue, initialURL: file.url) { destination in
+                session.selectSource(destination)
             }
         }
         #if DEBUG
