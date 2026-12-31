@@ -1502,9 +1502,9 @@ extension DriveWorkspace {
                 if model.account != nil && !model.readOnly {
                     Button {
                         if model.activeLens == .vault {
-                            model.closeLens()
+                            closeWorkspaceLens()
                         } else {
-                            model.openLens(.vault)
+                            openWorkspaceLens(.vault)
                         }
                     } label: {
                         if model.isEncrypted {
@@ -1532,9 +1532,9 @@ extension DriveWorkspace {
                     } else if let status = model.offlineStatus {
                         Button {
                             if model.activeLens == .offlineSync {
-                                model.closeLens()
+                                closeWorkspaceLens()
                             } else {
-                                model.openLens(.offlineSync)
+                                openWorkspaceLens(.offlineSync)
                             }
                         } label: {
                             Label(status.pending ? "Changes pending" : "Available offline",
@@ -1549,9 +1549,9 @@ extension DriveWorkspace {
                     } else {
                         Button {
                             if model.activeLens == .offlineSync {
-                                model.closeLens()
+                                closeWorkspaceLens()
                             } else {
-                                model.openLens(.offlineSync)
+                                openWorkspaceLens(.offlineSync)
                             }
                         } label: {
                             Label("Keep Offline…", systemImage: "icloud.and.arrow.down")
@@ -1568,7 +1568,7 @@ extension DriveWorkspace {
                 }
                 Button {
                     if model.isShowingStorageLens {
-                        model.closeStorageLens()
+                        closeWorkspaceLens()
                     } else {
                         model.showUsage()
                     }

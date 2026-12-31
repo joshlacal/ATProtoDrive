@@ -82,7 +82,7 @@ public struct DriveSidebarRow: Identifiable, Hashable, Sendable {
 public enum DriveSidebarProjection {
     public static func accountGroup(for destination: AccountDestination) -> AccountSidebarGroup {
         switch destination {
-        case .drive, .driveRecent, .driveStarred, .driveTrash, .sharedDrive, .teamDrives, .backups, .activity:
+        case .drive, .driveRecent, .driveStarred, .driveTrash, .sharedDrive, .syncAndVault, .teamDrives, .backups, .activity:
             return .primary
         case .overview, .publicRecords, .publicBlobs, .spaces, .privateAppState, .serverAndAccount:
             return .protocolAndDiagnostics
@@ -127,10 +127,10 @@ public enum DriveSidebarProjection {
         result.append(DriveSidebarRow(source: .global(.recovery), title: "Backups & Recovery", symbolName: "lock.shield", section: .library))
         result.append(DriveSidebarRow(source: .global(.localActivity), title: "Activity", symbolName: "arrow.up.arrow.down", section: .library))
 
-        // Account sections: Team Drives stays visible in standard mode; protocol/inspection tools gate on Developer Tools.
+        // Account sections: Sync & Vault and Team Drives stay visible in standard mode; protocol/inspection tools gate on Developer Tools.
         let accountDestinations: [AccountDestination] = showDeveloperTools
             ? AccountDestination.sidebarCases
-            : [.drive, .driveRecent, .driveStarred, .driveTrash, .sharedDrive, .teamDrives, .serverAndAccount]
+            : [.drive, .driveRecent, .driveStarred, .driveTrash, .sharedDrive, .syncAndVault, .teamDrives, .serverAndAccount]
 
         for account in accounts {
             let section = DriveSidebarSection.account(account.did)
@@ -185,6 +185,8 @@ public enum DriveSidebarProjection {
             (DriveSection.trash.rawValue, DriveSection.trash.icon)
         case .sharedDrive:
             ("Shared with Me", "person.2")
+        case .syncAndVault:
+            ("Sync & Vault", "lock.shield.fill")
         case .teamDrives:
             ("Team Drives", "person.3")
         case .overview:
@@ -408,9 +410,6 @@ public struct DriveSidebarView: View {
                     Section {
                         ForEach(primaryRows) { row in
                             rowView(for: row)
-                            if !account.isDisconnected, row.accountDestination == .sharedDrive {
-                                syncAndVaultRow(for: account)
-                            }
                         }
                         if !diagnosticRows.isEmpty {
                             DisclosureGroup(
@@ -618,35 +617,6 @@ public struct DriveSidebarView: View {
         default:
             return nil
         }
-    }
-
-    private func syncAndVaultRow(for account: SidebarAccountSummary) -> some View {
-        let isActive = session.selectedSource?.accountDriveDID == account.did
-            && (session.activeDriveLens == .offlineSync || session.activeDriveLens == .vault)
-        return Button {
-            session.requestDriveLens(.offlineSync, for: account.did)
-        } label: {
-            Label {
-                Text("Sync & Vault")
-                    .fontWeight(isActive ? .semibold : .regular)
-                    .foregroundStyle(isActive ? Color.accentColor : Color.primary)
-                    .lineLimit(1)
-            } icon: {
-                Image(systemName: "lock.shield.fill")
-                    .foregroundStyle(isActive ? Color.indigo : Color.secondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.vertical, 3)
-            .padding(.horizontal, 6)
-            .background(
-                isActive ? Color.accentColor.opacity(0.16) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 6)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("Manage offline sync and Labyrinth encryption vault for \(account.handle.isEmpty ? account.did : account.handle)")
-        .accessibilityAddTraits(isActive ? [.isSelected] : [])
     }
 }
 

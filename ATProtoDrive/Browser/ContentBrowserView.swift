@@ -220,7 +220,7 @@ public struct ContentBrowserView: View {
         }
         if case .account(let did, let destination) = session.selectedSource {
             switch destination {
-            case .drive, .driveRecent, .driveStarred, .driveTrash, .sharedDrive, .teamDrives:
+            case .drive, .driveRecent, .driveStarred, .driveTrash, .sharedDrive, .syncAndVault, .teamDrives:
                 return session.driveRefreshAction
             case .overview:
                 if accountStore.account(for: did) != nil {
@@ -273,7 +273,7 @@ public struct ContentBrowserView: View {
                 switch selectedSource {
                 case .account(let did, let destination):
                     switch destination {
-                    case .drive, .driveRecent, .driveStarred, .driveTrash, .sharedDrive:
+                    case .drive, .driveRecent, .driveStarred, .driveTrash, .sharedDrive, .syncAndVault:
                         if let account = accountStore.account(for: did) {
                             DriveAccountView(account: account, shared: destination == .sharedDrive, session: session,
                                              refreshToken: session.driveRefreshToken, library: driveLibrary, queue: activeTransferQueue)
@@ -281,7 +281,11 @@ public struct ContentBrowserView: View {
                                 .id(destination == .sharedDrive ? "shared|\(did)" : "drive|\(did)")
                         } else if let disconnected = accountStore.disconnectedAccount(for: did) {
                             disconnectedAccountView(for: disconnected)
-                                .navigationTitle(destination == .sharedDrive ? "Shared with Me" : "My Drive")
+                                .navigationTitle(
+                                    destination == .sharedDrive ? "Shared with Me"
+                                        : destination == .syncAndVault ? "Sync & Vault"
+                                        : "My Drive"
+                                )
                         } else {
                             ContentUnavailableView("Account Disconnected", systemImage: "person.crop.circle.badge.exclamationmark")
                         }

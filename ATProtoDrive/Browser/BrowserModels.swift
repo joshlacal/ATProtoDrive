@@ -6,7 +6,7 @@ public enum BrowserPreferences {
 
 public enum AccountDestination: String, CaseIterable, Hashable, Sendable, Codable {
     case drive, driveRecent, driveStarred, driveTrash
-    case sharedDrive, teamDrives, overview, publicRecords, publicBlobs, spaces
+    case sharedDrive, syncAndVault, teamDrives, overview, publicRecords, publicBlobs, spaces
     case privateAppState, backups, activity, serverAndAccount
 
     /// Destinations shown under each connected account in the sidebar and Go to Location picker.
@@ -85,7 +85,8 @@ public enum BrowserSource: Hashable, Sendable, Codable {
     var accountDriveDID: String? {
         switch self {
         case .account(let did, .drive), .account(let did, .driveRecent),
-             .account(let did, .driveStarred), .account(let did, .driveTrash):
+             .account(let did, .driveStarred), .account(let did, .driveTrash),
+             .account(let did, .syncAndVault):
             return did
         default:
             return nil
@@ -95,7 +96,7 @@ public enum BrowserSource: Hashable, Sendable, Codable {
     var isDrive: Bool {
         switch self {
         case .account(_, .drive), .account(_, .driveRecent), .account(_, .driveStarred), .account(_, .driveTrash),
-             .account(_, .sharedDrive), .account(_, .teamDrives), .global(.localDrive), .global(.localRecent),
+             .account(_, .sharedDrive), .account(_, .syncAndVault), .account(_, .teamDrives), .global(.localDrive), .global(.localRecent),
              .global(.localStarred), .global(.localTrash): true
         default: false
         }
@@ -110,7 +111,7 @@ public enum BrowserSource: Hashable, Sendable, Codable {
         case .account(_, let destination):
             switch destination {
             case .drive, .driveRecent, .driveStarred, .driveTrash,
-                 .sharedDrive, .teamDrives, .backups, .activity, .serverAndAccount:
+                 .sharedDrive, .syncAndVault, .teamDrives, .backups, .activity, .serverAndAccount:
                 return false
             case .overview, .publicRecords, .publicBlobs, .spaces, .privateAppState:
                 return true
@@ -175,6 +176,7 @@ public struct BrowserPath: Hashable, Sendable, Codable {
     var driveSection: String?
     var driveShareURI: String?
     var driveTeamSpaceURI: String?
+    var driveLens: String?
 
     public init(
         source: BrowserSource,
@@ -199,6 +201,7 @@ public struct BrowserPath: Hashable, Sendable, Codable {
         copy.driveSection = driveSection
         copy.driveShareURI = driveShareURI
         copy.driveTeamSpaceURI = driveTeamSpaceURI
+        copy.driveLens = driveLens
         return copy
     }
 }

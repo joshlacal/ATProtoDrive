@@ -7,6 +7,7 @@ struct DriveWorkspaceLensHeaderBar: View {
     @Bindable var model: DriveBrowser
     let activeLens: DriveWorkspaceLens
     let location: String
+    var selectLens: ((DriveWorkspaceLens) -> Void)?
     let close: () -> Void
 
     var body: some View {
@@ -33,16 +34,24 @@ struct DriveWorkspaceLensHeaderBar: View {
         .background(DriveTheme.workspaceCanvas)
     }
 
+    private func switchToLens(_ lens: DriveWorkspaceLens) {
+        if let selectLens {
+            selectLens(lens)
+        } else {
+            model.openLens(lens)
+        }
+    }
+
     private var lensSwitcher: some View {
         HStack(spacing: 2) {
             if model.supportsSyncAndVaultLenses {
                 lensTabButton(title: "Offline Sync", isSelected: activeLens == .offlineSync) {
-                    model.openLens(.offlineSync)
+                    switchToLens(.offlineSync)
                 }
             }
             if model.supportsVaultLens {
                 lensTabButton(title: "Labyrinth Vault", isSelected: activeLens == .vault) {
-                    model.openLens(.vault)
+                    switchToLens(.vault)
                 }
             }
             if model.supportsSyncAndVaultLenses && model.rolledBack {
@@ -51,7 +60,7 @@ struct DriveWorkspaceLensHeaderBar: View {
                 }
             }
             lensTabButton(title: "Storage", isSelected: activeLens == .storage) {
-                model.openLens(.storage)
+                switchToLens(.storage)
             }
         }
         .padding(3)
@@ -164,6 +173,7 @@ struct DriveOfflineSyncLensView: View {
 
     @Bindable var model: DriveBrowser
     let location: String
+    var selectLens: ((DriveWorkspaceLens) -> Void)?
     let close: () -> Void
     let reveal: (DriveItem) -> Void
 
@@ -255,6 +265,7 @@ struct DriveOfflineSyncLensView: View {
                 model: model,
                 activeLens: .offlineSync,
                 location: location,
+                selectLens: selectLens,
                 close: close
             )
             Divider()
@@ -722,6 +733,7 @@ struct DriveOfflineSyncLensView: View {
 struct DriveLabyrinthVaultLensView: View {
     @Bindable var model: DriveBrowser
     let location: String
+    var selectLens: ((DriveWorkspaceLens) -> Void)?
     let close: () -> Void
 
     var body: some View {
@@ -730,6 +742,7 @@ struct DriveLabyrinthVaultLensView: View {
                 model: model,
                 activeLens: .vault,
                 location: location,
+                selectLens: selectLens,
                 close: close
             )
             Divider()

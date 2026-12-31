@@ -179,7 +179,8 @@ public final class BrowserSession {
             case .global(let dest) where BrowserSource.global(dest).isLocalDrive:
                 return accountDID == nil && teamSpaceURI == nil && currentTeamURI == nil
             case .account(let did, .drive), .account(let did, .driveRecent),
-                 .account(let did, .driveStarred), .account(let did, .driveTrash):
+                 .account(let did, .driveStarred), .account(let did, .driveTrash),
+                 .account(let did, .syncAndVault):
                 return accountDID == did && teamSpaceURI == nil && currentTeamURI == nil
             case .account(let did, .teamDrives):
                 guard let teamSpaceURI else { return false }
@@ -203,10 +204,34 @@ public final class BrowserSession {
     private(set) var pendingDriveActionToken = 0
 
     func requestDriveLens(_ lens: DriveWorkspaceLens, for accountDID: String) {
-        if selectedSource?.accountDriveDID != accountDID {
-            goToLocation(.account(did: accountDID, destination: .drive))
+        if lens == .storage {
+            if selectedSource?.accountDriveDID != accountDID {
+                goToLocation(.account(did: accountDID, destination: .drive))
+            }
+            guard selectedSource?.accountDriveDID == accountDID else { return }
+            requestedDriveLens = lens
+            requestedDriveLensToken &+= 1
+            return
         }
-        guard selectedSource?.accountDriveDID == accountDID else { return }
+
+        let targetSource = BrowserSource.account(did: accountDID, destination: .syncAndVault)
+        var targetPath = BrowserPath(source: targetSource)
+        if lens == .vault {
+            targetPath.driveLens = DriveWorkspaceLens.vault.rawValue
+        }
+
+        if selectedSource?.accountDriveDID == accountDID {
+            navigate(to: targetPath)
+        } else {
+            goToLocation(targetSource)
+            guard selectedSource == targetSource else { return }
+            if lens == .vault {
+                path = targetPath
+                history = [targetPath]
+                historyIndex = 0
+            }
+        }
+        guard selectedSource == targetSource else { return }
         requestedDriveLens = lens
         requestedDriveLensToken &+= 1
     }
@@ -481,7 +506,7 @@ public final class BrowserSession {
         guard let currentPath = path else {
             return false
         }
-        if newPath.driveFolder != currentPath.driveFolder {
+        if newPath.driveFolder != currentPath.driveFolder || newPath.driveLens != currentPath.driveLens {
             return true
         }
         return effectiveDriveSection(for: newPath) != effectiveDriveSection(for: currentPath)
@@ -837,6 +862,14 @@ public final class BrowserSession {
 }
 
 extension BrowserPath {
+    var resolvedSyncAndVaultLens: DriveWorkspaceLens? {
+        guard case .account(_, .syncAndVault) = source else { return nil }
+        if let raw = driveLens, let lens = DriveWorkspaceLens(rawValue: raw) {
+            return lens
+        }
+        return .offlineSync
+    }
+
     var driveRootAfterRemoval: BrowserPath {
         var root = self
         root.driveFolder = nil

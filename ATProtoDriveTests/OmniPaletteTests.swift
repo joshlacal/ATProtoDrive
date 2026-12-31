@@ -456,11 +456,41 @@ struct OmniPaletteTests {
         model.handleQueryChange("team drives")
         #expect(model.matchingLocations.map(\.source) == [.account(did: alice.did, destination: .teamDrives)])
 
+        model.handleQueryChange("sync & vault")
+        #expect(model.matchingLocations.map(\.source) == [.account(did: alice.did, destination: .syncAndVault)])
+
         model.handleQueryChange("alice starred")
         #expect(model.matchingLocations.map(\.source) == [.account(did: alice.did, destination: .driveStarred)])
 
         model.handleQueryChange("public records")
         #expect(model.matchingLocations.isEmpty)
+    }
+
+    @MainActor
+    @Test("searching Sync & Vault in Omni-Palette lists one entry per connected account and omits disconnected accounts")
+    func omniPaletteMatchesSyncAndVaultPerConnectedAccount() {
+        let alice = SidebarAccountSummary(did: "did:plc:alice", handle: "alice.bsky.social")
+        let bob = SidebarAccountSummary(did: "did:plc:bob", handle: "bob.bsky.social")
+        let disconnected = SidebarAccountSummary(
+            did: "did:plc:offline",
+            handle: "offline.bsky.social",
+            isDisconnected: true,
+            disconnectSummary: "Session expired",
+            needsReconnect: true
+        )
+        let rows = DriveSidebarProjection.rows(
+            accounts: [alice, bob, disconnected],
+            openedRepositories: [],
+            showDeveloperTools: false
+        )
+        let model = OmniPaletteModel(rows: rows, debounceDuration: .zero)
+
+        model.handleQueryChange("Sync & Vault")
+        #expect(model.matchingLocations.map(\.source) == [
+            .account(did: alice.did, destination: .syncAndVault),
+            .account(did: bob.did, destination: .syncAndVault)
+        ])
+        #expect(model.matchingLocations.allSatisfy { $0.title == "Sync & Vault" && $0.symbolName == "lock.shield.fill" })
     }
 
     @MainActor

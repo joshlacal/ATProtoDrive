@@ -38,18 +38,62 @@ struct DriveWorkspaceLensTests {
         #expect(model.selection == [fileID])
     }
 
-    @MainActor @Test func sessionLensRequestTargetsAccountDriveAndIncrementsToken() {
-        let session = BrowserSession()
+    @MainActor @Test func sessionLensRequestTargetsSyncAndVaultDestinationAndRecordsHistory() {
+        let did = "did:plc:alice"
+        let session = BrowserSession(selectedSource: .account(did: did, destination: .drive))
         let beforeToken = session.requestedDriveLensToken
-        session.requestDriveLens(.offlineSync, for: "did:plc:alice")
 
-        #expect(session.selectedSource == .account(did: "did:plc:alice", destination: .drive))
+        session.requestDriveLens(.offlineSync, for: did)
+        #expect(session.selectedSource == .account(did: did, destination: .syncAndVault))
+        #expect(session.path?.resolvedSyncAndVaultLens == .offlineSync)
         #expect(session.requestedDriveLens == .offlineSync)
         #expect(session.requestedDriveLensToken == beforeToken + 1)
+        #expect(session.canGoBack)
 
-        session.requestDriveLens(.vault, for: "did:plc:alice")
+        session.requestDriveLens(.vault, for: did)
+        #expect(session.selectedSource == .account(did: did, destination: .syncAndVault))
+        #expect(session.path?.driveLens == DriveWorkspaceLens.vault.rawValue)
+        #expect(session.path?.resolvedSyncAndVaultLens == .vault)
         #expect(session.requestedDriveLens == .vault)
         #expect(session.requestedDriveLensToken == beforeToken + 2)
+
+        session.goBack()
+        #expect(session.selectedSource == .account(did: did, destination: .syncAndVault))
+        #expect(session.path?.resolvedSyncAndVaultLens == .offlineSync)
+
+        session.goBack()
+        #expect(session.selectedSource == .account(did: did, destination: .drive))
+        #expect(session.path?.resolvedSyncAndVaultLens == nil)
+
+        session.goForward()
+        #expect(session.selectedSource == .account(did: did, destination: .syncAndVault))
+        #expect(session.path?.resolvedSyncAndVaultLens == .offlineSync)
+
+        session.goForward()
+        #expect(session.selectedSource == .account(did: did, destination: .syncAndVault))
+        #expect(session.path?.resolvedSyncAndVaultLens == .vault)
+    }
+
+    @Test func browserPathDriveLensPreservesCodableBackwardsCompatibility() throws {
+        let did = "did:plc:alice"
+        let basePath = BrowserPath(source: .account(did: did, destination: .drive))
+        let encodedBase = try JSONEncoder().encode(basePath)
+        var jsonObject = try #require(try JSONSerialization.jsonObject(with: encodedBase) as? [String: Any])
+        jsonObject.removeValue(forKey: "driveLens")
+        let legacyJSON = try JSONSerialization.data(withJSONObject: jsonObject)
+
+        let decodedLegacy = try JSONDecoder().decode(BrowserPath.self, from: legacyJSON)
+        #expect(decodedLegacy.source == .account(did: did, destination: .drive))
+        #expect(decodedLegacy.driveLens == nil)
+        #expect(decodedLegacy.resolvedSyncAndVaultLens == nil)
+
+        var vaultPath = BrowserPath(source: .account(did: did, destination: .syncAndVault))
+        vaultPath.driveLens = DriveWorkspaceLens.vault.rawValue
+        let encoded = try JSONEncoder().encode(vaultPath)
+        let decodedVault = try JSONDecoder().decode(BrowserPath.self, from: encoded)
+        #expect(decodedVault == vaultPath)
+        #expect(decodedVault.driveLens == DriveWorkspaceLens.vault.rawValue)
+        #expect(decodedVault.resolvedSyncAndVaultLens == .vault)
     }
 
     @Test func selectiveRollbackRepairRestoresOnlyChosenItemsAndAncestors() async throws {
