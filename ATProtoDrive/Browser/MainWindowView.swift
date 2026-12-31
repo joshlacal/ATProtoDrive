@@ -29,7 +29,10 @@ public struct MainWindowView: View {
     }
 
     private var showsSecondaryInspector: Bool {
-        session.isInspectorPresented && session.supportsInspector && session.selectedSource?.isDrive != true
+        session.activeArchiveSession == nil
+            && session.isInspectorPresented
+            && session.supportsInspector
+            && session.selectedSource?.isDrive != true
     }
 
     public var body: some View {

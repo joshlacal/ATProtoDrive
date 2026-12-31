@@ -261,6 +261,23 @@ struct DriveWorkspace: View {
         )
     }
 
+    private var sheetDialog: Binding<DriveDialog?> {
+        Binding(
+            get: {
+                guard let dialog = model.dialog else { return nil }
+                switch dialog {
+                case .backup, .backupSelection, .openBackup, .recover:
+                    return nil
+                default:
+                    return dialog
+                }
+            },
+            set: { newValue in
+                model.dialog = newValue
+            }
+        )
+    }
+
     var body: some View {
         @Bindable var model = model
         workspaceWithStageHandlers
@@ -277,7 +294,11 @@ struct DriveWorkspace: View {
                 Task { await model.refreshIfNeeded() }
             }
             .onChange(of: model.dialog?.id) { _, dialog in
-                if dialog == nil { Task { await model.refreshIfNeeded() } }
+                if dialog == nil {
+                    Task { await model.refreshIfNeeded() }
+                    return
+                }
+                routeArchiveDialogIfNeeded()
             }
             .onChange(of: model.comparison?.id) { _, comparison in
                 if comparison == nil { Task { await model.refreshIfNeeded() } }
@@ -342,7 +363,7 @@ struct DriveWorkspace: View {
                 model.cancelPreview()
             }
             .confirmsDeletion(model, active: model.dialog == nil && !model.isShowingStorageLens)
-            .sheet(item: $model.dialog) { dialog in
+            .sheet(item: sheetDialog) { dialog in
                 if case .goToFolder = dialog {
                     DriveFolderPrompt(model: model, location: location) { folder in
                         model.dialog = nil
@@ -352,6 +373,57 @@ struct DriveWorkspace: View {
                     DriveDialogView(dialog: dialog, model: model)
                 }
             }
+    }
+
+    private func routeArchiveDialogIfNeeded() {
+        guard let activeDialog = model.dialog else { return }
+        switch activeDialog {
+        case .backup:
+            model.dialog = nil
+            session.openArchiveSession(
+                ActiveArchiveSession(
+                    source: .drive(model.catalog, model.storage),
+                    accounts: model.accounts,
+                    originLabel: location
+                )
+            )
+        case .backupSelection(let subset):
+            model.dialog = nil
+            session.openArchiveSession(
+                ActiveArchiveSession(
+                    source: .drive(subset, model.storage),
+                    accounts: model.accounts,
+                    isSelection: true,
+                    originLabel: location
+                )
+            )
+        case .openBackup(let item):
+            model.dialog = nil
+            if let version = item.current {
+                session.openArchiveSession(
+                    ActiveArchiveSession(
+                        source: nil,
+                        accounts: model.accounts,
+                        attachment: .init(name: item.name, version: version, storage: model.storage),
+                        originLabel: location
+                    )
+                )
+            }
+        case .recover:
+            model.dialog = nil
+            session.openArchiveSession(
+                ActiveArchiveSession(
+                    source: nil,
+                    originLabel: location,
+                    onRestoredFiles: {
+                        session.closeArchiveSession()
+                        session.selectSource(.global(.localDrive))
+                    }
+                )
+            )
+        default:
+            break
+        }
     }
 
     @ViewBuilder

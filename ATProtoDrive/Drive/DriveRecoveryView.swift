@@ -40,24 +40,11 @@ struct DriveRecoveryView: View {
     private let externalTab: Binding<RecoveryHubTab>?
     private let externalAccountDID: Binding<String?>?
 
-    private struct BackupRequest: Identifiable {
-        let id = UUID()
-        let source: DriveArchive.Source
-        let accounts: Set<String>
-    }
-
-    private struct RecoveryRequest: Identifiable {
-        let id = UUID()
-        let url: URL?
-    }
-
     @Environment(AccountStore.self) private var accountStore: AccountStore?
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var localTab: RecoveryHubTab
     @State private var localAccountDID: String?
-    @State private var creating: BackupRequest?
-    @State private var recovering: RecoveryRequest?
     @State private var backups = [DriveBackupShelf.Entry]()
     @State private var listingProblem: String?
     @State private var problem: String?
@@ -132,6 +119,7 @@ struct DriveRecoveryView: View {
                         embedsInHub: true,
                         driveLibrary: library,
                         transferQueue: queue,
+                        session: session,
                         onSelectAccountDID: { did in
                             accountDIDBinding.wrappedValue = did
                         }
@@ -154,20 +142,6 @@ struct DriveRecoveryView: View {
         .onDisappear {
             transientStatusTask?.cancel()
             transientStatusTask = nil
-        }
-        .sheet(item: $creating) { request in
-            DriveArchiveSheet(
-                source: request.source,
-                library: library,
-                store: store,
-                queue: queue,
-                accounts: request.accounts
-            )
-        }
-        .sheet(item: $recovering) { request in
-            DriveArchiveSheet(source: nil, library: library, store: store, queue: queue, initialURL: request.url) {
-                session.selectSource(.global(.localDrive))
-            }
         }
     }
 
@@ -335,7 +309,7 @@ struct DriveRecoveryView: View {
             panel.message = "Choose files and folders to encrypt directly. Folders include hidden files. Aliases, symbolic links and packages are unsupported."
             if panel.runModal() == .OK {
                 problem = nil
-                creating = BackupRequest(source: .finder(panel.urls), accounts: [])
+                openBackupCreation(source: .finder(panel.urls), accounts: [])
             }
         } label: {
             Label("Back Up from Finder…", systemImage: "folder.badge.plus")
@@ -344,7 +318,7 @@ struct DriveRecoveryView: View {
         .controlSize(.regular)
 
         Button {
-            recovering = RecoveryRequest(url: nil)
+            openRecovery(url: nil)
         } label: {
             Label("Verify or Restore…", systemImage: "arrow.counterclockwise")
         }
@@ -366,7 +340,8 @@ struct DriveRecoveryView: View {
         Task {
             do {
                 problem = nil
-                creating = try await BackupRequest(source: .drive(library.disk.load(), library.disk), accounts: [])
+                let catalog = try await library.disk.load()
+                openBackupCreation(source: .drive(catalog, library.disk), accounts: [])
             } catch {
                 problem = DriveBrowser.describe(error)
             }
@@ -381,7 +356,7 @@ struct DriveRecoveryView: View {
             do {
                 let storage = try await library.cloudDrive(for: account)
                 let catalog = try await storage.load()
-                creating = BackupRequest(source: .drive(catalog, storage), accounts: [account.id])
+                openBackupCreation(source: .drive(catalog, storage), accounts: [account.id])
             } catch is CancellationError {
                 return
             } catch {
@@ -390,10 +365,34 @@ struct DriveRecoveryView: View {
         }
     }
 
+    private func openBackupCreation(source: DriveArchive.Source, accounts: Set<String>) {
+        session.openArchiveSession(
+            ActiveArchiveSession(
+                source: source,
+                accounts: accounts,
+                originLabel: "Backups"
+            )
+        )
+    }
+
+    private func openRecovery(url: URL?) {
+        session.openArchiveSession(
+            ActiveArchiveSession(
+                source: nil,
+                initialURL: url,
+                originLabel: "Backups",
+                onRestoredFiles: {
+                    session.closeArchiveSession()
+                    session.selectSource(.global(.localDrive))
+                }
+            )
+        )
+    }
+
     private var secondaryLinksRow: some View {
         HStack(spacing: 20) {
             Button {
-                recovering = RecoveryRequest(url: DriveRecoveryResources.practice)
+                openRecovery(url: DriveRecoveryResources.practice)
             } label: {
                 Label("Practice Restore…", systemImage: "checkmark.shield")
             }
@@ -484,7 +483,7 @@ struct DriveRecoveryView: View {
             return false
         }
         problem = nil
-        recovering = RecoveryRequest(url: url)
+        openRecovery(url: url)
         return true
     }
 
@@ -628,7 +627,7 @@ struct DriveRecoveryView: View {
                 .accessibilityLabel("Reveal \(entry.url.lastPathComponent) in Finder")
 
                 Button("Verify or Restore…") {
-                    recovering = RecoveryRequest(url: entry.url)
+                    openRecovery(url: entry.url)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -647,11 +646,11 @@ struct DriveRecoveryView: View {
             }
         }
         .onTapGesture(count: 2) {
-            recovering = RecoveryRequest(url: entry.url)
+            openRecovery(url: entry.url)
         }
         .contextMenu {
             Button("Verify or Restore…", systemImage: "arrow.counterclockwise") {
-                recovering = RecoveryRequest(url: entry.url)
+                openRecovery(url: entry.url)
             }
             Button("Reveal in Finder", systemImage: "folder") {
                 NSWorkspace.shared.activateFileViewerSelecting([entry.url])
