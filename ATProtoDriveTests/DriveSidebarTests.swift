@@ -27,7 +27,7 @@ struct DriveSidebarTests {
         let primary = AccountDestination.allCases.filter { DriveSidebarProjection.accountGroup(for: $0) == .primary }
         let diagnostics = AccountDestination.allCases.filter { DriveSidebarProjection.accountGroup(for: $0) == .protocolAndDiagnostics }
 
-        #expect(Set(primary) == [.drive, .driveRecent, .driveStarred, .driveTrash, .sharedDrive, .teamDrives, .backups, .activity])
+        #expect(Set(primary) == [.drive, .driveRecent, .driveStarred, .driveTrash, .sharedDrive, .syncAndVault, .teamDrives, .backups, .activity])
         #expect(Set(diagnostics) == [.overview, .publicRecords, .publicBlobs, .spaces, .privateAppState, .serverAndAccount])
         #expect(diagnostics.count == 6)
         #expect(DriveSidebarProjection.isDiagnosticDestination(.serverAndAccount) == true)
@@ -35,6 +35,7 @@ struct DriveSidebarTests {
         #expect(DriveSidebarProjection.isDiagnosticDestination(.driveRecent) == false)
         #expect(DriveSidebarProjection.isDiagnosticDestination(.driveStarred) == false)
         #expect(DriveSidebarProjection.isDiagnosticDestination(.driveTrash) == false)
+        #expect(DriveSidebarProjection.isDiagnosticDestination(.syncAndVault) == false)
     }
 
     @MainActor
@@ -65,12 +66,14 @@ struct DriveSidebarTests {
 
         let accountRows = rows.filter { $0.accountDID == did }
         #expect(accountRows.compactMap(\.accountDestination) == [
-            .drive, .driveRecent, .driveStarred, .driveTrash, .sharedDrive, .teamDrives, .serverAndAccount
+            .drive, .driveRecent, .driveStarred, .driveTrash, .sharedDrive, .syncAndVault, .teamDrives, .serverAndAccount
         ])
         #expect(accountRows.first { $0.accountDestination == .drive }?.title == "Files")
         #expect(accountRows.first { $0.accountDestination == .driveRecent }?.title == "Recent")
         #expect(accountRows.first { $0.accountDestination == .driveStarred }?.title == "Starred")
         #expect(accountRows.first { $0.accountDestination == .driveTrash }?.title == "Trash")
+        #expect(accountRows.first { $0.accountDestination == .syncAndVault }?.title == "Sync & Vault")
+        #expect(accountRows.first { $0.accountDestination == .syncAndVault }?.symbolName == "lock.shield.fill")
         #expect(accountRows.first { $0.accountDestination == .teamDrives }?.title == "Team Drives")
         #expect(accountRows.first { $0.accountDestination == .teamDrives }?.symbolName == "person.3")
         #expect(!rows.contains { $0.accountDestination == .publicRecords })
@@ -98,8 +101,11 @@ struct DriveSidebarTests {
         )
         let accountRows = rows.filter { $0.accountDID == did }
         #expect(Set(accountRows.compactMap(\.accountDestination)) == Set(AccountDestination.sidebarCases))
-        #expect(accountRows.count == 12)
+        #expect(accountRows.count == 13)
         #expect(!accountRows.contains { $0.accountDestination == .backups || $0.accountDestination == .activity })
+        let syncRow = accountRows.first { $0.accountDestination == .syncAndVault }
+        #expect(syncRow?.title == "Sync & Vault")
+        #expect(syncRow?.symbolName == "lock.shield.fill")
         let teamRow = accountRows.first { $0.accountDestination == .teamDrives }
         #expect(teamRow?.title == "Team Drives")
         #expect(teamRow?.symbolName == "person.3")
@@ -314,11 +320,13 @@ extension DriveSidebarTests {
         )
 
         let connectedRows = rows.filter { $0.accountDID == connected.did }
-        #expect(connectedRows.count == 12)
+        #expect(connectedRows.count == 13)
         #expect(Set(connectedRows.compactMap(\.accountDestination)) == Set(AccountDestination.sidebarCases))
+        #expect(connectedRows.contains { $0.accountDestination == .syncAndVault })
 
         let disconnectedRows = rows.filter { $0.accountDID == disconnected.did }
         #expect(disconnectedRows.count == 1)
+        #expect(!disconnectedRows.contains { $0.accountDestination == .syncAndVault })
         #expect(disconnectedRows.first?.accountDestination == .serverAndAccount)
         #expect(disconnectedRows.first?.subtitle == "Session expired")
         #expect(disconnectedRows.first?.symbolName == "person.crop.circle.badge.exclamationmark")
@@ -346,6 +354,18 @@ extension DriveSidebarTests {
 
         session.goToLocation(.account(did: didA, destination: .driveTrash))
         #expect(session.effectiveDriveSection == .trash)
+
+        session.goToLocation(.account(did: didA, destination: .syncAndVault))
+        #expect(session.selectedSource == .account(did: didA, destination: .syncAndVault))
+        #expect(session.path?.resolvedSyncAndVaultLens == .offlineSync)
+        #expect(session.canGoBack)
+        session.goToLocation(.account(did: didA, destination: .drive))
+        #expect(session.selectedSource == .account(did: didA, destination: .drive))
+        #expect(session.path?.resolvedSyncAndVaultLens == nil)
+        session.goBack()
+        #expect(session.selectedSource == .account(did: didA, destination: .syncAndVault))
+        session.goForward()
+        #expect(session.selectedSource == .account(did: didA, destination: .drive))
 
         session.goToLocation(.account(did: didB, destination: .drive))
         #expect(!session.canGoBack)
@@ -380,10 +400,12 @@ extension DriveSidebarTests {
         #expect(target.acceptsInternalDrop(on: .account(did: did, destination: .driveStarred)))
         #expect(target.acceptsInternalDrop(on: .account(did: did, destination: .driveTrash)))
         #expect(!target.acceptsInternalDrop(on: .account(did: did, destination: .driveRecent)))
+        #expect(!target.acceptsInternalDrop(on: .account(did: did, destination: .syncAndVault)))
         #expect(!target.acceptsInternalDrop(on: .account(did: did, destination: .teamDrives)))
         #expect(target.acceptsFileDrop(on: .account(did: did, destination: .drive)))
         #expect(target.acceptsFileDrop(on: .account(did: did, destination: .driveStarred)))
         #expect(!target.acceptsFileDrop(on: .account(did: did, destination: .driveTrash)))
+        #expect(!target.acceptsFileDrop(on: .account(did: did, destination: .syncAndVault)))
         #expect(!target.acceptsFileDrop(on: .account(did: "did:plc:bob", destination: .drive)))
 
         let crossWindowDrag = DriveDrag(windowID: winB, driveIdentity: "local", ids: [itemID])
@@ -467,7 +489,11 @@ extension DriveSidebarTests {
         session.reconcileDeveloperToolsVisibility(showDeveloperTools: false)
         #expect(session.selectedSource == .account(did: did, destination: .drive))
 
-        // Team Drives stays visible in standard mode and must not fall back.
+        // Sync & Vault and Team Drives stay visible in standard mode and must not fall back.
+        session.selectSource(.account(did: did, destination: .syncAndVault))
+        session.reconcileDeveloperToolsVisibility(showDeveloperTools: false)
+        #expect(session.selectedSource == .account(did: did, destination: .syncAndVault))
+
         session.selectSource(.account(did: did, destination: .teamDrives))
         session.reconcileDeveloperToolsVisibility(showDeveloperTools: false)
         #expect(session.selectedSource == .account(did: did, destination: .teamDrives))

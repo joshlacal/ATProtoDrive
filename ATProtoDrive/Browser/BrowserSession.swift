@@ -121,6 +121,7 @@ struct DriveSidebarDropTarget {
 @MainActor
 @Observable
 public final class BrowserSession {
+    public let windowID = UUID()
     public var selectedSource: BrowserSource?
     public var path: BrowserPath?
     public var recoverySection: BrowserRecoverySection
@@ -130,8 +131,81 @@ public final class BrowserSession {
     public private(set) var selectedReferences: [String: ResourceReference]
     public var inspectedSpaceRecord: SpaceRecordInspection?
     public var pendingStudioRecord: RecordLocator?
-    @ObservationIgnored public private(set) weak var activeStudioSession: RecordStudioSession?
-    @ObservationIgnored private var onCloseActiveStudio: (@MainActor () -> Void)?
+
+    @MainActor
+    public struct DirtyEditorDescriptor {
+        public enum Kind: Equatable, Sendable {
+            case driveDocument
+            case recordDocument
+        }
+
+        public let kind: Kind
+        public let displayName: String
+        public let canSave: Bool
+        public let save: @MainActor () async -> Bool
+        public let discard: @MainActor () -> Void
+    }
+
+    @MainActor
+    private struct RecordStudioHandle {
+        weak var studio: RecordStudioSession?
+        let onClose: @MainActor () -> Void
+    }
+
+    @MainActor
+    private struct DriveEditorHandle {
+        let ownerID: UUID
+        weak var browser: DriveBrowser?
+    }
+
+    private var recordStudioHandle: RecordStudioHandle?
+    private var driveEditorHandle: DriveEditorHandle?
+
+    public var activeStudioSession: RecordStudioSession? {
+        recordStudioHandle?.studio
+    }
+
+    /// Unified observable dirty-editor state across both `DriveDocumentStudio` and
+    /// `RecordDocumentStudio` for window-level lifecycle chrome and close/quit guards.
+    public var activeDirtyEditor: DirtyEditorDescriptor? {
+        if let browser = driveEditorHandle?.browser,
+           browser.stage?.isDirty == true,
+           let draft = browser.stage?.draft {
+            return DirtyEditorDescriptor(
+                kind: .driveDocument,
+                displayName: draft.filename,
+                canSave: draft.canSave && !browser.readOnly && !browser.hasModalOperation && !browser.isSavingDocument,
+                save: { [weak browser] in
+                    guard let browser else { return false }
+                    return await browser.saveActiveDocumentDraft()
+                },
+                discard: { [weak browser] in
+                    browser?.discardActiveDocumentDraft()
+                }
+            )
+        }
+        if let studio = recordStudioHandle?.studio, studio.isDirty {
+            return DirtyEditorDescriptor(
+                kind: .recordDocument,
+                displayName: studio.displayTitle,
+                canSave: studio.canSave && studio.saveHandler != nil,
+                save: { [weak studio] in
+                    guard let studio, let saveHandler = studio.saveHandler else { return false }
+                    return await saveHandler()
+                },
+                discard: { [weak self, weak studio] in
+                    studio?.revertDraft()
+                    self?.closeActiveStudio()
+                }
+            )
+        }
+        return nil
+    }
+
+    public var hasUnsavedChanges: Bool {
+        activeDirtyEditor != nil
+    }
+
     public var history: [BrowserPath]
     public private(set) var historyIndex: Int?
     public var openedPublicRepositories: [OpenedRepositorySummary]
@@ -179,7 +253,8 @@ public final class BrowserSession {
             case .global(let dest) where BrowserSource.global(dest).isLocalDrive:
                 return accountDID == nil && teamSpaceURI == nil && currentTeamURI == nil
             case .account(let did, .drive), .account(let did, .driveRecent),
-                 .account(let did, .driveStarred), .account(let did, .driveTrash):
+                 .account(let did, .driveStarred), .account(let did, .driveTrash),
+                 .account(let did, .syncAndVault):
                 return accountDID == did && teamSpaceURI == nil && currentTeamURI == nil
             case .account(let did, .teamDrives):
                 guard let teamSpaceURI else { return false }
@@ -218,10 +293,34 @@ public final class BrowserSession {
     }
 
     func requestDriveLens(_ lens: DriveWorkspaceLens, for accountDID: String) {
-        if selectedSource?.accountDriveDID != accountDID {
-            goToLocation(.account(did: accountDID, destination: .drive))
+        if lens == .storage {
+            if selectedSource?.accountDriveDID != accountDID {
+                goToLocation(.account(did: accountDID, destination: .drive))
+            }
+            guard selectedSource?.accountDriveDID == accountDID else { return }
+            requestedDriveLens = lens
+            requestedDriveLensToken &+= 1
+            return
         }
-        guard selectedSource?.accountDriveDID == accountDID else { return }
+
+        let targetSource = BrowserSource.account(did: accountDID, destination: .syncAndVault)
+        var targetPath = BrowserPath(source: targetSource)
+        if lens == .vault {
+            targetPath.driveLens = DriveWorkspaceLens.vault.rawValue
+        }
+
+        if selectedSource?.accountDriveDID == accountDID {
+            navigate(to: targetPath)
+        } else {
+            goToLocation(targetSource)
+            guard selectedSource == targetSource else { return }
+            if lens == .vault {
+                path = targetPath
+                history = [targetPath]
+                historyIndex = 0
+            }
+        }
+        guard selectedSource == targetSource else { return }
         requestedDriveLens = lens
         requestedDriveLensToken &+= 1
     }
@@ -496,7 +595,7 @@ public final class BrowserSession {
         guard let currentPath = path else {
             return false
         }
-        if newPath.driveFolder != currentPath.driveFolder {
+        if newPath.driveFolder != currentPath.driveFolder || newPath.driveLens != currentPath.driveLens {
             return true
         }
         return effectiveDriveSection(for: newPath) != effectiveDriveSection(for: currentPath)
@@ -572,24 +671,30 @@ public final class BrowserSession {
         return migration.source
     }
 
+    func registerDriveBrowser(_ browser: DriveBrowser) {
+        driveEditorHandle = DriveEditorHandle(ownerID: browser.windowID, browser: browser)
+    }
+
+    func unregisterDriveBrowser(ownerID: UUID) {
+        guard driveEditorHandle?.ownerID == ownerID else { return }
+        driveEditorHandle = nil
+    }
+
     public func registerActiveStudio(
         _ studioSession: RecordStudioSession,
         onClose: @escaping @MainActor () -> Void
     ) {
-        activeStudioSession = studioSession
-        onCloseActiveStudio = onClose
+        recordStudioHandle = RecordStudioHandle(studio: studioSession, onClose: onClose)
     }
 
     public func unregisterActiveStudio(_ studioSession: RecordStudioSession) {
-        guard activeStudioSession === studioSession else { return }
-        activeStudioSession = nil
-        onCloseActiveStudio = nil
+        guard recordStudioHandle?.studio === studioSession else { return }
+        recordStudioHandle = nil
     }
 
     public func closeActiveStudio() {
-        let close = onCloseActiveStudio
-        activeStudioSession = nil
-        onCloseActiveStudio = nil
+        let close = recordStudioHandle?.onClose
+        recordStudioHandle = nil
         close?()
     }
 
@@ -849,9 +954,67 @@ public final class BrowserSession {
             }
         }
     }
+
+    /// Computes a deterministic fallback source after an account is removed:
+    /// prefer another connected account's Drive, else a remaining disconnected
+    /// account's Server & Account view, else On My Mac (`.global(.localDrive)`).
+    public static func fallbackSourceAfterAccountRemoval(
+        removedDID: String,
+        remainingAccountDIDs: [String],
+        remainingDisconnectedDIDs: [String]
+    ) -> BrowserSource {
+        if let nextConnected = remainingAccountDIDs.first(where: { $0 != removedDID }) {
+            return .account(did: nextConnected, destination: .drive)
+        }
+        if let nextDisconnected = remainingDisconnectedDIDs.first(where: { $0 != removedDID }) {
+            return .account(did: nextDisconnected, destination: .serverAndAccount)
+        }
+        return .global(.localDrive)
+    }
+
+    /// Reconciles `selectedSource` after an account removal so the detail pane
+    /// never remains stranded on a deleted DID or `nil`.
+    @discardableResult
+    public func reconcileSelectedSourceAfterAccountRemoval(
+        removedDID: String? = nil,
+        remainingAccountDIDs: [String],
+        remainingDisconnectedDIDs: [String]
+    ) -> Bool {
+        guard case .account(let selectedDID, _) = selectedSource else {
+            return false
+        }
+        let shouldFallback: Bool
+        if let removedDID {
+            shouldFallback = selectedDID == removedDID
+        } else {
+            shouldFallback = !remainingAccountDIDs.contains(selectedDID)
+                && !remainingDisconnectedDIDs.contains(selectedDID)
+        }
+        guard shouldFallback else {
+            return false
+        }
+        let fallback = Self.fallbackSourceAfterAccountRemoval(
+            removedDID: selectedDID,
+            remainingAccountDIDs: remainingAccountDIDs,
+            remainingDisconnectedDIDs: remainingDisconnectedDIDs
+        )
+        if activeStudioSession != nil {
+            closeActiveStudio()
+        }
+        selectSourceUnchecked(fallback)
+        return true
+    }
 }
 
 extension BrowserPath {
+    var resolvedSyncAndVaultLens: DriveWorkspaceLens? {
+        guard case .account(_, .syncAndVault) = source else { return nil }
+        if let raw = driveLens, let lens = DriveWorkspaceLens(rawValue: raw) {
+            return lens
+        }
+        return .offlineSync
+    }
+
     var driveRootAfterRemoval: BrowserPath {
         var root = self
         root.driveFolder = nil

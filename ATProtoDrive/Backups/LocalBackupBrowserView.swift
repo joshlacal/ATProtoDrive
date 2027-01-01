@@ -3100,8 +3100,7 @@ public struct LocalBackupBrowserView: View {
     }
 
     private func copyToPasteboard(_ string: String, label: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(string, forType: .string)
+        PasteboardHelper.copyString(string)
         showTransientStatus(label)
     }
 

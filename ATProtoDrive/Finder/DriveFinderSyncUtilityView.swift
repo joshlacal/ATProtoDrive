@@ -175,7 +175,7 @@ enum DriveFinderUtilityProjection {
     }
 
     static func evictionFeedback(for result: DriveEvictionResult) -> String {
-        if result.evictedItemCount == 0 && result.skippedPendingCount == 0 {
+        if result.evictedItemCount == 0 && result.skippedPendingCount == 0 && result.skippedPinnedCount == 0 {
             return "No downloaded cloud copies needed eviction."
         }
         var parts: [String] = []
@@ -185,6 +185,9 @@ enum DriveFinderUtilityProjection {
         }
         if result.reclaimedBytes > 0 {
             parts.append("Freed \(ByteCountFormatter.string(fromByteCount: result.reclaimedBytes, countStyle: .file))")
+        }
+        if result.skippedPinnedCount > 0 {
+            parts.append("Kept \(result.skippedPinnedCount) pinned")
         }
         if result.skippedPendingCount > 0 {
             let word = result.skippedPendingCount == 1 ? "pending edit" : "pending edits"
@@ -869,8 +872,7 @@ struct DriveFinderSyncUtilityView: View {
 
                 if let fullPath {
                     Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(fullPath, forType: .string)
+                        PasteboardHelper.copyString(fullPath)
                         copiedPath = true
                         let targetID = row.id
                         Task {

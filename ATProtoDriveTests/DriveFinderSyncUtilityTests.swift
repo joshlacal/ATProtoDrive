@@ -140,9 +140,15 @@ struct DriveFinderSyncUtilityTests {
         let emptyEviction = DriveEvictionResult(evictedItemCount: 0, reclaimedBytes: 0, skippedPendingCount: 0)
         #expect(DriveFinderUtilityProjection.evictionFeedback(for: emptyEviction) == "No downloaded cloud copies needed eviction.")
 
-        let partialEviction = DriveEvictionResult(evictedItemCount: 1, reclaimedBytes: 1_048_576, skippedPendingCount: 2)
+        let partialEviction = DriveEvictionResult(
+            evictedItemCount: 1,
+            reclaimedBytes: 1_048_576,
+            skippedPendingCount: 2,
+            skippedPinnedCount: 3
+        )
         let summary = DriveFinderUtilityProjection.evictionFeedback(for: partialEviction)
         #expect(summary.contains("Evicted 1 file"))
+        #expect(summary.contains("Kept 3 pinned"))
         #expect(summary.contains("Kept 2 pending edits"))
 
         #expect(DriveFinderUtilityProjection.staleCleanupFeedback(removedCount: 0) == "No stale Finder domains found.")
