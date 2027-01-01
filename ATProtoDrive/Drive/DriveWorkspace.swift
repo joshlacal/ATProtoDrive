@@ -139,6 +139,7 @@ struct DriveUnavailableView: View {
 struct DriveWorkspace: View {
     @Bindable var session: BrowserSession
     let refreshToken: Int
+    let onCatalogLoaded: (@MainActor (DriveCatalog) -> Void)?
     @State var model: DriveBrowser
     @Environment(AccountStore.self) var accounts
     @Environment(DriveFinderController.self) var finderController: DriveFinderController?
@@ -152,6 +153,7 @@ struct DriveWorkspace: View {
     @State var compactControls = false
     @State var lastSelection: UUID?
     @State var selectionAnchor: UUID?
+    @State var pasteboardChangeCount = NSPasteboard.general.changeCount
     @State var showTransfersPopover = false
     @State private var representedFinderURL: URL?
     @State private var setupRecoveryCode: LabyrinthRecoveryCode?
@@ -165,34 +167,25 @@ struct DriveWorkspace: View {
     @State var onboardingFinderMountAttempted = false
     @State private var unlockCode = LabyrinthRecoveryCode()
     @State private var unlockValidationMessage: String?
+    @State private var confirmsStartOver = false
+    @State private var startOverProblem: String?
     @State private var stageRailWidth: CGFloat = 256
     @State private var stageExpanded = false
 
-    @discardableResult
-    nonisolated static func copyRecoveryCode(
-        _ code: String,
-        clearAfter: TimeInterval = SecurePasteboard.defaultClearDelay,
-        pasteboard: any PasteboardWriting = AppKitPasteboard(),
-        schedule: SecurePasteboard.Scheduler = SecurePasteboard.defaultScheduler
-    ) -> Int? {
-        SecurePasteboard.copySecret(
-            code,
-            clearAfter: clearAfter,
-            pasteboard: pasteboard,
-            schedule: schedule
-        )
-    }
-
     init(session: BrowserSession, refreshToken: Int, storage: any DriveStorage,
          library: DriveLibrary, queue: TransferQueue, account: AccountStore.Account? = nil,
-         readOnly: Bool = false, teamDrive: TeamDriveMetadata? = nil) {
+         readOnly: Bool = false, teamDrive: TeamDriveMetadata? = nil,
+         onCatalogLoaded: (@MainActor (DriveCatalog) -> Void)? = nil) {
         self.init(session: session, refreshToken: refreshToken,
-                  model: DriveBrowser(storage: storage, library: library, account: account, queue: queue, readOnly: readOnly, teamDrive: teamDrive))
+                  model: DriveBrowser(storage: storage, library: library, account: account, queue: queue, readOnly: readOnly, teamDrive: teamDrive),
+                  onCatalogLoaded: onCatalogLoaded)
     }
 
-    init(session: BrowserSession, refreshToken: Int, model: DriveBrowser) {
+    init(session: BrowserSession, refreshToken: Int, model: DriveBrowser,
+         onCatalogLoaded: (@MainActor (DriveCatalog) -> Void)? = nil) {
         self.session = session
         self.refreshToken = refreshToken
+        self.onCatalogLoaded = onCatalogLoaded
         _model = State(initialValue: model)
     }
 
@@ -210,6 +203,15 @@ struct DriveWorkspace: View {
     }
 
     private var windowChromeTitle: DriveWindowChromeTitle {
+        if case .account(_, .syncAndVault) = session.selectedSource {
+            return DriveWindowChromeTitle.resolve(
+                location: "Sync & Vault",
+                baseSubtitle: baseWindowSubtitle,
+                sectionTitle: nil,
+                folderName: nil,
+                ancestorNames: []
+            )
+        }
         let folder = model.query.section == .files ? model.query.folder.flatMap { model.catalog.items[$0] } : nil
         let ancestors = folder.map { model.catalogIndex.ancestors(of: $0).map(\.name) } ?? []
         let sectionTitle = model.query.section == .files ? nil : model.query.section.rawValue
@@ -285,7 +287,10 @@ struct DriveWorkspace: View {
                 await runInitialLoadTask()
             }
             .onChange(of: model.loaded ? model.catalog : nil, initial: true) { _, catalog in
-                if let catalog { session.reconcileDriveFolders(in: catalog) }
+                if let catalog {
+                    session.reconcileDriveFolders(in: catalog)
+                    onCatalogLoaded?(catalog)
+                }
             }
             .onChange(of: session.path, initial: true) { previous, path in
                 handleSessionPathChange(previous: previous, path: path)
@@ -306,6 +311,7 @@ struct DriveWorkspace: View {
             .onChange(of: model.loaded) { _, loaded in
                 if loaded {
                     clearTransientVaultBuffers()
+                    syncLensWithSessionPath()
                     applyRequestedDriveLens()
                     applyPendingDriveAction()
                 }
@@ -339,6 +345,7 @@ struct DriveWorkspace: View {
                 model.undoManager = undoManager
                 syncSidebarDropTarget()
                 registerStageHooks()
+                syncLensWithSessionPath()
                 applyRequestedDriveLens()
                 applyPendingDriveAction()
             }
@@ -352,6 +359,7 @@ struct DriveWorkspace: View {
                 if session.navigationGuard?.ownerID == model.windowID {
                     session.navigationGuard = nil
                 }
+                session.unregisterDriveBrowser(ownerID: model.windowID)
                 model.onOpenFolder = nil
                 model.onConfirmNavigate = nil
                 model.onSessionNavigation = nil
@@ -415,9 +423,9 @@ struct DriveWorkspace: View {
                 ActiveArchiveSession(
                     source: nil,
                     originLabel: location,
-                    onRestoredFiles: {
+                    onRestoredFiles: { destination in
                         session.closeArchiveSession()
-                        session.selectSource(.global(.localDrive))
+                        session.selectSource(destination)
                     }
                 )
             )
@@ -601,9 +609,9 @@ struct DriveWorkspace: View {
                         DriveOfflineSyncLensView(
                             model: model,
                             location: location,
+                            selectLens: openWorkspaceLens,
                             close: {
-                                model.closeLens()
-                                filesFocused = true
+                                closeWorkspaceLens()
                             },
                             reveal: { item in
                                 model.closeLens()
@@ -615,9 +623,9 @@ struct DriveWorkspace: View {
                         DriveLabyrinthVaultLensView(
                             model: model,
                             location: location,
+                            selectLens: openWorkspaceLens,
                             close: {
-                                model.closeLens()
-                                filesFocused = true
+                                closeWorkspaceLens()
                             }
                         )
                     case .storage:
@@ -625,9 +633,9 @@ struct DriveWorkspace: View {
                             model: model,
                             location: (model.readOnly && model.teamDrive == nil) ? "Shared copy" : location,
                             showLensSwitcher: model.supportsSyncAndVaultLenses || model.supportsVaultLens,
+                            selectLens: openWorkspaceLens,
                             close: {
-                                model.closeLens()
-                                filesFocused = true
+                                closeWorkspaceLens()
                             },
                             reveal: { item in
                                 model.closeLens()
@@ -705,14 +713,58 @@ struct DriveWorkspace: View {
         }
     }
 
-    private func applyRequestedDriveLens() {
-        guard model.loaded, let lens = session.requestedDriveLens else { return }
-        session.requestedDriveLens = nil
+    private func openResolvedLens(_ lens: DriveWorkspaceLens) {
+        guard model.loaded else { return }
         if lens == .storage
             || (lens == .offlineSync && model.supportsSyncAndVaultLenses)
             || (lens == .vault && model.supportsVaultLens) {
-            model.openLens(lens)
+            if model.activeLens != lens {
+                model.openLens(lens)
+            }
         }
+    }
+
+    private func syncLensWithSessionPath() {
+        guard model.loaded, let path = session.path, path.source == session.selectedSource else { return }
+        if let lens = path.resolvedSyncAndVaultLens {
+            openResolvedLens(lens)
+        }
+    }
+
+    func openWorkspaceLens(_ lens: DriveWorkspaceLens) {
+        if lens == .storage {
+            model.openLens(.storage)
+            return
+        }
+        if !model.readOnly, model.teamDrive == nil, let did = model.account?.id,
+           (lens == .offlineSync && model.supportsSyncAndVaultLenses) || (lens == .vault && model.supportsVaultLens) {
+            var target = BrowserPath(source: .account(did: did, destination: .syncAndVault))
+            if lens == .vault {
+                target.driveLens = DriveWorkspaceLens.vault.rawValue
+            }
+            if session.path == target {
+                openResolvedLens(lens)
+            } else {
+                session.navigate(to: target)
+            }
+            return
+        }
+        model.openLens(lens)
+    }
+
+    func closeWorkspaceLens() {
+        if case .account(let did, .syncAndVault) = session.selectedSource {
+            session.goToLocation(.account(did: did, destination: .drive))
+        } else {
+            model.closeLens()
+        }
+        filesFocused = true
+    }
+
+    private func applyRequestedDriveLens() {
+        guard model.loaded, let lens = session.requestedDriveLens else { return }
+        session.requestedDriveLens = nil
+        openResolvedLens(lens)
     }
 
     private func applyPendingDriveAction() {
@@ -762,7 +814,7 @@ struct DriveWorkspace: View {
                     teamSpaceURI: model.teamDrive?.spaceURI
                 )
                 if model.supportsVaultLens {
-                    model.openLens(.vault)
+                    openWorkspaceLens(.vault)
                 }
             }
         }
@@ -789,6 +841,18 @@ struct DriveWorkspace: View {
                 } else if let account {
                     try await finderController.unmountAccountForOfflineRemoval(account: account)
                 }
+            }
+            model.onEvictFinderItems = { [weak finderController] itemIDs in
+                guard let finderController, !finderController.isDisabled else { return }
+                let domainID: String
+                if let teamDrive {
+                    domainID = finderController.domainID(forTeamSpaceURI: teamDrive.spaceURI)
+                } else if let account {
+                    domainID = finderController.domainID(for: account.id)
+                } else {
+                    return
+                }
+                await finderController.evictItemsInFinder(domainID: domainID, itemIDs: itemIDs)
             }
             model.onLocalChange = { [weak finderController] accountID in
                 finderController?.notifyLocalChange(accountID: accountID)
@@ -833,6 +897,12 @@ struct DriveWorkspace: View {
 
     private func handleSessionPathChange(previous: BrowserPath?, path: BrowserPath?) {
         guard let path, path.source.isDrive, path.source == session.selectedSource else { return }
+        if let targetLens = path.resolvedSyncAndVaultLens {
+            if model.loaded {
+                openResolvedLens(targetLens)
+            }
+            return
+        }
         if previous != nil && previous != path && model.activeLens != nil {
             model.closeLens()
         }
@@ -890,11 +960,11 @@ struct DriveWorkspace: View {
     }
 
     private func importRecoveryFileForUnlock() {
-        guard let result = LabyrinthRecoveryFileImporter.importRecoveryCode() else { return }
+        guard let result = LabyrinthRecoveryFileImporter.importRecoveryCard() else { return }
         switch result {
-        case .success(let parsed):
-            unlockCode = parsed
-            unlockValidationMessage = nil
+        case .success(let card):
+            unlockCode = card.code
+            unlockValidationMessage = card.mismatch(with: model.recoveryCardDestination)
             model.clearError(for: .workspace)
         case .failure(let error):
             unlockValidationMessage = error.message
@@ -972,6 +1042,14 @@ struct DriveWorkspace: View {
                             .buttonStyle(.plain)
                             .font(.callout)
                             .foregroundStyle(.secondary)
+                            if model.canStartOver {
+                                Button("Lost your recovery code? Start Over…") {
+                                    startOverProblem = nil
+                                    confirmsStartOver = true
+                                }
+                                    .buttonStyle(.link)
+                                    .font(.callout)
+                            }
                         }
                     }
                 }
@@ -983,6 +1061,20 @@ struct DriveWorkspace: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
+        .sheet(isPresented: $confirmsStartOver) {
+            DriveStartOverSheet(
+                handle: model.account.map { $0.handle.isEmpty ? $0.id : $0.handle } ?? "",
+                busy: model.hasModalOperation,
+                problem: startOverProblem,
+                cancel: { confirmsStartOver = false },
+                confirm: {
+                    startOverProblem = nil
+                    Task {
+                        if await model.startOver() { confirmsStartOver = false } else { startOverProblem = model.workspaceProblem }
+                    }
+                }
+            )
+        }
         .onDisappear { clearTransientVaultBuffers() }
     }
 
@@ -1175,7 +1267,7 @@ struct DriveWorkspace: View {
         case .syncNow:
             model.sync()
         case .openEncryption:
-            model.openLens(.vault)
+            openWorkspaceLens(.vault)
         case .refresh:
             Task { await model.load() }
         case .saveToFinder:
@@ -1322,7 +1414,7 @@ struct DriveWorkspace: View {
                 .disabled(model.hasModalOperation || model.isPreparingBackup)
                 if model.supportsSyncAndVaultLenses {
                     Button {
-                        model.openLens(.offlineSync)
+                        openWorkspaceLens(.offlineSync)
                     } label: {
                         toolbarLabel("Sync & Vault", symbol: model.isEncrypted ? "lock.icloud" : "icloud")
                     }
@@ -1331,7 +1423,7 @@ struct DriveWorkspace: View {
                     .help("Open inline Offline Sync and Labyrinth Vault workspace")
                 } else if model.supportsVaultLens {
                     Button {
-                        model.openLens(.vault)
+                        openWorkspaceLens(.vault)
                     } label: {
                         toolbarLabel("Vault", symbol: "lock.shield.fill")
                     }
@@ -1649,6 +1741,7 @@ struct DriveWorkspace: View {
             guard let model else { return true }
             return model.requestSessionNavigation(transition)
         }
+        session.registerDriveBrowser(model)
     }
 
     func navigate(_ folder: UUID?, section: DriveSection = .files, selecting id: UUID? = nil) {

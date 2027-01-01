@@ -15,7 +15,7 @@ struct ActiveArchiveSession: Identifiable {
     let attachment: DriveArchive.Attachment?
     let initialURL: URL?
     let originLabel: String
-    let onRestoredFiles: (@MainActor () -> Void)?
+    let onRestoredFiles: (@MainActor (BrowserSource) -> Void)?
 
     init(
         source: DriveArchive.Source?,
@@ -24,7 +24,7 @@ struct ActiveArchiveSession: Identifiable {
         attachment: DriveArchive.Attachment? = nil,
         initialURL: URL? = nil,
         originLabel: String = "Backups",
-        onRestoredFiles: (@MainActor () -> Void)? = nil
+        onRestoredFiles: (@MainActor (BrowserSource) -> Void)? = nil
     ) {
         self.source = source
         self.accounts = accounts
@@ -105,6 +105,7 @@ struct DriveArchiveWorkspaceView: View {
     @State private var input: URL?
     @State private var hovering = false
     @State private var summary: DriveArchive.Summary?
+    @State private var previewSession: DriveArchive.PreviewSession?
     @State private var explorer = DriveArchiveExplorerState()
     @FocusState private var searchFocused: Bool
     @FocusState private var codeFieldFocused: Bool
@@ -276,6 +277,7 @@ struct DriveArchiveWorkspaceView: View {
             task?.cancel()
             task = nil
             code = ""
+            previewSession = nil
             if let scratch {
                 try? FileManager.default.removeItem(at: scratch)
                 self.scratch = nil
@@ -287,7 +289,7 @@ struct DriveArchiveWorkspaceView: View {
             while copyFeedback.generation == generation {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 copyTickNow = Date()
-                copyFeedback.refresh(observing: generation, current: NSPasteboard.general.changeCount)
+                copyFeedback.refresh(observing: generation, current: PasteboardHelper.changeCount())
             }
         }
         .task {
@@ -1079,7 +1081,7 @@ struct DriveArchiveWorkspaceView: View {
                             Spacer()
                             if code.isEmpty {
                                 Button("Paste", systemImage: "doc.on.clipboard") {
-                                    if let pasted = NSPasteboard.general.string(forType: .string) {
+                                    if let pasted = PasteboardHelper.readString() {
                                         code = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
                                     }
                                 }
@@ -1279,7 +1281,7 @@ struct DriveArchiveWorkspaceView: View {
             if success != nil {
                 if restoredFiles, let onRestoredFiles = archiveSession.onRestoredFiles {
                     Button("View Files") {
-                        onRestoredFiles()
+                        onRestoredFiles(.global(.localDrive))
                     }
                     .buttonStyle(.bordered)
                 }
@@ -1430,6 +1432,7 @@ struct DriveArchiveWorkspaceView: View {
     private func previewFile(_ item: DriveItem) {
         guard !item.isFolder, item.current != nil, let input, let summary, explorer.loadingPreviewID == nil else { return }
         let secret = recoveryCode
+        let activeSession = previewSession
         problem = nil
         explorer.loadingPreviewID = item.id
         previewTask?.cancel()
@@ -1441,7 +1444,8 @@ struct DriveArchiveWorkspaceView: View {
                     input,
                     code: secret,
                     verified: summary,
-                    itemID: item.id
+                    itemID: item.id,
+                    previewSession: activeSession
                 )
                 try Task.checkCancellation()
                 previewDirectory = prepared.directory
@@ -1485,6 +1489,7 @@ struct DriveArchiveWorkspaceView: View {
         }
 
         let secret = recoveryCode
+        let activeSession = previewSession
         guard !secret.isEmpty else {
             inlinePreview = .idle
             return
@@ -1497,7 +1502,8 @@ struct DriveArchiveWorkspaceView: View {
                     input,
                     code: secret,
                     verified: summary,
-                    itemID: item.id
+                    itemID: item.id,
+                    previewSession: activeSession
                 )
                 guard !Task.isCancelled else {
                     try? FileManager.default.removeItem(at: prepared.directory)
@@ -1565,6 +1571,7 @@ struct DriveArchiveWorkspaceView: View {
         cleanUpInlinePreview()
         inlinePreview = .idle
         summary = nil
+        previewSession = nil
         explorer.reset()
     }
 
@@ -1575,8 +1582,7 @@ struct DriveArchiveWorkspaceView: View {
     }
 
     private func copyFilename() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(backupName.filename, forType: .string)
+        _ = PasteboardHelper.copyString(backupName.filename)
         copiedFilename = true
         filenameCopyTask?.cancel()
         filenameCopyTask = Task {
@@ -1661,7 +1667,7 @@ struct DriveArchiveWorkspaceView: View {
         let secret = recoveryCode, service = store.service, disk = library.disk, shelf = library.backups
         run(pipeline: .verify) {
             phase = .verifying
-            let verified = try await queue.driveOperation(
+            let inspection = try await queue.driveOperation(
                 "Verifying backup",
                 accounts: accounts,
                 kind: .backupExport,
@@ -1670,9 +1676,10 @@ struct DriveArchiveWorkspaceView: View {
                     queue.updatePhase(DriveArchive.Phase.verifying.rawValue, for: $0)
                 },
                 perform: { report in
-                    try await DriveArchive.inspect(input, code: secret, service: service, progress: report)
+                    try await DriveArchive.inspectWithSession(input, code: secret, service: service, progress: report)
                 }
             )
+            let verified = inspection.summary
             try? await shelf.recordVerification(for: input, summary: verified)
             library.backupsChanged()
             let tree: DriveArchiveTree?
@@ -1686,6 +1693,7 @@ struct DriveArchiveWorkspaceView: View {
             }
             try Task.checkCancellation()
             summary = verified
+            previewSession = inspection.previewSession
             let initialFocus = tree?.firstConflictOrFileID()
             explorer.load(tree: tree, initialFocusedID: initialFocus)
             if let initialFocus {
@@ -1720,6 +1728,7 @@ struct DriveArchiveWorkspaceView: View {
             output = url
             success = "Saved current files to \(directory.lastPathComponent). Your library is unchanged."
             code = ""
+            previewSession = nil
         }
     }
 
@@ -1779,6 +1788,7 @@ struct DriveArchiveWorkspaceView: View {
                 success = "The verified repository is available in Backups on this Mac."
             }
             code = ""
+            previewSession = nil
         }
     }
 }

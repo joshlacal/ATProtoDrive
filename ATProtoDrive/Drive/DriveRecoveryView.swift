@@ -46,6 +46,8 @@ struct DriveRecoveryView: View {
     @State private var localTab: RecoveryHubTab
     @State private var localAccountDID: String?
     @State private var backups = [DriveBackupShelf.Entry]()
+    @State private var teamDrives = [TeamDrivesModel.AccountTeamDrive]()
+    @State private var archiveToTrash: DriveBackupShelf.Entry?
     @State private var listingProblem: String?
     @State private var problem: String?
     @State private var loadingCloudBackupDID: String?
@@ -102,6 +104,10 @@ struct DriveRecoveryView: View {
         backups.reduce(0) { $0 + $1.size }
     }
 
+    private var teamDriveReloadKey: String {
+        "\(refreshToken)|\(connectedAccounts.map(\.id).joined(separator: ","))"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             hubSectionBar
@@ -131,6 +137,13 @@ struct DriveRecoveryView: View {
         .background(DriveTheme.workspaceCanvas)
         .navigationTitle("Backups & Recovery")
         .task(id: refreshToken) { await store.reload() }
+        .task(id: teamDriveReloadKey) {
+            guard !connectedAccounts.isEmpty else {
+                teamDrives = []
+                return
+            }
+            teamDrives = await TeamDrivesModel.discoverDrives(for: connectedAccounts)
+        }
         .task(id: library.backupGeneration) {
             do {
                 backups = try await library.backups.list()
@@ -142,6 +155,23 @@ struct DriveRecoveryView: View {
         .onDisappear {
             transientStatusTask?.cancel()
             transientStatusTask = nil
+        }
+        .confirmationDialog(
+            "Move Encrypted Archive to Trash",
+            isPresented: Binding(
+                get: { archiveToTrash != nil },
+                set: { if !$0 { archiveToTrash = nil } }
+            ),
+            presenting: archiveToTrash
+        ) { entry in
+            Button("Move to Trash", role: .destructive) {
+                trashArchive(entry)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { entry in
+            Text(
+                "Move \"\(entry.url.lastPathComponent)\" to the macOS Trash? This only removes the archive on this Mac and does not modify your Drive files."
+            )
         }
     }
 
@@ -243,7 +273,7 @@ struct DriveRecoveryView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Encrypted Archives")
                     .font(.title2.bold())
-                Text("Create encrypted .atdlock archives from Local Drive, any connected account's Cloud Drive, or Finder. Recover on any Mac with your Labyrinth recovery code.")
+                Text("Create encrypted .atdlock archives from Local Drive, My Drive, Team Shared Drives, or Finder. Recover on any Mac with your Labyrinth recovery code.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -285,9 +315,19 @@ struct DriveRecoveryView: View {
                         }
                     }
                 }
+                if !teamDrives.isEmpty {
+                    Divider()
+                    Section("Team Shared Drives") {
+                        ForEach(teamDrives) { entry in
+                            Button(teamDriveMenuLabel(for: entry), systemImage: "folder.badge.person.crop") {
+                                backUpTeamDrive(entry)
+                            }
+                        }
+                    }
+                }
             } label: {
                 Label(
-                    loadingCloudBackupDID == nil ? "Back Up Drive…" : "Opening Cloud Drive…",
+                    loadingCloudBackupDID == nil ? "Back Up Drive…" : "Opening Drive…",
                     systemImage: "lock.doc.fill"
                 )
             }
@@ -296,7 +336,7 @@ struct DriveRecoveryView: View {
             .controlSize(.regular)
             .fixedSize()
             .disabled(loadingCloudBackupDID != nil)
-            .help("Create an encrypted .atdlock archive from Local Drive or a connected account's Cloud Drive")
+            .help("Create an encrypted .atdlock archive from Local Drive, a connected My Drive, or a Team Shared Drive")
         }
 
         Button {
@@ -334,6 +374,15 @@ struct DriveRecoveryView: View {
     private func cloudDriveMenuLabel(for account: AccountStore.Account) -> String {
         let name = account.handle.isEmpty ? account.id : "@\(account.handle)"
         return "My Drive — \(name)…"
+    }
+
+    private func teamDriveMenuLabel(for entry: TeamDrivesModel.AccountTeamDrive) -> String {
+        let title = entry.drive.metadata.displayTitle
+        if connectedAccounts.count > 1 {
+            let name = entry.accountHandle.isEmpty ? entry.accountDID : "@\(entry.accountHandle)"
+            return "\(title) — \(name)…"
+        }
+        return "\(title)…"
     }
 
     private func backUpLocalDrive() {
@@ -381,12 +430,51 @@ struct DriveRecoveryView: View {
                 source: nil,
                 initialURL: url,
                 originLabel: "Backups",
-                onRestoredFiles: {
+                onRestoredFiles: { destination in
                     session.closeArchiveSession()
-                    session.selectSource(.global(.localDrive))
+                    session.selectSource(destination)
                 }
             )
         )
+    }
+
+    private func backUpTeamDrive(_ entry: TeamDrivesModel.AccountTeamDrive) {
+        guard let account = connectedAccounts.first(where: { $0.id == entry.accountDID }) else {
+            problem = "Sign in to the account for \(entry.drive.metadata.displayTitle) before creating a backup."
+            return
+        }
+        Task {
+            problem = nil
+            loadingCloudBackupDID = entry.id
+            defer { loadingCloudBackupDID = nil }
+            do {
+                let storage = try TeamDrivesModel().makeStorage(for: entry.drive.metadata, account: account)
+                let catalog = try await storage.load()
+                openBackupCreation(source: .drive(catalog, storage), accounts: [account.id])
+            } catch is CancellationError {
+                return
+            } catch {
+                problem = DriveBrowser.describe(error)
+            }
+        }
+    }
+
+    private func trashArchive(_ entry: DriveBackupShelf.Entry) {
+        Task {
+            do {
+                problem = nil
+                try await library.backups.trash(entry)
+                if session.activeArchiveSession?.initialURL == entry.url {
+                    session.closeArchiveSession()
+                }
+                library.backupsChanged()
+                showTransientStatus("Moved \(entry.url.lastPathComponent) to Trash")
+            } catch is CancellationError {
+                return
+            } catch {
+                problem = DriveBrowser.describe(error)
+            }
+        }
     }
 
     private var secondaryLinksRow: some View {
@@ -526,7 +614,7 @@ struct DriveRecoveryView: View {
                 .accessibilityLabel("Refresh encrypted archives")
             }
 
-            Text("Choose Other Locations when saving to keep an encrypted copy here. Keep a second copy on another device in case you lose this Mac.")
+            Text("Default backups save here automatically. Keep a second copy on another device in case you lose this Mac.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -631,6 +719,28 @@ struct DriveRecoveryView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+
+                Menu {
+                    Button("Reveal in Finder", systemImage: "folder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([entry.url])
+                    }
+                    Button("Copy Filename", systemImage: "doc.on.doc") {
+                        copyToPasteboard(entry.url.lastPathComponent, notice: "Copied backup filename")
+                    }
+                    Divider()
+                    Button("Move to Trash", systemImage: "trash", role: .destructive) {
+                        archiveToTrash = entry
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Archive actions")
+                .accessibilityLabel("Archive actions for \(entry.url.lastPathComponent)")
             }
         }
         .padding(.horizontal, 14)
@@ -655,16 +765,18 @@ struct DriveRecoveryView: View {
             Button("Reveal in Finder", systemImage: "folder") {
                 NSWorkspace.shared.activateFileViewerSelecting([entry.url])
             }
-            Divider()
             Button("Copy Filename", systemImage: "doc.on.doc") {
                 copyToPasteboard(entry.url.lastPathComponent, notice: "Copied backup filename")
+            }
+            Divider()
+            Button("Move to Trash", systemImage: "trash", role: .destructive) {
+                archiveToTrash = entry
             }
         }
     }
 
     private func copyToPasteboard(_ value: String, notice: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
+        PasteboardHelper.copyString(value)
         showTransientStatus(notice)
     }
 

@@ -1010,6 +1010,121 @@ final class DriveArchiveExplorerState {
     }
 }
 
+/// Target destination for restoring a verified `.drive` `.atdlock` archive.
+enum DriveArchiveRestoreDestination: Hashable, Identifiable, Sendable {
+    case local
+    case cloudDrive(accountDID: String, handle: String)
+    case teamDrive(accountDID: String, accountHandle: String, metadata: TeamDriveMetadata)
+
+    var id: String {
+        switch self {
+        case .local:
+            "local"
+        case .cloudDrive(let did, _):
+            "cloud|\(did)"
+        case .teamDrive(let did, _, let metadata):
+            "team|\(did)|\(metadata.spaceURI)"
+        }
+    }
+
+    var browserSource: BrowserSource {
+        switch self {
+        case .local:
+            .global(.localDrive)
+        case .cloudDrive(let did, _):
+            .account(did: did, destination: .drive)
+        case .teamDrive(let did, _, _):
+            .account(did: did, destination: .teamDrives)
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .local:
+            return "On My Mac"
+        case .cloudDrive(let did, let handle):
+            let label = handle.isEmpty ? did : "@\(handle)"
+            return "My Drive — \(label)"
+        case .teamDrive(_, _, let metadata):
+            return metadata.displayTitle
+        }
+    }
+
+    var buttonTargetName: String {
+        switch self {
+        case .local: "This Mac"
+        case .cloudDrive: "My Drive"
+        case .teamDrive: "Team Drive"
+        }
+    }
+
+    var selectiveButtonTargetName: String {
+        switch self {
+        case .local: "Mac"
+        case .cloudDrive: "My Drive"
+        case .teamDrive: "Team Drive"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .local: "internaldrive"
+        case .cloudDrive: "icloud"
+        case .teamDrive: "folder.badge.person.crop"
+        }
+    }
+
+    var accountDID: String? {
+        switch self {
+        case .local: nil
+        case .cloudDrive(let did, _): did
+        case .teamDrive(let did, _, _): did
+        }
+    }
+
+    var isCloud: Bool {
+        self != .local
+    }
+}
+
+/// Readiness state for a restore destination before committing blocks.
+enum DriveArchiveRestoreReadiness: Equatable, Sendable {
+    case ready
+    case checking
+    case locked
+    case readOnly
+    case unavailable(String)
+
+    var isReady: Bool {
+        self == .ready
+    }
+
+    var statusSuffix: String {
+        switch self {
+        case .ready: "Unlocked"
+        case .checking: "Checking…"
+        case .locked: "Locked"
+        case .readOnly: "Read-only"
+        case .unavailable: "Unavailable"
+        }
+    }
+
+    var blockingMessage: String? {
+        switch self {
+        case .ready:
+            nil
+        case .checking:
+            "Checking Labyrinth vault status and write access for this destination…"
+        case .locked:
+            "This drive’s Labyrinth vault is locked on this Mac. Unlock it in ATProtoDrive before restoring to it."
+        case .readOnly:
+            "You have read-only access to this Team Shared Drive. Choose On My Mac or a writable drive to restore."
+        case .unavailable(let reason):
+            reason
+        }
+    }
+}
+
 /// Thin compatibility wrapper forwarding to `DriveArchiveWorkspaceView` so existing
 /// tests and previews continue to compile and render identically while all production
 /// entry points route inline via `BrowserSession.openArchiveSession(_:)`.
@@ -1022,7 +1137,7 @@ struct DriveArchiveSheet: View {
     var isSelection = false
     var attachment: DriveArchive.Attachment?
     var initialURL: URL?
-    var onRestoredFiles: (() -> Void)?
+    var onRestoredFiles: ((BrowserSource) -> Void)?
 
     #if DEBUG
     private let previewSummary: DriveArchive.Summary?
@@ -1042,7 +1157,7 @@ struct DriveArchiveSheet: View {
         isSelection: Bool = false,
         attachment: DriveArchive.Attachment? = nil,
         initialURL: URL? = nil,
-        onRestoredFiles: (() -> Void)? = nil
+        onRestoredFiles: ((BrowserSource) -> Void)? = nil
     ) {
         self.source = source
         self.library = library

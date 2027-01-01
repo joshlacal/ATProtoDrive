@@ -358,8 +358,7 @@ private struct InlineReferencedRecordInspector: View {
                 .scrollIndicators(.hidden)
 
                 Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(activeLocator?.uri ?? item.uri, forType: .string)
+                    PasteboardHelper.copyString(activeLocator?.uri ?? item.uri)
                     copiedURI = true
                     let targetID = item.id
                     Task {

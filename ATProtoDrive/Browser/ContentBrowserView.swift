@@ -220,7 +220,7 @@ public struct ContentBrowserView: View {
         }
         if case .account(let did, let destination) = session.selectedSource {
             switch destination {
-            case .drive, .driveRecent, .driveStarred, .driveTrash, .sharedDrive, .teamDrives:
+            case .drive, .driveRecent, .driveStarred, .driveTrash, .sharedDrive, .syncAndVault, .teamDrives:
                 return session.driveRefreshAction
             case .overview:
                 if accountStore.account(for: did) != nil {
@@ -282,7 +282,7 @@ public struct ContentBrowserView: View {
                 switch selectedSource {
                 case .account(let did, let destination):
                     switch destination {
-                    case .drive, .driveRecent, .driveStarred, .driveTrash, .sharedDrive:
+                    case .drive, .driveRecent, .driveStarred, .driveTrash, .sharedDrive, .syncAndVault:
                         if let account = accountStore.account(for: did) {
                             DriveAccountView(account: account, shared: destination == .sharedDrive, session: session,
                                              refreshToken: session.driveRefreshToken, library: driveLibrary, queue: activeTransferQueue)
@@ -290,7 +290,11 @@ public struct ContentBrowserView: View {
                                 .id(destination == .sharedDrive ? "shared|\(did)" : "drive|\(did)")
                         } else if let disconnected = accountStore.disconnectedAccount(for: did) {
                             disconnectedAccountView(for: disconnected)
-                                .navigationTitle(destination == .sharedDrive ? "Shared with Me" : "My Drive")
+                                .navigationTitle(
+                                    destination == .sharedDrive ? "Shared with Me"
+                                        : destination == .syncAndVault ? "Sync & Vault"
+                                        : "My Drive"
+                                )
                         } else {
                             ContentUnavailableView("Account Disconnected", systemImage: "person.crop.circle.badge.exclamationmark")
                         }
@@ -385,14 +389,7 @@ public struct ContentBrowserView: View {
                                     try await accountStore.reconnect(did: targetDID)
                                 },
                                 onRemoveAccount: { targetDID in
-                                    let queue = activeTransferQueue
-                                    await accountStore.removeAccountSafely(did: targetDID) { accountDIDs in
-                                        _ = await queue.markAccountsUnavailable(accountDIDs)
-                                    }
-                                    if case .account(let selectedDID, _) = session.selectedSource,
-                                       selectedDID == targetDID {
-                                        session.selectSource(nil)
-                                    }
+                                    await removeAccount(did: targetDID)
                                 }
                             )
                         }
@@ -520,6 +517,32 @@ public struct ContentBrowserView: View {
             )
             .environment(accountStore)
         }
+        .onChange(of: accountStore.accounts.map(\.id)) { oldIDs, newIDs in
+            reconcileAfterAccountListChange(oldIDs: oldIDs, newIDs: newIDs)
+        }
+        .onChange(of: accountStore.disconnectedAccounts.map(\.id)) { oldIDs, newIDs in
+            reconcileAfterAccountListChange(oldIDs: oldIDs, newIDs: newIDs)
+        }
+    }
+
+    private func removeAccount(did targetDID: String) async {
+        let queue = activeTransferQueue
+        await accountStore.removeAccountSafely(did: targetDID) { accountDIDs in
+            _ = await queue.markAccountsUnavailable(accountDIDs)
+        }
+        session.reconcileSelectedSourceAfterAccountRemoval(
+            removedDID: targetDID,
+            remainingAccountDIDs: accountStore.accounts.map(\.id),
+            remainingDisconnectedDIDs: accountStore.disconnectedAccounts.map(\.id)
+        )
+    }
+
+    private func reconcileAfterAccountListChange(oldIDs: [String], newIDs: [String]) {
+        guard !Set(oldIDs).subtracting(newIDs).isEmpty else { return }
+        session.reconcileSelectedSourceAfterAccountRemoval(
+            remainingAccountDIDs: accountStore.accounts.map(\.id),
+            remainingDisconnectedDIDs: accountStore.disconnectedAccounts.map(\.id)
+        )
     }
 
     @ViewBuilder
@@ -533,14 +556,7 @@ public struct ContentBrowserView: View {
                 try await accountStore.reconnect(did: targetDID)
             },
             onRemoveAccount: { targetDID in
-                let queue = activeTransferQueue
-                await accountStore.removeAccountSafely(did: targetDID) { accountDIDs in
-                    _ = await queue.markAccountsUnavailable(accountDIDs)
-                }
-                if case .account(let selectedDID, _) = session.selectedSource,
-                   selectedDID == targetDID {
-                    session.selectSource(nil)
-                }
+                await removeAccount(did: targetDID)
             }
         )
     }
@@ -765,9 +781,7 @@ struct DisconnectedAccountView: View {
                         .truncationMode(.middle)
 
                     Button {
-                        let pasteboard = NSPasteboard.general
-                        pasteboard.clearContents()
-                        pasteboard.setString(account.id, forType: .string)
+                        PasteboardHelper.copyString(account.id)
                         copiedDID = true
                         Task {
                             try? await Task.sleep(for: .seconds(1.5))

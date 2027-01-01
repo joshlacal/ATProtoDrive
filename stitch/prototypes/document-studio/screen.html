@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>ATProtoDrive — Release-Checklist.md</title>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "surface-container-high": "#292a2d",
+            "on-tertiary-container": "#4a1b00",
+            "surface-tint": "#aac7ff",
+            "on-error-container": "#ffdad6",
+            "on-tertiary-fixed": "#341100",
+            "primary-container": "#3e90ff",
+            "tertiary": "#ffb691",
+            "on-surface-variant": "#c0c6d6",
+            "on-tertiary-fixed-variant": "#793100",
+            "primary-fixed": "#d6e3ff",
+            "primary-fixed-dim": "#aac7ff",
+            "on-secondary-fixed": "#1a1b1f",
+            "inverse-surface": "#e3e2e6",
+            "on-error": "#690005",
+            "surface-bright": "#38393c",
+            "tertiary-fixed": "#ffdbcb",
+            "secondary-fixed": "#e3e2e7",
+            "on-background": "#e3e2e6",
+            "on-primary-container": "#002957",
+            "on-primary-fixed-variant": "#00468d",
+            "inverse-primary": "#005db8",
+            "on-primary": "#003064",
+            "surface": "#121316",
+            "inverse-on-surface": "#303034",
+            "error": "#ffb4ab",
+            "on-secondary-fixed-variant": "#46464b",
+            "surface-container": "#1f1f23",
+            "outline": "#8b91a0",
+            "surface-variant": "#343538",
+            "outline-variant": "#414754",
+            "secondary-fixed-dim": "#c7c6cb",
+            "error-container": "#93000a",
+            "on-primary-fixed": "#001b3e",
+            "tertiary-fixed-dim": "#ffb691",
+            "surface-dim": "#121316",
+            "primary": "#aac7ff",
+            "background": "#121316",
+            "on-surface": "#e3e2e6",
+            "tertiary-container": "#eb6a12",
+            "surface-container-lowest": "#0d0e11",
+            "secondary": "#c7c6cb",
+            "surface-container-low": "#1b1b1f",
+            "surface-container-highest": "#343538",
+            "on-secondary-container": "#b5b4ba",
+            "on-tertiary": "#552000",
+            "on-secondary": "#2f3034",
+            "secondary-container": "#46464b"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xs": "0.25rem",
+            "space-md": "0.75rem",
+            "space-lg": "1rem",
+            "space-sm": "0.5rem",
+            "margin": "1rem",
+            "space-xl": "1.5rem",
+            "gutter": "0.5rem"
+          },
+          "fontFamily": {
+            "body-sm": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "body-lg": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "mono-sm": ["SF Mono", "ui-monospace", "SFMono-Regular", "Menlo", "monospace"],
+            "body-md": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "label-lg": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "mono-md": ["SF Mono", "ui-monospace", "SFMono-Regular", "Menlo", "monospace"],
+            "headline-lg": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "headline-sm": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "label-md": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "headline-md": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"]
+          },
+          "fontSize": {
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "body-lg": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
+            "mono-sm": ["11px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "label-lg": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
+            "mono-md": ["12px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "headline-lg": ["22px", { "lineHeight": "28px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-sm": ["15px", { "lineHeight": "20px", "fontWeight": "600" }],
+            "label-md": ["11px", { "lineHeight": "14px", "fontWeight": "500" }],
+            "headline-md": ["17px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: rgba(139, 145, 160, 0.25);
+      border-radius: 3px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: rgba(139, 145, 160, 0.4);
+    }
+  </style>
+</head>
+<body class="bg-surface-container-lowest text-on-surface antialiased min-h-screen flex items-center justify-center p-space-lg select-none">
+<!-- macOS Application Window (1280x800) -->
+<div class="w-[1280px] h-[800px] bg-surface border border-outline-variant rounded-xl shadow-2xl flex flex-col overflow-hidden">
+<!-- 1. Native macOS Window Titlebar -->
+<header class="h-9 bg-surface-container-low/95 backdrop-blur-xl border-b border-outline-variant px-space-md flex items-center justify-between shrink-0">
+<div class="flex items-center gap-space-sm">
+<!-- macOS Traffic Lights -->
+<div aria-label="Window controls" class="flex items-center gap-2 mr-space-sm">
+<span class="w-3 h-3 rounded-full bg-[#ff5f57] border border-black/20 inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-[#febc2e] border border-black/20 inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-[#28c840] border border-black/20 inline-block"></span>
+</div>
+<span class="font-headline-sm text-headline-sm text-on-surface tracking-tight">ATProtoDrive</span>
+<span class="font-label-md text-label-md text-on-surface-variant ml-1">@alice.bsky.social</span>
+</div>
+<div class="flex items-center gap-space-sm font-label-md text-label-md text-on-surface-variant">
+<span class="material-symbols-outlined text-[15px] text-primary">cloud_done</span>
+<span>Synced 2m ago</span>
+</div>
+</header>
+<!-- 2. DriveDocumentStudio Toolbar -->
+<div class="h-11 bg-surface-container-low border-b border-outline-variant px-space-md flex items-center justify-between shrink-0">
+<!-- Left: Back, Breadcrumb, Editable Filename -->
+<div class="flex items-center gap-space-sm min-w-0">
+<button class="flex items-center gap-1 px-2 py-1 rounded-lg bg-surface-container hover:bg-surface-container-high border border-outline-variant text-on-surface-variant hover:text-on-surface transition-colors font-label-lg text-label-lg active:scale-95" type="button">
+<span class="material-symbols-outlined text-[16px]">arrow_back</span>
+<span>Back</span>
+</button>
+<nav aria-label="Breadcrumb" class="flex items-center gap-1.5 ml-space-xs font-body-sm text-body-sm text-on-surface-variant">
+<span>My Drive</span>
+<span class="text-outline">›</span>
+<span>docs</span>
+<span class="text-outline">›</span>
+</nav>
+<input aria-label="Document filename" class="bg-surface-container-lowest border border-outline-variant focus:border-primary-container focus:ring-1 focus:ring-primary-container rounded-lg px-2 py-0.5 font-label-lg text-label-lg text-on-surface w-44 outline-none transition-colors" type="text" value="Release-Checklist.md"/>
+</div>
+<!-- Center: Segmented View Mode Control -->
+<div aria-label="View mode" class="flex items-center bg-surface-container-lowest border border-outline-variant rounded-lg p-0.5" role="tablist">
+<button class="mode-btn px-3 py-1 rounded font-label-lg text-label-lg text-on-surface-variant hover:text-on-surface transition-colors" data-mode="edit" type="button">Edit</button>
+<button class="mode-btn px-3 py-1 rounded font-label-lg text-label-lg bg-[#0a84ff] text-white transition-colors" data-mode="split" type="button">Split</button>
+<button class="mode-btn px-3 py-1 rounded font-label-lg text-label-lg text-on-surface-variant hover:text-on-surface transition-colors" data-mode="preview" type="button">Preview</button>
+<button class="mode-btn px-3 py-1 rounded font-label-lg text-label-lg text-on-surface-variant hover:text-on-surface transition-colors" data-mode="diff" type="button">Diff</button>
+</div>
+<!-- Right: Document Actions & Primary Done -->
+<div class="flex items-center gap-space-xs">
+<button class="flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-surface-container-high text-on-surface-variant hover:text-on-surface transition-colors font-label-lg text-label-lg" type="button">
+<span class="material-symbols-outlined text-[15px]">search</span>
+<span>Find in Document</span>
+</button>
+<button class="flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-surface-container-high text-on-surface-variant hover:text-on-surface transition-colors font-label-lg text-label-lg" type="button">
+<span class="material-symbols-outlined text-[15px]">history</span>
+<span>Version History…</span>
+</button>
+<button class="px-2.5 py-1 rounded-lg bg-surface-container hover:bg-surface-container-high border border-outline-variant text-on-surface-variant hover:text-on-surface transition-colors font-label-lg text-label-lg" type="button">
+          Revert
+        </button>
+<button class="ml-1 px-3 py-1 rounded-lg bg-[#0a84ff] hover:bg-primary-container text-white font-label-lg text-label-lg transition-colors active:scale-95" type="button">
+          Done
+        </button>
+</div>
+</div>
+<!-- 3. Main Studio Workspace (Split Mode) -->
+<main class="flex-1 flex min-h-0 overflow-hidden">
+<!-- Left Pane: Markdown Source Editor -->
+<section class="w-1/2 h-full bg-surface-container-lowest border-r border-outline-variant flex flex-col min-w-0 overflow-hidden" id="source-pane">
+<div class="flex-1 overflow-y-auto py-space-md px-space-sm font-mono-md text-mono-md tabular-nums leading-6">
+<div class="grid grid-cols-[2.5rem_1fr] gap-x-space-md">
+<!-- Line 1 -->
+<span class="text-right text-outline select-none">1</span>
+<div class="text-primary font-semibold"># Release Checklist — v2.4</div>
+<!-- Line 2 -->
+<span class="text-right text-outline select-none">2</span>
+<div class="text-on-surface-variant"> </div>
+<!-- Line 3 -->
+<span class="text-right text-outline select-none">3</span>
+<div class="text-on-surface">Pre-flight verification for ATProtoDrive macOS client &amp;</div>
+<!-- Line 4 -->
+<span class="text-right text-outline select-none">4</span>
+<div class="text-on-surface">encrypted repository sync engine.</div>
+<!-- Line 5 -->
+<span class="text-right text-outline select-none">5</span>
+<div class="text-on-surface-variant"> </div>
+<!-- Line 6 -->
+<span class="text-right text-outline select-none">6</span>
+<div class="text-primary font-semibold">## Security &amp; Recovery</div>
+<!-- Line 7 -->
+<span class="text-right text-outline select-none">7</span>
+<div><span class="text-tertiary">- [x]</span> <span class="text-on-surface">Verify Labyrinth E2EE round-trip</span></div>
+<!-- Line 8 -->
+<span class="text-right text-outline select-none">8</span>
+<div><span class="text-tertiary">- [x]</span> <span class="text-on-surface">Run atd-recover against Practice.atdlock</span></div>
+<!-- Line 9 -->
+<span class="text-right text-outline select-none">9</span>
+<div><span class="text-tertiary">- [ ]</span> <span class="text-on-surface">Sign notarized DMG with Developer ID</span></div>
+<!-- Line 10 -->
+<span class="text-right text-outline select-none">10</span>
+<div class="text-on-surface-variant"> </div>
+<!-- Line 11 -->
+<span class="text-right text-outline select-none">11</span>
+<div class="text-primary font-semibold">## Manifest Configuration</div>
+<!-- Line 12 -->
+<span class="text-right text-outline select-none">12</span>
+<div class="text-on-surface-variant">json</div>
+<!-- Line 13 -->
+<span class="text-right text-outline select-none">13</span>
+<div class="text-on-surface">{</div>
+<!-- Line 14 -->
+<span class="text-right text-outline select-none">14</span>
+<div class="pl-4"><span class="text-primary">"chunkSize"</span><span class="text-on-surface-variant">:</span> <span class="text-tertiary">"512 KB"</span><span class="text-on-surface-variant">,</span></div>
+<!-- Line 15 -->
+<span class="text-right text-outline select-none">15</span>
+<div class="pl-4"><span class="text-primary">"format"</span><span class="text-on-surface-variant">:</span> <span class="text-[#30d158]">2</span><span class="text-on-surface-variant">,</span></div>
+<!-- Line 16 -->
+<span class="text-right text-outline select-none">16</span>
+<div class="pl-4"><span class="text-primary">"encrypted"</span><span class="text-on-surface-variant">:</span> <span class="text-[#30d158]">true</span></div>
+<!-- Line 17 -->
+<span class="text-right text-outline select-none">17</span>
+<div class="text-on-surface">}</div>
+<!-- Line 18 -->
+<span class="text-right text-outline select-none">18</span>
+<div class="text-on-surface-variant"></div>
+<!-- Line 19 -->
+<span class="text-right text-outline select-none">19</span>
+<div class="text-on-surface-variant"> </div>
+<!-- Line 20 -->
+<span class="text-right text-outline select-none">20</span>
+<div class="text-primary font-semibold">## Notes</div>
+<!-- Line 21 -->
+<span class="text-right text-outline select-none">21</span>
+<div class="text-on-surface">Chunk size bumped from 256 KB to 512 KB to reduce</div>
+<!-- Line 22 -->
+<span class="text-right text-outline select-none">22</span>
+<div class="text-on-surface">CAR block overhead during large repository snapshots.</div>
+<!-- Line 23 -->
+<span class="text-right text-outline select-none">23</span>
+<div class="text-on-surface-variant"> </div>
+<!-- Line 24 -->
+<span class="text-right text-outline select-none">24</span>
+<div class="text-outline"> </div>
+</div>
+</div>
+</section>
+<!-- Right Pane: Rendered Preview + Collapsible Inspector -->
+<section class="w-1/2 h-full bg-surface flex flex-col min-w-0 overflow-hidden" id="preview-pane">
+<!-- Rendered Markdown Document (generous whitespace) -->
+<div class="flex-1 overflow-y-auto px-space-xl py-space-xl">
+<article class="max-w-lg mx-auto space-y-6">
+<header class="space-y-2 pb-2 border-b border-outline-variant/60">
+<h1 class="font-headline-lg text-headline-lg text-on-surface">Release Checklist — v2.4</h1>
+<p class="font-body-md text-body-md text-on-surface-variant">
+                Pre-flight verification for ATProtoDrive macOS client &amp; encrypted repository sync engine.
+              </p>
+</header>
+<section class="space-y-3">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">Security &amp; Recovery</h2>
+<ul class="space-y-2 font-body-md text-body-md text-on-surface">
+<li class="flex items-center gap-2.5">
+<input checked="" class="w-3.5 h-3.5 rounded bg-[#0a84ff] border-[#0a84ff] text-[#0a84ff] focus:ring-0 pointer-events-none" readonly="" type="checkbox"/>
+<span>Verify Labyrinth E2EE round-trip</span>
+</li>
+<li class="flex items-center gap-2.5">
+<input checked="" class="w-3.5 h-3.5 rounded bg-[#0a84ff] border-[#0a84ff] text-[#0a84ff] focus:ring-0 pointer-events-none" readonly="" type="checkbox"/>
+<span>Run <code class="font-mono-sm text-mono-sm bg-surface-container px-1.5 py-0.5 rounded">atd-recover</code> against <code class="font-mono-sm text-mono-sm bg-surface-container px-1.5 py-0.5 rounded">Practice.atdlock</code></span>
+</li>
+<li class="flex items-center gap-2.5">
+<input class="w-3.5 h-3.5 rounded bg-surface-container-lowest border-outline-variant text-[#0a84ff] focus:ring-0 pointer-events-none" readonly="" type="checkbox"/>
+<span class="text-on-surface-variant">Sign notarized DMG with Developer ID</span>
+</li>
+</ul>
+</section>
+<section class="space-y-2">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">Notes</h2>
+<p class="font-body-md text-body-md text-on-surface-variant leading-relaxed">
+                Chunk size bumped from 256 KB to 512 KB to reduce CAR block overhead during large repository snapshots.
+              </p>
+</section>
+</article>
+</div>
+<!-- Bottom Inspector Drawer: DriveJSONTreeView / DriveInlineDiffView -->
+<div class="border-t border-outline-variant bg-surface-container-low shrink-0">
+<!-- Inspector Header & Toggle Tabs -->
+<div class="h-9 px-space-md border-b border-outline-variant flex items-center justify-between">
+<div aria-label="Inspector tabs" class="flex items-center gap-1" role="tablist">
+<button class="inspector-tab px-2.5 py-1 rounded font-label-lg text-label-lg bg-surface-container-high text-on-surface transition-colors" data-inspector="json" type="button">
+                JSON Tree
+              </button>
+<button class="inspector-tab px-2.5 py-1 rounded font-label-lg text-label-lg text-on-surface-variant hover:text-on-surface transition-colors" data-inspector="diff" type="button">
+                Inline Diff
+              </button>
+</div>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">manifest.json</span>
+</div>
+<!-- Inspector Content -->
+<div class="p-space-md space-y-3 font-mono-sm text-mono-sm tabular-nums">
+<!-- DriveJSONTreeView -->
+<div class="space-y-1" id="inspector-json">
+<div class="flex items-center justify-between py-0.5 px-2 rounded hover:bg-surface-container">
+<span class="text-primary">chunkSize</span>
+<span class="text-on-surface">"512 KB"</span>
+</div>
+<div class="flex items-center justify-between py-0.5 px-2 rounded hover:bg-surface-container">
+<span class="text-primary">format</span>
+<span class="text-on-surface">2</span>
+</div>
+<div class="flex items-center justify-between py-0.5 px-2 rounded hover:bg-surface-container">
+<span class="text-primary">encrypted</span>
+<span class="text-[#30d158]">true</span>
+</div>
+</div>
+<!-- DriveInlineDiffView (2-line diff hunk) -->
+<div class="border border-outline-variant rounded overflow-hidden" id="inspector-diff">
+<div class="px-2.5 py-1 bg-[#ff453a]/10 text-[#ff8a80] flex items-center gap-2">
+<span class="select-none">-</span>
+<span>chunkSize: 256 KB</span>
+</div>
+<div class="px-2.5 py-1 bg-[#30d158]/10 text-[#69f0ae] flex items-center gap-2 border-t border-outline-variant/50">
+<span class="select-none">+</span>
+<span>chunkSize: 512 KB</span>
+</div>
+</div>
+</div>
+</div>
+</section>
+</main>
+<!-- 4. Bottom Status Bar -->
+<footer class="h-7 bg-surface-container-low border-t border-outline-variant px-space-md flex items-center justify-between shrink-0 font-label-md text-label-md text-on-surface-variant tabular-nums">
+<div>418 words · 2,940 characters · UTF-8 Markdown</div>
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[14px] text-[#30d158]">lock</span>
+<span>Saved · <span class="text-[#30d158]">Encrypted (Labyrinth E2EE)</span></span>
+</div>
+</footer>
+</div>
+<script>
+    // Segmented View Mode Control
+    const modeButtons = document.querySelectorAll('.mode-btn');
+    const sourcePane = document.getElementById('source-pane');
+    const previewPane = document.getElementById('preview-pane');
+
+    modeButtons.forEach(btn => {
+      btn.addEventListener('click', () => {
+        modeButtons.forEach(b => {
+          b.classList.remove('bg-[#0a84ff]', 'text-white');
+          b.classList.add('text-on-surface-variant');
+        });
+        btn.classList.add('bg-[#0a84ff]', 'text-white');
+        btn.classList.remove('text-on-surface-variant');
+
+        const mode = btn.dataset.mode;
+        if (mode === 'edit') {
+          sourcePane.classList.remove('hidden', 'w-1/2');
+          sourcePane.classList.add('w-full');
+          previewPane.classList.add('hidden');
+        } else if (mode === 'preview') {
+          sourcePane.classList.add('hidden');
+          previewPane.classList.remove('hidden', 'w-1/2');
+          previewPane.classList.add('w-full');
+        } else {
+          sourcePane.classList.remove('hidden', 'w-full');
+          sourcePane.classList.add('w-1/2');
+          previewPane.classList.remove('hidden', 'w-full');
+          previewPane.classList.add('w-1/2');
+        }
+      });
+    });
+
+    // Inspector Tab Toggle
+    const inspectorTabs = document.querySelectorAll('.inspector-tab');
+    inspectorTabs.forEach(tab => {
+      tab.addEventListener('click', () => {
+        inspectorTabs.forEach(t => {
+          t.classList.remove('bg-surface-container-high', 'text-on-surface');
+          t.classList.add('text-on-surface-variant');
+        });
+        tab.classList.add('bg-surface-container-high', 'text-on-surface');
+        tab.classList.remove('text-on-surface-variant');
+      });
+    });
+  </script>
+</body></html>

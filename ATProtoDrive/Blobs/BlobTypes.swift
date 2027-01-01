@@ -84,7 +84,3 @@ public struct BlobReferenceScanProgress: Equatable, Sendable {
         self.referencesFound = referencesFound
     }
 }
-
-public enum BlobReferenceScanError: Error, Sendable {
-    case unsupportedProjectedValue
-}
