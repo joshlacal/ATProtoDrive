@@ -269,7 +269,16 @@ public struct ContentBrowserView: View {
 
     public var body: some View {
         Group {
-            if let selectedSource = session.selectedSource {
+            if let archiveSession = session.activeArchiveSession {
+                DriveArchiveWorkspaceView(
+                    archiveSession: archiveSession,
+                    session: session,
+                    library: driveLibrary,
+                    store: activeBackupStore,
+                    queue: activeTransferQueue
+                )
+                .id(archiveSession.id)
+            } else if let selectedSource = session.selectedSource {
                 switch selectedSource {
                 case .account(let did, let destination):
                     switch destination {

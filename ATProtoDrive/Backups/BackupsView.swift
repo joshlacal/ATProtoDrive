@@ -45,14 +45,10 @@ public struct BackupsView: View {
     public let onSelectAccountDID: (@MainActor (String?) -> Void)?
 
     @Environment(AccountStore.self) private var accountStore: AccountStore?
-    @Environment(DriveLibrary.self) private var environmentDriveLibrary: DriveLibrary?
-    @Environment(TransferQueue.self) private var environmentTransferQueue: TransferQueue?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    private let explicitDriveLibrary: DriveLibrary?
-    private let explicitTransferQueue: TransferQueue?
+    private let explicitSession: BrowserSession?
 
     @State private var selectedAccountDID: String?
-    @State private var encryptedExport: BackupPackageSummary?
     @State private var scopeFilter: ScopeFilter = .allLocal
     @State private var searchQuery: String = ""
     @State private var find = BackupsFind()
@@ -83,6 +79,7 @@ public struct BackupsView: View {
             embedsInHub: embedsInHub,
             driveLibrary: nil,
             transferQueue: transferQueue,
+            session: nil,
             onSelectAccountDID: onSelectAccountDID
         )
     }
@@ -95,6 +92,7 @@ public struct BackupsView: View {
         embedsInHub: Bool = false,
         driveLibrary: DriveLibrary?,
         transferQueue: TransferQueue? = nil,
+        session: BrowserSession? = nil,
         onSelectAccountDID: (@MainActor (String?) -> Void)? = nil
     ) {
         self.accountDID = accountDID
@@ -102,8 +100,7 @@ public struct BackupsView: View {
         self.onRegisterTransfer = onRegisterTransfer
         self.refreshToken = refreshToken
         self.embedsInHub = embedsInHub
-        self.explicitDriveLibrary = driveLibrary
-        self.explicitTransferQueue = transferQueue
+        self.explicitSession = session
         self.onSelectAccountDID = onSelectAccountDID
         self._selectedAccountDID = State(initialValue: accountDID)
     }
@@ -156,7 +153,15 @@ public struct BackupsView: View {
             && !showingSpaceBackupStrip
             && packageToTrash == nil
             && actionError == nil
-            && encryptedExport == nil
+    }
+
+    private func openEncryptedExport(for package: BackupPackageSummary) {
+        explicitSession?.openArchiveSession(
+            ActiveArchiveSession(
+                source: .repository(package, backupStore.service),
+                originLabel: "Backups"
+            )
+        )
     }
 
     private func filterPackages(_ source: [BackupPackageSummary]) -> [BackupPackageSummary] {
@@ -206,17 +211,6 @@ public struct BackupsView: View {
         .onDisappear {
             transientStatusTask?.cancel()
             transientStatusTask = nil
-        }
-        .sheet(item: $encryptedExport) { package in
-            if let activeLibrary = explicitDriveLibrary ?? environmentDriveLibrary,
-               let activeQueue = explicitTransferQueue ?? environmentTransferQueue {
-                DriveArchiveSheet(
-                    source: .repository(package, backupStore.service),
-                    library: activeLibrary,
-                    store: backupStore,
-                    queue: activeQueue
-                )
-            }
         }
         .confirmationDialog(
             "Move Backup to Trash",
@@ -718,7 +712,7 @@ public struct BackupsView: View {
                     .accessibilityLabel("Export copy of \(package.manifest.displayTarget)")
 
                     Button {
-                        encryptedExport = package
+                        openEncryptedExport(for: package)
                     } label: {
                         Image(systemName: "lock")
                             .font(.callout)
@@ -754,7 +748,7 @@ public struct BackupsView: View {
                         }
 
                         Button {
-                            encryptedExport = package
+                            openEncryptedExport(for: package)
                         } label: {
                             Label("Encrypt Copy…", systemImage: "lock")
                         }
@@ -869,7 +863,7 @@ public struct BackupsView: View {
                 Label("Reveal in Finder", systemImage: "folder")
             }
 
-            Button("Encrypt Copy…", systemImage: "lock") { encryptedExport = package }
+            Button("Encrypt Copy…", systemImage: "lock") { openEncryptedExport(for: package) }
 
             Button {
                 exportCopy(package)

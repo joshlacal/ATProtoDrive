@@ -1,6 +1,4 @@
-import AppKit
 import Observation
-import QuickLook
 import SwiftUI
 
 /// A successful copy lets the user confirm a separate save even after the
@@ -72,6 +70,45 @@ enum DriveArchiveCollision: Equatable, Sendable {
     }
 }
 
+/// Filter segment for the inline archive outline table.
+enum DriveArchiveFilter: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case all = "All"
+    case conflicts = "Conflicts"
+    case new = "New"
+
+    var id: String { rawValue }
+}
+
+/// Per-item conflict resolution choice shown in `DriveArchiveInspector`.
+enum DriveArchiveConflictResolution: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case keepLocal = "Keep Local"
+    case restoreCopy = "Restore Copy"
+    case replace = "Replace"
+
+    var id: String { rawValue }
+
+    var explanation: String {
+        switch self {
+        case .keepLocal:
+            "Skips restoring this file and keeps the existing copy in On My Mac untouched."
+        case .restoreCopy:
+            "Restores the archived file alongside your local copy as a numbered copy."
+        case .replace:
+            "Moves the existing local file to Trash and restores the archived version in its place."
+        }
+    }
+}
+
+/// Computed restore execution plan combining tree selection with per-item conflict resolutions.
+struct DriveArchiveRestorePlan: Equatable, Sendable {
+    /// `nil` restores the entire archive; otherwise restores only the specified catalog item IDs.
+    let selection: Set<UUID>?
+    /// Local `On My Mac` item IDs whose conflicting copies should be moved to Trash before restore.
+    let localIDsToReplace: Set<UUID>
+    /// True when every selected item was marked `Keep Local`, leaving nothing to restore.
+    let isEmptySelection: Bool
+}
+
 /// Hierarchical node in a verified `.atdlock` archive tree.
 struct DriveArchiveTreeNode: Identifiable, Sendable {
     enum Section: String, Sendable {
@@ -132,6 +169,10 @@ struct DriveArchiveTree: Sendable {
     let preOrderIDs: [UUID]
     /// Maps each node ID to its index in `preOrderIDs`.
     let preOrderIndexByID: [UUID: Int]
+    /// Maps archived item IDs in the `Files` section to the matching local `On My Mac` item at the same normalized path.
+    let localMatchesByID: [UUID: DriveItem]
+    /// Direct lookup of tree nodes by item ID.
+    let nodesByID: [UUID: DriveArchiveTreeNode]
     /// Maps each node ID to the exclusive end index of its subtree in `preOrderIDs`.
     private let subtreeEndByID: [UUID: Int]
     /// Tree-structure parent map (roots in both Files and Trash sections are omitted).
@@ -193,6 +234,9 @@ struct DriveArchiveTree: Sendable {
         parentMap.reserveCapacity(itemCount)
         var childrenIDMap: [UUID: [UUID]] = [:]
         childrenIDMap.reserveCapacity(itemCount)
+        var localMatchesByID: [UUID: DriveItem] = [:]
+        var nodesByID: [UUID: DriveArchiveTreeNode] = [:]
+        nodesByID.reserveCapacity(itemCount)
         var expandableIDs = Set<UUID>()
         var discoveredTrashRoots: [(item: DriveItem, displayPrefix: String)] = []
         var conflicts = 0
@@ -297,12 +341,16 @@ struct DriveArchiveTree: Sendable {
                 expandableIDs.insert(item.id)
             }
 
+            if section == .files, let existing = localByPath[normalizedPath] {
+                localMatchesByID[item.id] = existing
+            }
+
             let itemCollision = collision(for: item, normalizedPath: normalizedPath, inSection: section)
             if itemCollision.isConflict {
                 conflicts += 1
             }
 
-            return DriveArchiveTreeNode(
+            let node = DriveArchiveTreeNode(
                 id: item.id,
                 item: item,
                 section: section,
@@ -314,6 +362,8 @@ struct DriveArchiveTree: Sendable {
                 descendantCount: descendantCount,
                 hasDescendantConflict: anyChildConflict
             )
+            nodesByID[item.id] = node
+            return node
         }
 
         var filesRoots: [DriveArchiveTreeNode] = []
@@ -356,10 +406,30 @@ struct DriveArchiveTree: Sendable {
             conflictCount: conflicts,
             preOrderIDs: preOrderIDs,
             preOrderIndexByID: preOrderIndexByID,
+            localMatchesByID: localMatchesByID,
+            nodesByID: nodesByID,
             subtreeEndByID: subtreeEndByID,
             parentMap: parentMap,
             childrenMap: childrenIDMap
         )
+    }
+
+    func node(for id: UUID) -> DriveArchiveTreeNode? {
+        nodesByID[id]
+    }
+
+    func localMatch(for id: UUID) -> DriveItem? {
+        localMatchesByID[id]
+    }
+
+    func firstConflictOrFileID() -> UUID? {
+        if let conflictID = preOrderIDs.first(where: { nodesByID[$0]?.collision.isConflict == true }) {
+            return conflictID
+        }
+        if let fileID = preOrderIDs.first(where: { nodesByID[$0]?.item.isFolder == false }) {
+            return fileID
+        }
+        return preOrderIDs.first
     }
 
     func descendantRange(of id: UUID) -> Range<Int> {
@@ -390,7 +460,7 @@ struct DriveArchiveTree: Sendable {
         expanded: Set<UUID>,
         filter: String
     ) -> [DriveArchiveTreeRow] {
-        flattenedRows(section: section, expanded: expanded, filter: filter, conflictsOnly: false)
+        flattenedRows(section: section, expanded: expanded, filter: filter, statusFilter: .all)
     }
 
     func flattenedRows(
@@ -399,10 +469,24 @@ struct DriveArchiveTree: Sendable {
         filter: String,
         conflictsOnly: Bool
     ) -> [DriveArchiveTreeRow] {
+        flattenedRows(
+            section: section,
+            expanded: expanded,
+            filter: filter,
+            statusFilter: conflictsOnly ? .conflicts : .all
+        )
+    }
+
+    func flattenedRows(
+        section: DriveArchiveTreeNode.Section,
+        expanded: Set<UUID>,
+        filter: String,
+        statusFilter: DriveArchiveFilter
+    ) -> [DriveArchiveTreeRow] {
         let roots = section == .files ? filesRoots : trashRoots
         let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if query.isEmpty && !conflictsOnly {
+        if query.isEmpty && statusFilter == .all {
             var rows: [DriveArchiveTreeRow] = []
             func visit(_ node: DriveArchiveTreeNode) {
                 let hasChildren = !node.children.isEmpty
@@ -422,8 +506,16 @@ struct DriveArchiveTree: Sendable {
             let matchesQuery = query.isEmpty
                 || node.item.name.localizedStandardContains(query)
                 || node.relativePath.localizedStandardContains(query)
-            let matchesConflict = !conflictsOnly || node.collision.isConflict
-            let selfMatches = matchesQuery && matchesConflict
+            let matchesStatus: Bool
+            switch statusFilter {
+            case .all:
+                matchesStatus = true
+            case .conflicts:
+                matchesStatus = node.collision.isConflict
+            case .new:
+                matchesStatus = node.section == .files && node.collision == .new && !node.item.isFolder
+            }
+            let selfMatches = matchesQuery && matchesStatus
 
             let slotIndex = rows.count
             rows.append(DriveArchiveTreeRow(node: node, hasChildren: !node.children.isEmpty, isExpanded: false))
@@ -567,12 +659,16 @@ final class DriveArchiveExplorerState {
     private(set) var selection: Set<UUID> = []
     var focusedItemID: UUID?
     var loadingPreviewID: UUID?
-    var conflictsOnly = false {
+    var statusFilter: DriveArchiveFilter = .all {
         didSet {
-            if !suppressFlatten && oldValue != conflictsOnly {
+            if !suppressFlatten && oldValue != statusFilter {
                 recomputeRows()
             }
         }
+    }
+    var conflictsOnly: Bool {
+        get { statusFilter == .conflicts }
+        set { statusFilter = newValue ? .conflicts : .all }
     }
     var search = "" {
         didSet {
@@ -582,6 +678,7 @@ final class DriveArchiveExplorerState {
         }
     }
 
+    private(set) var conflictResolutions: [UUID: DriveArchiveConflictResolution] = [:]
     private(set) var filesRows: [DriveArchiveTreeRow] = []
     private(set) var trashRows: [DriveArchiveTreeRow] = []
     private(set) var allVisibleRows: [DriveArchiveTreeRow] = []
@@ -607,9 +704,10 @@ final class DriveArchiveExplorerState {
         archiveTree = tree
         selection = initialSelection
         selectedDescendantCounts = [:]
+        conflictResolutions = [:]
         focusedItemID = initialFocusedID
         loadingPreviewID = nil
-        conflictsOnly = false
+        statusFilter = .all
         search = ""
         if let tree {
             expandedFolders = initialExpanded ?? Set(tree.filesRoots.filter { !$0.children.isEmpty }.map(\.id))
@@ -628,12 +726,96 @@ final class DriveArchiveExplorerState {
     }
 
     func resetFilters() {
-        guard conflictsOnly || !search.isEmpty else { return }
+        guard statusFilter != .all || !search.isEmpty else { return }
         suppressFlatten = true
-        conflictsOnly = false
+        statusFilter = .all
         search = ""
         suppressFlatten = false
         recomputeRows()
+    }
+
+    func node(for id: UUID) -> DriveArchiveTreeNode? {
+        archiveTree?.node(for: id)
+    }
+
+    func localMatch(for id: UUID) -> DriveItem? {
+        archiveTree?.localMatch(for: id)
+    }
+
+    func resolution(for id: UUID) -> DriveArchiveConflictResolution {
+        conflictResolutions[id] ?? .restoreCopy
+    }
+
+    func setResolution(_ resolution: DriveArchiveConflictResolution, for id: UUID) {
+        if resolution == .restoreCopy {
+            conflictResolutions.removeValue(forKey: id)
+        } else {
+            conflictResolutions[id] = resolution
+        }
+    }
+
+    func resolvedRestorePlan() -> DriveArchiveRestorePlan {
+        guard let tree = archiveTree else {
+            return DriveArchiveRestorePlan(
+                selection: selection.isEmpty ? nil : selection,
+                localIDsToReplace: [],
+                isEmptySelection: false
+            )
+        }
+
+        let effectiveIDs: Set<UUID>
+        if selection.isEmpty {
+            effectiveIDs = tree.allItemIDs
+        } else {
+            var expanded = selection
+            for id in selection {
+                expanded.formUnion(tree.descendantIDs(of: id))
+            }
+            effectiveIDs = expanded
+        }
+
+        var excludedIDs = Set<UUID>()
+        var localIDsToReplace = Set<UUID>()
+        for id in effectiveIDs {
+            guard let node = tree.node(for: id), node.collision.isConflict else { continue }
+            switch resolution(for: id) {
+            case .keepLocal:
+                excludedIDs.insert(id)
+            case .restoreCopy:
+                break
+            case .replace:
+                if let local = tree.localMatch(for: id) {
+                    localIDsToReplace.insert(local.id)
+                }
+            }
+        }
+
+        guard !excludedIDs.isEmpty else {
+            return DriveArchiveRestorePlan(
+                selection: selection.isEmpty ? nil : selection,
+                localIDsToReplace: localIDsToReplace,
+                isEmptySelection: false
+            )
+        }
+
+        // Remove excluded items and any ancestor folders containing them so
+        // DriveCatalog.recoverySelection recreates required parents without pulling
+        // excluded children back in.
+        var adjusted = effectiveIDs
+        adjusted.subtract(excludedIDs)
+        for excludedID in excludedIDs {
+            var cursor = tree.parentID(of: excludedID)
+            while let ancestorID = cursor {
+                adjusted.remove(ancestorID)
+                cursor = tree.parentID(of: ancestorID)
+            }
+        }
+
+        return DriveArchiveRestorePlan(
+            selection: adjusted,
+            localIDsToReplace: localIDsToReplace,
+            isEmptySelection: adjusted.isEmpty
+        )
     }
 
     func toggleExpanded(_ id: UUID) {
@@ -812,15 +994,15 @@ final class DriveArchiveExplorerState {
             section: .files,
             expanded: expandedFolders,
             filter: search,
-            conflictsOnly: conflictsOnly
+            statusFilter: statusFilter
         )
-        let nextTrashRows = conflictsOnly
+        let nextTrashRows = statusFilter != .all
             ? []
             : tree.flattenedRows(
                 section: .trash,
                 expanded: expandedFolders,
                 filter: search,
-                conflictsOnly: false
+                statusFilter: .all
             )
         filesRows = nextFilesRows
         trashRows = nextTrashRows
@@ -943,38 +1125,10 @@ enum DriveArchiveRestoreReadiness: Equatable, Sendable {
     }
 }
 
+/// Thin compatibility wrapper forwarding to `DriveArchiveWorkspaceView` so existing
+/// tests and previews continue to compile and render identically while all production
+/// entry points route inline via `BrowserSession.openArchiveSession(_:)`.
 struct DriveArchiveSheet: View {
-    private enum OperationPipeline: Equatable {
-        case exportLocal
-        case exportFinder
-        case exportCloud
-        case verify
-        case extract
-        case restore
-
-        var phases: [DriveArchive.Phase] {
-            switch self {
-            case .exportLocal: [.encrypting, .verifying]
-            case .exportFinder: [.scanning, .encrypting, .verifying]
-            case .exportCloud: [.encrypting, .verifying, .uploading]
-            case .verify: [.verifying]
-            case .extract: [.verifying, .extracting]
-            case .restore: [.verifying, .restoring]
-            }
-        }
-
-        func shortLabel(for phase: DriveArchive.Phase) -> String {
-            switch phase {
-            case .scanning: "Scan"
-            case .encrypting: "Encrypt"
-            case .verifying: "Verify"
-            case .uploading: "Upload"
-            case .restoring: "Restore"
-            case .extracting: "Extract"
-            }
-        }
-    }
-
     let source: DriveArchive.Source?
     let library: DriveLibrary
     let store: BackupStore
@@ -983,48 +1137,16 @@ struct DriveArchiveSheet: View {
     var isSelection = false
     var attachment: DriveArchive.Attachment?
     var initialURL: URL?
-    var onRestoredFiles: ((BrowserSource) -> Void)?
+    var onRestoredFiles: (@MainActor (BrowserSource) -> Void)?
 
-    @Environment(AccountStore.self) private var accountStore
+    #if DEBUG
+    private let previewSummary: DriveArchive.Summary?
+    private let previewTree: DriveArchiveTree?
+    private let previewInputURL: URL?
+    private let previewSelection: Set<UUID>
+    #endif
+
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var scratch: URL?
-    @State private var generatedCode: LabyrinthRecoveryCode?
-    @State private var creationChallenge: LabyrinthRecoveryVerificationChallenge?
-    @State private var creationFirstAnswer = ""
-    @State private var creationSecondAnswer = ""
-    @State private var creationHasRecordedCard = false
-    @State private var recoveryInputCode = LabyrinthRecoveryCode()
-    @State private var recoveryValidationMessage: String?
-    @State private var backupName = DriveArchive.Name()
-    @State private var phase: DriveArchive.Phase?
-    @State private var activePipeline: OperationPipeline?
-    @State private var copiedFilename = false
-    @State private var filenameCopyTask: Task<Void, Never>?
-    @State private var input: URL?
-    @State private var hovering = false
-    @State private var summary: DriveArchive.Summary?
-    @State private var previewSession: DriveArchive.PreviewSession?
-    @State private var explorer = DriveArchiveExplorerState()
-    @FocusState private var searchFocused: Bool
-    @FocusState private var codeFieldFocused: Bool
-    @State private var previewURL: URL?
-    @State private var previewDirectory: URL?
-    @State private var previewTask: Task<Void, Never>?
-    @State private var blockedPreviewNotice: DrivePreviewTrustPolicy.PreviewBlockedNotice?
-    @State private var blockedPreviewItem: DriveItem?
-    @State private var success: String?
-    @State private var output: URL?
-    @State private var restoredSource: BrowserSource?
-    @State private var selectedRestoreDestination: DriveArchiveRestoreDestination = .local
-    @State private var userSelectedRestoreDestination = false
-    @State private var availableTeamDrives: [TeamDrivesModel.AccountTeamDrive] = []
-    @State private var restoreReadiness: [DriveArchiveRestoreDestination: DriveArchiveRestoreReadiness] = [.local: .ready]
-    @State private var targetCatalogs: [DriveArchiveRestoreDestination: DriveCatalog] = [:]
-    @State private var destinationProbeTask: Task<Void, Never>?
-    @State private var problem: String?
-    @State private var job: UUID?
-    @State private var task: Task<Void, Never>?
 
     init(
         source: DriveArchive.Source?,
@@ -1035,7 +1157,7 @@ struct DriveArchiveSheet: View {
         isSelection: Bool = false,
         attachment: DriveArchive.Attachment? = nil,
         initialURL: URL? = nil,
-        onRestoredFiles: ((BrowserSource) -> Void)? = nil
+        onRestoredFiles: (@MainActor (BrowserSource) -> Void)? = nil
     ) {
         self.source = source
         self.library = library
@@ -1046,6 +1168,12 @@ struct DriveArchiveSheet: View {
         self.attachment = attachment
         self.initialURL = initialURL
         self.onRestoredFiles = onRestoredFiles
+        #if DEBUG
+        self.previewSummary = nil
+        self.previewTree = nil
+        self.previewInputURL = nil
+        self.previewSelection = []
+        #endif
     }
 
     #if DEBUG
@@ -1063,1814 +1191,66 @@ struct DriveArchiveSheet: View {
         self.store = store
         self.queue = queue
         self.initialURL = previewInputURL
-        _input = State(initialValue: previewInputURL)
-        _summary = State(initialValue: previewVerifiedSummary)
-        let previewExplorer = DriveArchiveExplorerState()
-        previewExplorer.load(
-            tree: previewTree,
-            initialExpanded: previewTree.expandableFolderIDs,
-            initialSelection: previewSelection,
-            initialFocusedID: previewTree.filesRoots.first?.children.first?.id ?? previewTree.filesRoots.first?.id
-        )
-        _explorer = State(initialValue: previewExplorer)
+        self.previewSummary = previewVerifiedSummary
+        self.previewTree = previewTree
+        self.previewInputURL = previewInputURL
+        self.previewSelection = previewSelection
     }
     #endif
 
-    private var creating: Bool { source != nil }
-    private var isVerifiedDriveTree: Bool { summary?.catalog != nil && success == nil }
-    private var isSelective: Bool { explorer.isSelective }
-    private var practiceCode: String? { DriveRecoveryResources.practiceCode(for: input) }
-    private var recoveryCode: String {
-        if let practiceCode { return practiceCode }
-        return recoveryInputCode.isValid ? recoveryInputCode.canonicalV2Code : ""
-    }
-    private var canExportBackup: Bool {
-        guard let challenge = creationChallenge, generatedCode != nil else { return false }
-        return creationHasRecordedCard
-            && challenge.isSatisfied(first: creationFirstAnswer, second: creationSecondAnswer)
-            && !busy
-    }
-    private var busy: Bool { task != nil || job != nil }
-
-    private var selectedRestoreReadiness: DriveArchiveRestoreReadiness {
-        if selectedRestoreDestination == .local { return .ready }
-        return restoreReadiness[selectedRestoreDestination] ?? .checking
-    }
-
-    private var restoreActionTitle: String {
-        if summary?.kind == .repository {
-            return "Restore to This Mac"
-        }
-        if isSelective {
-            return "Restore Selected to \(selectedRestoreDestination.selectiveButtonTargetName)"
-        }
-        return "Restore to \(selectedRestoreDestination.buttonTargetName)"
-    }
-
-    private var canCommitRestore: Bool {
-        if summary?.kind == .repository {
-            return !busy
-        }
-        return !busy && selectedRestoreReadiness.isReady
-    }
-
-    private var reportPhase: DriveArchive.PhaseHandler {
-        { @MainActor step in
-            phase = step
-            if let jobID = job {
-                queue.updatePhase(step.rawValue, for: jobID)
-            }
-        }
-    }
-
-    private var title: String {
-        if success != nil { return "Complete" }
-        if isSelection { return "Back Up Selection" }
-        if practiceCode != nil { return "Practice Restore" }
-        return creating ? "Create Encrypted Backup" : "Verify or Restore"
-    }
-
-    private var currentStepIndex: Int {
-        if success != nil { return 2 }
-        if creating {
-            return busy ? 1 : 0
-        } else {
-            return summary == nil ? 0 : 1
-        }
-    }
-
-    private var stepTitles: [String] {
-        if creating {
-            return ["1. Save Code", "2. Encrypt", "3. Done"]
-        }
-        return ["1. Verify", "2. Restore", "3. Done"]
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            sheetHeader
-
-            if let success {
-                completionView(message: success)
-            } else if isVerifiedDriveTree {
-                recovery
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        if let source { creation(source) } else { recovery }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 2)
-                    .padding(.vertical, 2)
-                }
-                .scrollBounceBehavior(.basedOnSize)
-            }
-
-            if let blocked = blockedPreviewNotice {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "shield.lefthalf.filled")
-                        .foregroundStyle(.secondary)
-                        .padding(.top, 2)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(blocked.title)
-                            .font(.callout.weight(.medium))
-                        Text(blocked.message)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 8)
-                    if let blockedItem = blockedPreviewItem,
-                       let catalog = summary?.catalog,
-                       !catalog.isTrashed(blockedItem) {
-                        Button("Save to Finder…") {
-                            extract(selectionOverride: [blockedItem.id])
-                        }
-                        .controlSize(.small)
-                        .disabled(busy)
-                    }
-                }
-                .padding(10)
-                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-            }
-
-            if let problem {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.callout)
-                        .foregroundStyle(DriveTheme.destructiveRed)
-                        .padding(.top, 1)
-                    Text(problem)
-                        .font(.callout)
-                        .foregroundStyle(.primary)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(DriveTheme.destructiveRed.opacity(0.09), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-                .overlay(
-                    RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                        .strokeBorder(DriveTheme.destructiveRed.opacity(0.32), lineWidth: 1)
-                )
-            }
-
-            if busy {
-                multiPhaseProgressPanel
-            }
-
-            Divider()
-            footerBar
-        }
-        .padding(22)
-        .background(DriveTheme.workspaceCanvas)
-        .frame(
-            minWidth: isVerifiedDriveTree ? 690 : 540,
-            idealWidth: isVerifiedDriveTree ? 740 : 560,
-            minHeight: isVerifiedDriveTree ? 620 : (creating ? 560 : 580),
-            idealHeight: isVerifiedDriveTree ? 680 : (creating ? 580 : 600)
-        )
-        .interactiveDismissDisabled(busy)
-        .quickLookPreview($previewURL)
-        .onChange(of: previewURL) { old, new in
-            if old != nil && new == nil {
-                cleanUpPreview()
-            }
-        }
-        .onAppear {
-            if let initialURL, !creating, input == nil { input = initialURL }
-            if creating, generatedCode == nil {
-                generateArchiveRecoveryCode()
-            }
-            if !creating && input != nil && practiceCode == nil && summary == nil {
-                codeFieldFocused = true
-            }
-        }
-        .onDisappear {
-            filenameCopyTask?.cancel()
-            filenameCopyTask = nil
-            destinationProbeTask?.cancel()
-            destinationProbeTask = nil
-            previewTask?.cancel()
-            cleanUpPreview()
-            previewSession = nil
-            task?.cancel()
-            clearCreationBuffers()
-            recoveryInputCode.clear()
-            recoveryValidationMessage = nil
-            if let scratch { try? FileManager.default.removeItem(at: scratch) }
-        }
-        .task {
-            if let attachment, input == nil {
-                do {
-                    let folder = try DriveArchive.scratchDirectory()
-                    scratch = folder
-                    input = try await queue.driveOperation(
-                        "Opening encrypted backup",
-                        accounts: accounts,
-                        kind: .blobDownload,
-                        onStart: { job = $0 },
-                        perform: { report in
-                            try await attachment.materialize(in: folder, progress: report)
-                        }
-                    )
-                    if practiceCode == nil {
-                        codeFieldFocused = true
-                    }
-                } catch { problem = DriveBrowser.describe(error) }
-                job = nil
-            }
-        }
-    }
-
-    // MARK: - Header & Stepper
-
-    private var sheetHeader: some View {
-        HStack(alignment: .center, spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10)
-                    .fill((success == nil ? Color.indigo : DriveTheme.encryptedGreen).opacity(0.14))
-                    .frame(width: 44, height: 44)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10)
-                            .strokeBorder((success == nil ? Color.indigo : DriveTheme.encryptedGreen).opacity(0.32), lineWidth: 1)
-                    )
-                Image(systemName: success == nil ? "lock.shield.fill" : "checkmark.seal.fill")
-                    .font(.title2.weight(.semibold))
-                    .foregroundStyle(success == nil ? AnyShapeStyle(DriveTheme.vaultIndigoGradient) : AnyShapeStyle(DriveTheme.encryptedGreen))
-            }
-            .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.title2.bold())
-                Text("Labyrinth · Offline verified recovery")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer(minLength: 8)
-
-            stepPillTrail
-        }
-    }
-
-    private var stepPillTrail: some View {
-        HStack(spacing: 6) {
-            ForEach(Array(stepTitles.enumerated()), id: \.offset) { index, label in
-                let isComplete = index < currentStepIndex
-                let isCurrent = index == currentStepIndex
-                HStack(spacing: 4) {
-                    if isComplete {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.caption2)
-                            .foregroundStyle(DriveTheme.encryptedGreen)
-                    }
-                    Text(label)
-                        .font(.caption2.weight(isCurrent ? .semibold : .regular))
-                        .foregroundStyle(
-                            isCurrent ? Color.primary : (isComplete ? DriveTheme.encryptedGreen : Color.secondary)
-                        )
-                        .lineLimit(1)
-                }
-                .fixedSize()
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(
-                    isCurrent ? DriveTheme.selectionFill : DriveTheme.subtleSurfaceFill,
-                    in: Capsule()
-                )
-                .overlay(
-                    Capsule()
-                        .strokeBorder(isCurrent ? DriveTheme.systemAccent.opacity(0.45) : DriveTheme.hairlineDivider, lineWidth: 1)
-                )
-            }
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("Step \(currentStepIndex + 1) of \(stepTitles.count): \(stepTitles[currentStepIndex])")
-    }
-
-    // MARK: - Multi-Phase Progress Panel
-
-    private var multiPhaseProgressPanel: some View {
-        let record = job.flatMap { queue.job(id: $0) }
-        let phaseTitle: String = {
-            if phase == .restoring && summary?.kind == .drive {
-                return "Restoring to \(selectedRestoreDestination.shortName)"
-            }
-            return phase?.rawValue ?? record?.title ?? "Working…"
-        }()
-        let total = record?.totalBytes ?? 0
-        let completed = record?.bytesCompleted ?? 0
-
-        return VStack(alignment: .leading, spacing: 8) {
-            if let pipeline = activePipeline, pipeline.phases.count > 1 {
-                let currentIdx = phase.flatMap { pipeline.phases.firstIndex(of: $0) } ?? 0
-                HStack(spacing: 12) {
-                    ForEach(Array(pipeline.phases.enumerated()), id: \.offset) { idx, step in
-                        let done = idx < currentIdx
-                        let active = idx == currentIdx
-                        HStack(spacing: 5) {
-                            if done {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .font(.caption2)
-                                    .foregroundStyle(DriveTheme.encryptedGreen)
-                            } else if active {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .scaleEffect(0.75)
-                                    .frame(width: 11, height: 11)
-                            } else {
-                                Circle()
-                                    .strokeBorder(Color.secondary.opacity(0.4), lineWidth: 1)
-                                    .frame(width: 9, height: 9)
-                            }
-                            Text(pipeline.shortLabel(for: step))
-                                .font(.caption.weight(active ? .semibold : .regular))
-                                .foregroundStyle(active ? .primary : (done ? DriveTheme.encryptedGreen : .secondary))
-                        }
-                        if idx < pipeline.phases.count - 1 {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 8, weight: .semibold))
-                                .foregroundStyle(.tertiary)
-                        }
-                    }
-                    Spacer()
-                }
-            }
-
-            HStack(spacing: 10) {
-                Text(phaseTitle)
-                    .font(.callout.weight(.medium))
-                    .lineLimit(1)
-                Spacer()
-                if total > 0 {
-                    let fraction = min(1.0, max(0.0, Double(completed) / Double(total)))
-                    Text("\(ByteCountFormatter.string(fromByteCount: completed, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file))")
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                    Text(fraction, format: .percent.precision(.fractionLength(0)))
-                        .font(.system(.caption, design: .monospaced).weight(.medium))
-                        .foregroundStyle(DriveTheme.systemAccent)
-                        .monospacedDigit()
-                        .frame(width: 36, alignment: .trailing)
-                }
-            }
-
-            if total > 0 {
-                ProgressView(value: min(Double(completed), Double(total)), total: Double(total))
-                    .progressViewStyle(.linear)
-                    .tint(DriveTheme.systemAccent)
-            } else {
-                ProgressView()
-                    .progressViewStyle(.linear)
-                    .tint(DriveTheme.systemAccent)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-        .overlay(
-            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
-        )
-    }
-
-    // MARK: - Footer
-
-    private var footerBar: some View {
-        let selectionSummary: DriveArchiveTree.SelectionSummary? = {
-            guard isVerifiedDriveTree, let catalog = summary?.catalog, let tree = explorer.archiveTree else { return nil }
-            return tree.selectionSummary(for: explorer.selection, in: catalog)
-        }()
-
-        return HStack(spacing: 10) {
-            if let sel = selectionSummary {
-                let bytesText = ByteCountFormatter.string(fromByteCount: sel.totalBytes, countStyle: .file)
-                VStack(alignment: .leading, spacing: 2) {
-                    if sel.isFullArchive {
-                        Text("All \(sel.effectiveItemCount) \(sel.effectiveItemCount == 1 ? "item" : "items") · \(bytesText)")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .monospacedDigit()
-                    } else {
-                        Text("\(sel.effectiveItemCount) selected (\(sel.fileCount) \(sel.fileCount == 1 ? "file" : "files"), \(sel.folderCount) \(sel.folderCount == 1 ? "folder" : "folders")) · \(bytesText)")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .monospacedDigit()
-                    }
-                    if !sel.canExtractToFinder && sel.trashedCount > 0 {
-                        Text("Deselect Trash items to enable Save to Finder, or use \(restoreActionTitle).")
-                            .font(.caption2)
-                            .foregroundStyle(DriveTheme.conflictAmber)
-                    }
-                }
-            }
-
-            Spacer()
-
-            if success != nil {
-                if let restoredSource, let onRestoredFiles {
-                    Button("View Files") { dismiss(); onRestoredFiles(restoredSource) }
-                        .buttonStyle(.bordered)
-                }
-                Button("Done") { dismiss() }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-            } else {
-                Button(busy ? "Cancel Operation" : "Cancel") {
-                    if busy {
-                        task?.cancel()
-                        if let job { queue.cancel(jobID: job) }
-                    } else { dismiss() }
-                }
-                .keyboardShortcut(.cancelAction)
-
-                if let source {
-                    Menu("Other Locations") {
-                        Button("Save to Custom Folder…", systemImage: "folder") {
-                            export(source, local: false)
-                        }
-                        if accounts.isEmpty && !accountStore.accounts.isEmpty {
-                            Divider()
-                            Section("My Drive") {
-                                ForEach(accountStore.accounts) { account in
-                                    Button(account.handle) { exportToDrive(source, account: account) }
-                                }
-                            }
-                        }
-                    }
-                    .fixedSize()
-                    .disabled(!canExportBackup)
-
-                    Button(library.isSample ? "Save to Temporary Library" : "Save to Backups on This Mac") {
-                        export(source, local: true)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(!canExportBackup)
-                } else if let summary {
-                    if let catalog = summary.catalog {
-                        let extractEnabled = !busy && canExtract(catalog)
-                        Button("Save to Finder…") { extract() }
-                            .buttonStyle(.bordered)
-                            .disabled(!extractEnabled)
-                            .help(
-                                extractEnabled
-                                    ? "Extract current active files directly to a Finder folder (skips Trash and version history)"
-                                    : "Save to Finder extracts active files only — deselect Trash items to enable"
-                            )
-                    }
-                    Button(restoreActionTitle) { restore() }
-                        .buttonStyle(.borderedProminent)
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(!canCommitRestore)
-                        .help(
-                            summary.kind == .repository
-                                ? "Restore verified repository package into Backups on this Mac"
-                                : "Import files, version history, and Trash into \(selectedRestoreDestination.shortName) without overwriting existing items"
-                        )
-                } else {
-                    Button("Verify Backup") { verify() }
-                        .buttonStyle(.borderedProminent)
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(input == nil || recoveryCode.isEmpty || busy)
-                }
-            }
-        }
-    }
-
-    // MARK: - Step 3: Completion
-
-    private func completionView(message: String) -> some View {
-        VStack(spacing: 16) {
-            Spacer(minLength: 8)
-            Image(systemName: "checkmark.seal.fill")
-                .font(.system(size: 52))
-                .foregroundStyle(DriveTheme.encryptedGreen)
-                .accessibilityHidden(true)
-
-            Text(message)
-                .font(.body)
-                .textSelection(.enabled)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 420)
-
-            if let output {
-                VStack(spacing: 10) {
-                    Text(output.lastPathComponent)
-                        .font(.system(.callout, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control))
-
-                    Button("Reveal in Finder", systemImage: "folder") {
-                        NSWorkspace.shared.activateFileViewerSelecting([output])
-                    }
-                    .buttonStyle(.bordered)
-                }
-            }
-            Spacer(minLength: 8)
-        }
-        .frame(maxWidth: .infinity)
-    }
-
-    // MARK: - Step 1 (Creation Ceremony)
-
-    @ViewBuilder private func creation(_ source: DriveArchive.Source) -> some View {
-        switch source {
-        case .drive(let catalog, _):
-            let count = catalog.items.count
-            let quantity = "\(count) \(count == 1 ? "item" : "items")"
-            let bytes = ByteCountFormatter.string(fromByteCount: catalog.byteCount, countStyle: .file)
-            if isSelection {
-                Text("Encrypt \(quantity) (\(bytes)) in your selection, including previous versions and folder contents. Trash and unselected items are excluded.")
-                    .font(.callout)
-                    .monospacedDigit()
-            } else {
-                Text("Include \(quantity) (\(bytes)) with file contents, previous versions, and Trash. Existing files stay unchanged.")
-                    .font(.callout)
-                    .monospacedDigit()
-            }
-        case .finder(let urls):
-            let label = urls.count == 1 ? "“\(urls[0].lastPathComponent)”" : "\(urls.count) selected items"
-            Text("Encrypt \(label) directly from Finder, including hidden files inside folders. Originals stay in place and no copy is added to On My Mac.")
-                .font(.callout)
-                .lineLimit(5)
-                .truncationMode(.middle)
-        case .repository:
-            Text("Create an encrypted .atdlock copy of these repository records. The original local package remains unencrypted and referenced blobs are not downloaded.")
-                .font(.callout)
-        }
-        HStack(spacing: 10) {
-            Text("Filename")
-                .font(.callout.weight(.medium))
-                .foregroundStyle(.secondary)
-            Text(backupName.filename)
-                .font(.system(.callout, design: .monospaced))
-                .textSelection(.enabled)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            Spacer(minLength: 4)
-            Button {
-                copyFilename()
-            } label: {
-                Label(copiedFilename ? "Copied" : "Copy Name", systemImage: copiedFilename ? "checkmark" : "doc.on.doc")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(copiedFilename ? DriveTheme.encryptedGreen : DriveTheme.systemAccent)
-            }
-            .buttonStyle(.borderless)
-            .help("Copy the archive filename to pair with the recovery code in your password manager")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-        .overlay(
-            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
-        )
-
-        if let generatedCode, let creationChallenge {
-            LabyrinthRecoveryCardView(
-                code: generatedCode,
-                challenge: creationChallenge,
-                archiveFilename: backupName.filename,
-                firstAnswer: $creationFirstAnswer,
-                secondAnswer: $creationSecondAnswer,
-                hasRecordedCard: $creationHasRecordedCard,
-                disabled: busy
-            )
-        }
-
-        Text("Drive clears copied recovery codes from the clipboard after \(DriveCodeCopyFeedback.lifetime) seconds. Keep the recovery card separate from this file — Drive cannot replace a lost code.")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
-    // MARK: - Step 1 & 2 (Verify & Selective Restore)
-
-    private var recovery: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if summary == nil {
-                VStack(alignment: .center, spacing: 10) {
-                    Image(systemName: attachment == nil ? (input == nil ? "doc.badge.arrow.up" : "lock.doc.fill") : "lock.doc.fill")
-                        .font(.system(size: 36))
-                        .foregroundStyle(DriveTheme.vaultIndigoGradient)
-                    if let attachment {
-                        Text(attachment.name)
-                            .font(.body.weight(.medium))
-                            .lineLimit(2)
-                            .truncationMode(.middle)
-                    } else {
-                        Text(input?.lastPathComponent ?? "Drop an .atdlock backup here")
-                            .font(.body.weight(input == nil ? .regular : .medium))
-                            .lineLimit(2)
-                            .truncationMode(.middle)
-                        Button(input == nil ? "Choose Backup…" : "Choose Different Backup…", systemImage: "folder") {
-                            chooseBackup()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-                .frame(maxWidth: .infinity)
-                .frame(height: 146)
-                .background(hovering ? Color.indigo.opacity(0.14) : DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.tile))
-                .overlay {
-                    RoundedRectangle(cornerRadius: DriveTheme.Radius.tile)
-                        .strokeBorder(
-                            hovering ? Color.indigo : Color.indigo.opacity(0.36),
-                            style: StrokeStyle(lineWidth: hovering ? 2 : 1, dash: [6])
-                        )
-                }
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: hovering)
-                .dropDestination(for: URL.self) { urls, _ in
-                    guard !busy, attachment == nil, urls.count == 1, let url = urls.first, DriveArchive.OpenFile(url) != nil else {
-                        return false
-                    }
-                    input = url
-                    recoveryInputCode.clear()
-                    recoveryValidationMessage = nil
-                    problem = nil
-                    clearVerification()
-                    if DriveRecoveryResources.practiceCode(for: url) == nil {
-                        codeFieldFocused = true
-                    }
-                    return true
-                } isTargeted: { hovering = $0 && attachment == nil }
-                if practiceCode == nil {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("Recovery Code")
-                                .font(.headline)
-                            Spacer()
-                            Button("Import Recovery File…", systemImage: "doc.text") {
-                                importRecoveryCardForArchive()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-
-                        LabyrinthRecoveryCodeField(
-                            code: $recoveryInputCode,
-                            validationMessage: $recoveryValidationMessage,
-                            disabled: busy,
-                            autoFocus: input != nil,
-                            onSubmitComplete: {
-                                if input != nil && !recoveryCode.isEmpty && !busy {
-                                    verify()
-                                }
-                            }
-                        )
-                        .onChange(of: recoveryInputCode) { _, _ in
-                            clearVerification()
-                            problem = nil
-                        }
-                    }
-                }
-            } else {
-                verifiedArchiveHeader
-            }
-
-            if let summary {
-                verifiedStatusStrip(summary: summary)
-
-                if let catalog = summary.catalog, let tree = explorer.archiveTree {
-                    archiveTreeExplorer(catalog: catalog, tree: tree)
-                    restoreDestinationBar
-                    destinationExplanationBar
-                } else {
-                    HStack(spacing: 10) {
-                        Image(systemName: "archivebox")
-                            .foregroundStyle(.secondary)
-                        Text("Restoring will create a verified unencrypted repository package under Backups on this Mac.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-                }
-            } else if practiceCode != nil {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label("Built-in Practice Drill · Public Code Pre-filled", systemImage: "checkmark.shield.fill")
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(DriveTheme.systemAccent)
-                    Text("This synthetic eight-item sample checks verification without modifying your personal library. Try Save to Finder to extract four current files in two folders, or Restore to This Mac to inspect version history and Trash items.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(DriveTheme.selectionFill.opacity(0.65), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-                .overlay(
-                    RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                        .strokeBorder(DriveTheme.systemAccent.opacity(0.32), lineWidth: 1)
+        Group {
+            #if DEBUG
+            if let previewSummary, let previewTree, let previewInputURL {
+                DriveArchiveWorkspaceView(
+                    previewVerifiedSummary: previewSummary,
+                    previewTree: previewTree,
+                    previewInputURL: previewInputURL,
+                    previewSelection: previewSelection,
+                    library: library,
+                    store: store,
+                    queue: queue
                 )
             } else {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Enter the recovery code you saved when creating this backup. Drive cryptographically checks every block before you choose what to restore.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Label("Verification runs locally on this Mac. No sign-in is required.", systemImage: "checkmark.shield")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                liveWorkspace
             }
+            #else
+            liveWorkspace
+            #endif
         }
-        .disabled(busy)
+        .frame(minWidth: 680, idealWidth: 960, minHeight: 520, idealHeight: 680)
     }
 
-    private var verifiedArchiveHeader: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "lock.doc.fill")
-                .foregroundStyle(DriveTheme.vaultIndigoGradient)
-            Text(attachment?.name ?? input?.lastPathComponent ?? "Verified .atdlock archive")
-                .font(.body.weight(.medium))
-                .lineLimit(1)
-                .truncationMode(.middle)
-            Spacer()
-            if attachment == nil {
-                Button("Choose Another…", systemImage: "folder") { chooseBackup() }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-        .overlay(
-            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
-        )
-    }
-
-    private func verifiedStatusStrip(summary: DriveArchive.Summary) -> some View {
-        let unit = summary.kind == .drive ? "item" : "record"
-        return HStack(spacing: 10) {
-            Label(
-                "Verified · \(summary.count) \(unit)\(summary.count == 1 ? "" : "s") · \(ByteCountFormatter.string(fromByteCount: summary.bytes, countStyle: .file))",
-                systemImage: "checkmark.circle.fill"
-            )
-            .font(.callout.weight(.medium))
-            .foregroundStyle(DriveTheme.encryptedGreen)
-            .monospacedDigit()
-
-            if let tree = explorer.archiveTree, tree.conflictCount > 0 {
-                Button {
-                    explorer.conflictsOnly.toggle()
-                } label: {
-                    Label(
-                        "\(tree.conflictCount) \(tree.conflictCount == 1 ? "collision" : "collisions") with \(selectedRestoreDestination.shortName)",
-                        systemImage: "exclamationmark.triangle.fill"
-                    )
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(DriveTheme.conflictAmber)
-                    .monospacedDigit()
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(
-                        explorer.conflictsOnly ? DriveTheme.conflictAmber.opacity(0.22) : DriveTheme.conflictAmber.opacity(0.10),
-                        in: Capsule()
-                    )
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(explorer.conflictsOnly ? DriveTheme.conflictAmber : DriveTheme.conflictAmber.opacity(0.35), lineWidth: 1)
-                    )
-                }
-                .buttonStyle(.plain)
-                .help(explorer.conflictsOnly ? "Show all archived items" : "Filter to items that differ from \(selectedRestoreDestination.shortName)")
-            }
-
-            Spacer()
-        }
-    }
-
-    private var restoreDestinationBar: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                Text("Restore to:")
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.secondary)
-
-                Menu {
-                    Button {
-                        selectRestoreDestination(.local)
-                    } label: {
-                        Label("On My Mac (Local Drive)", systemImage: "internaldrive")
-                    }
-
-                    if !accountStore.accounts.isEmpty {
-                        Divider()
-                        Section("Cloud Drives") {
-                            ForEach(accountStore.accounts) { account in
-                                let dest = DriveArchiveRestoreDestination.cloudDrive(
-                                    accountDID: account.id,
-                                    handle: account.handle
-                                )
-                                let status = restoreReadiness[dest] ?? .checking
-                                Button {
-                                    selectRestoreDestination(dest)
-                                } label: {
-                                    Label(
-                                        "\(dest.shortName) (\(status.statusSuffix))",
-                                        systemImage: status == .locked ? "lock.fill" : "icloud"
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    if !availableTeamDrives.isEmpty {
-                        Divider()
-                        Section("Team Shared Drives") {
-                            ForEach(availableTeamDrives) { entry in
-                                let dest = DriveArchiveRestoreDestination.teamDrive(
-                                    accountDID: entry.accountDID,
-                                    accountHandle: entry.accountHandle,
-                                    metadata: entry.drive.metadata
-                                )
-                                let status = restoreReadiness[dest] ?? (entry.drive.canWrite ? .checking : .readOnly)
-                                Button {
-                                    selectRestoreDestination(dest)
-                                } label: {
-                                    Label(
-                                        teamDriveDestinationLabel(entry, status: status),
-                                        systemImage: status == .locked ? "lock.fill" : "folder.badge.person.crop"
-                                    )
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: selectedRestoreDestinationIcon)
-                            .font(.caption)
-                            .foregroundStyle(selectedRestoreDestinationIconColor)
-                        Text(selectedRestoreDestinationLabel)
-                            .font(.callout.weight(.medium))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                }
-                .menuStyle(.button)
-                .buttonStyle(.bordered)
-                .fixedSize(horizontal: false, vertical: true)
-                .help("Choose whether to restore this archive to On My Mac, an unlocked My Drive, or a writable Team Shared Drive")
-
-                Spacer(minLength: 4)
-            }
-
-            if let blockingMessage = selectedRestoreReadiness.blockingMessage {
-                HStack(spacing: 6) {
-                    Image(systemName: selectedRestoreReadiness == .checking ? "hourglass" : "lock.fill")
-                        .font(.caption)
-                        .foregroundStyle(selectedRestoreReadiness == .checking ? Color.secondary : DriveTheme.conflictAmber)
-                    Text(blockingMessage)
-                        .font(.caption)
-                        .foregroundStyle(selectedRestoreReadiness == .checking ? Color.secondary : DriveTheme.conflictAmber)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-        .overlay(
-            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                .strokeBorder(
-                    selectedRestoreReadiness.isReady || selectedRestoreReadiness == .checking
-                        ? DriveTheme.hairlineDivider
-                        : DriveTheme.conflictAmber.opacity(0.45),
-                    lineWidth: 1
-                )
-        )
-    }
-
-    private var selectedRestoreDestinationLabel: String {
-        if !selectedRestoreDestination.isCloud {
-            return selectedRestoreDestination.shortName
-        }
-        return "\(selectedRestoreDestination.shortName) (\(selectedRestoreReadiness.statusSuffix))"
-    }
-
-    private var selectedRestoreDestinationIcon: String {
-        if !selectedRestoreDestination.isCloud {
-            return "internaldrive"
-        }
-        switch selectedRestoreReadiness {
-        case .ready: return "lock.open"
-        case .checking: return selectedRestoreDestination.symbolName
-        case .locked: return "lock.fill"
-        case .readOnly: return "eye"
-        case .unavailable: return "exclamationmark.triangle.fill"
-        }
-    }
-
-    private var selectedRestoreDestinationIconColor: Color {
-        if !selectedRestoreDestination.isCloud {
-            return .secondary
-        }
-        switch selectedRestoreReadiness {
-        case .ready: return .indigo
-        case .checking: return .secondary
-        case .locked, .readOnly, .unavailable: return DriveTheme.conflictAmber
-        }
-    }
-
-    private func teamDriveDestinationLabel(
-        _ entry: TeamDrivesModel.AccountTeamDrive,
-        status: DriveArchiveRestoreReadiness
-    ) -> String {
-        let base: String
-        if accountStore.accounts.count > 1 {
-            let handle = entry.accountHandle.isEmpty ? entry.accountDID : "@\(entry.accountHandle)"
-            base = "\(entry.drive.metadata.displayTitle) — \(handle)"
-        } else {
-            base = entry.drive.metadata.displayTitle
-        }
-        return "\(base) (\(status.statusSuffix))"
-    }
-
-    private func selectRestoreDestination(_ destination: DriveArchiveRestoreDestination) {
-        userSelectedRestoreDestination = true
-        selectedRestoreDestination = destination
-        problem = nil
-        if let catalog = summary?.catalog {
-            rebuildExplorerTree(archive: catalog, target: targetCatalogs[destination])
-        }
-    }
-
-    private func rebuildExplorerTree(archive: DriveCatalog, target: DriveCatalog?) {
-        let currentSelection = explorer.selection
-        let currentExpanded = explorer.expandedFolders
-        let currentFocused = explorer.focusedItemID
-        let currentSearch = explorer.search
-        let currentConflictsOnly = explorer.conflictsOnly
-        Task {
-            let tree = await Task.detached(priority: .userInitiated) {
-                DriveArchiveTree.build(archive: archive, local: target)
-            }.value
-            guard !Task.isCancelled else { return }
-            explorer.load(
-                tree: tree,
-                initialExpanded: currentExpanded,
-                initialSelection: currentSelection,
-                initialFocusedID: currentFocused
-            )
-            explorer.search = currentSearch
-            explorer.conflictsOnly = currentConflictsOnly
-        }
-    }
-
-    private var destinationExplanationBar: some View {
-        HStack(spacing: 12) {
-            Label(
-                "\(restoreActionTitle): imports files, versions & Trash (never overwrites)",
-                systemImage: selectedRestoreDestination.symbolName
-            )
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            Spacer(minLength: 4)
-            Label("Save to Finder: extracts current files only", systemImage: "folder")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control))
-    }
-
-    private func archiveTreeExplorer(catalog: DriveCatalog, tree: DriveArchiveTree) -> some View {
-        @Bindable var bindableExplorer = explorer
-        let filesRows = explorer.filesRows
-        let trashRows = explorer.trashRows
-        let allVisibleRows = explorer.allVisibleRows
-        let hasMatches = explorer.hasMatches
-
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
-                        .font(.caption)
-                        .accessibilityHidden(true)
-                    TextField("Filter files and folders…", text: $bindableExplorer.search)
-                        .textFieldStyle(.plain)
-                        .focused($searchFocused)
-                        .onExitCommand {
-                            explorer.search = ""
-                            searchFocused = false
-                        }
-                    if !explorer.search.isEmpty {
-                        Button("Clear Search", systemImage: "xmark.circle.fill") {
-                            explorer.search = ""
-                        }
-                        .labelStyle(.iconOnly)
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(DriveTheme.elevatedControlFill, in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(searchFocused ? DriveTheme.systemAccent : .clear, lineWidth: 2)
-                )
-
-                if !tree.expandableFolderIDs.isEmpty {
-                    let allExpanded = tree.expandableFolderIDs.isSubset(of: explorer.expandedFolders)
-                    Button(allExpanded ? "Collapse" : "Expand") {
-                        explorer.setExpanded(allExpanded ? [] : tree.expandableFolderIDs)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help(allExpanded ? "Collapse all folders" : "Expand all folders")
-                }
-
-                Button(explorer.selection.isEmpty ? "Select All" : "Clear Selection") {
-                    if explorer.selection.isEmpty {
-                        explorer.selectAll()
-                    } else {
-                        explorer.clearSelection()
-                    }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                if let focusedID = explorer.focusedItemID,
-                   let focused = catalog.items[focusedID],
-                   !focused.isFolder,
-                   focused.current != nil {
-                    Button {
-                        previewFile(focused)
-                    } label: {
-                        if explorer.loadingPreviewID == focused.id {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Label("Quick Look", systemImage: "eye")
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(explorer.loadingPreviewID != nil)
-                    .help("Quick Look selected file (Space)")
-                }
-            }
-
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    if !filesRows.isEmpty {
-                        treeSectionHeader("Files", count: filesRows.count, symbol: "folder")
-                        ForEach(filesRows) { row in
-                            archiveTreeRow(row)
-                            Divider().opacity(0.55)
-                        }
-                    }
-                    if !trashRows.isEmpty {
-                        treeSectionHeader("Trash", count: trashRows.count, symbol: "trash")
-                        ForEach(trashRows) { row in
-                            archiveTreeRow(row)
-                            Divider().opacity(0.55)
-                        }
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-            .overlay {
-                RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                    .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-            .overlay {
-                if !hasMatches {
-                    VStack(spacing: 8) {
-                        Text(explorer.conflictsOnly ? "No matching collisions." : (explorer.search.isEmpty ? "This archive is empty." : "No matching files or folders."))
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                        if explorer.conflictsOnly || !explorer.search.isEmpty {
-                            Button("Reset Filters") {
-                                explorer.resetFilters()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    }
-                }
-            }
-            .focusable()
-            .onKeyPress(.upArrow) {
-                moveFocus(in: allVisibleRows, delta: -1)
-            }
-            .onKeyPress(.downArrow) {
-                moveFocus(in: allVisibleRows, delta: 1)
-            }
-            .onKeyPress(.space) {
-                guard !searchFocused,
-                      let focusedID = explorer.focusedItemID,
-                      let item = catalog.items[focusedID],
-                      !item.isFolder,
-                      item.current != nil else {
-                    return .ignored
-                }
-                previewFile(item)
-                return .handled
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private func moveFocus(in rows: [DriveArchiveTreeRow], delta: Int) -> KeyPress.Result {
-        guard !searchFocused, !rows.isEmpty else { return .ignored }
-        if let currentID = explorer.focusedItemID,
-           let idx = rows.firstIndex(where: { $0.id == currentID }) {
-            let next = max(0, min(rows.count - 1, idx + delta))
-            explorer.focusedItemID = rows[next].id
-        } else {
-            explorer.focusedItemID = delta > 0 ? rows.first?.id : rows.last?.id
-        }
-        return .handled
-    }
-
-    private func treeSectionHeader(_ title: String, count: Int, symbol: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: symbol)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-            Spacer()
-            Text("\(count)")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-                .monospacedDigit()
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(.quaternary.opacity(0.45))
-    }
-
-    private func archiveTreeRow(_ row: DriveArchiveTreeRow) -> some View {
-        let node = row.node
-        let item = node.item
-        return DriveArchiveTreeRowView(
-            row: row,
-            selectionState: explorer.selectionState(for: node.id),
-            isFocused: explorer.focusedItemID == node.id,
-            isLoadingPreview: explorer.loadingPreviewID == node.id,
-            isAnyPreviewLoading: explorer.loadingPreviewID != nil,
-            onToggleSelection: {
-                explorer.toggleSelection(of: node.id)
-            },
-            onToggleExpanded: {
-                explorer.toggleExpanded(node.id)
-            },
-            onFocus: {
-                explorer.focusedItemID = node.id
-            },
-            onPreview: {
-                explorer.focusedItemID = node.id
-                previewFile(item)
-            }
-        )
-    }
-
-    // MARK: - Actions
-
-    private func previewFile(_ item: DriveItem) {
-        guard !item.isFolder, item.current != nil, let input, let summary, explorer.loadingPreviewID == nil else { return }
-        problem = nil
-        blockedPreviewNotice = nil
-        blockedPreviewItem = nil
-        if !DrivePreviewTrustPolicy.isSafePreviewFileName(item.name, contentType: item.contentType) {
-            cleanUpPreview()
-            blockedPreviewItem = item
-            blockedPreviewNotice = DrivePreviewTrustPolicy.blockedNotice(
-                for: item.name,
-                contentType: item.contentType,
-                origin: .archive
-            )
-            return
-        }
-        let secret = recoveryCode
-        let activeSession = previewSession
-        explorer.loadingPreviewID = item.id
-        previewTask?.cancel()
-        previewTask = Task {
-            defer { explorer.loadingPreviewID = nil }
-            do {
-                cleanUpPreview()
-                let prepared = try await DriveArchive.extractPreviewFile(
-                    input,
-                    code: secret,
-                    verified: summary,
-                    itemID: item.id,
-                    previewSession: activeSession
-                )
-                try Task.checkCancellation()
-                previewDirectory = prepared.directory
-                previewURL = prepared.file
-            } catch is CancellationError {
-                cleanUpPreview()
-            } catch DriveError.previewFormatNotAllowed {
-                cleanUpPreview()
-                blockedPreviewItem = item
-                blockedPreviewNotice = DrivePreviewTrustPolicy.blockedNotice(
-                    for: item.name,
-                    contentType: item.contentType,
-                    origin: .archive
-                )
-            } catch {
-                cleanUpPreview()
-                problem = DriveBrowser.describe(error)
-            }
-        }
-    }
-
-    private func cleanUpPreview() {
-        previewURL = nil
-        if let dir = previewDirectory {
-            try? FileManager.default.removeItem(at: dir)
-            previewDirectory = nil
-        }
-    }
-
-    private func chooseBackup() {
-        if let chosen = DrivePanels.archive() {
-            input = chosen
-            recoveryInputCode.clear()
-            recoveryValidationMessage = nil
-            problem = nil
-            clearVerification()
-            if DriveRecoveryResources.practiceCode(for: chosen) == nil {
-                codeFieldFocused = true
-            }
-        }
-    }
-
-    private func generateArchiveRecoveryCode() {
-        do {
-            let raw = try LabyrinthFrames.generateCode()
-            guard let parsed = LabyrinthRecoveryCode.parse(raw),
-                  let challenge = LabyrinthRecoveryVerificationChallenge(code: parsed)
-            else {
-                problem = DriveBrowser.describe(DriveError.invalidCode)
-                return
-            }
-            generatedCode = parsed
-            creationChallenge = challenge
-            creationFirstAnswer = ""
-            creationSecondAnswer = ""
-            creationHasRecordedCard = false
-        } catch {
-            problem = DriveBrowser.describe(error)
-        }
-    }
-
-    private func clearCreationBuffers() {
-        generatedCode = nil
-        creationChallenge = nil
-        creationFirstAnswer = ""
-        creationSecondAnswer = ""
-        creationHasRecordedCard = false
-    }
-
-    private func importRecoveryCardForArchive() {
-        guard let result = LabyrinthRecoveryFileImporter.importRecoveryCard() else { return }
-        switch result {
-        case .success(let card):
-            recoveryInputCode = card.code
-            recoveryValidationMessage = card.mismatch(with: .backup)
-            problem = nil
-            clearVerification()
-        case .failure(let error):
-            recoveryValidationMessage = error.message
-        }
-    }
-
-    private func clearVerification() {
-        destinationProbeTask?.cancel()
-        destinationProbeTask = nil
-        previewTask?.cancel()
-        cleanUpPreview()
-        previewSession = nil
-        blockedPreviewNotice = nil
-        blockedPreviewItem = nil
-        summary = nil
-        selectedRestoreDestination = .local
-        userSelectedRestoreDestination = false
-        availableTeamDrives = []
-        restoreReadiness = [.local: .ready]
-        targetCatalogs = [:]
-        explorer.reset()
-    }
-
-    private func copyFilename() {
-        PasteboardHelper.copyString(backupName.filename)
-        copiedFilename = true
-        filenameCopyTask?.cancel()
-        filenameCopyTask = Task {
-            try? await Task.sleep(for: .seconds(1.8))
-            guard !Task.isCancelled else { return }
-            copiedFilename = false
-        }
-    }
-
-    private func run(pipeline: OperationPipeline, _ action: @escaping @MainActor () async throws -> Void) {
-        guard !busy else { return }
-        problem = nil
-        activePipeline = pipeline
-        task = Task {
-            defer {
-                task = nil
-                job = nil
-                phase = nil
-                activePipeline = nil
-            }
-            do { try await action() }
-            catch is CancellationError { problem = "Cancelled. You can try again." }
-            catch { problem = DriveBrowser.describe(error) }
-        }
-    }
-
-    private func export(_ source: DriveArchive.Source, local: Bool = false) {
-        guard let generatedCode else { return }
-        let chosen = local ? nil : DrivePanels.directory("Save Encrypted Backup")
-        guard local || chosen != nil else { return }
-        let secret = generatedCode.canonicalV2Code, shelf = library.backups, name = backupName, step = reportPhase
-        let pipeline: OperationPipeline = {
-            if case .finder = source { return .exportFinder }
-            return .exportLocal
-        }()
-        run(pipeline: pipeline) {
-            let url = try await queue.driveOperation(
-                "Creating and verifying backup",
+    private var liveWorkspace: some View {
+        DriveArchiveWorkspaceView(
+            archiveSession: ActiveArchiveSession(
+                source: source,
                 accounts: accounts,
-                kind: .backupExport,
-                recordDestination: true,
-                onStart: { job = $0 },
-                perform: { report in
-                    let directory: URL
-                    if let chosen { directory = chosen }
-                    else { directory = try await shelf.directory() }
-                    let exported = try await DriveArchive.exportVerified(
-                        source,
-                        code: secret,
-                        to: directory,
-                        name: name,
-                        phase: step,
-                        progress: report
-                    )
-                    if local {
-                        try? await shelf.recordVerification(for: exported.url, summary: exported.summary)
-                    }
-                    return exported.url
-                }
-            )
-            clearCreationBuffers()
-            output = url
-            library.backupsChanged()
-            let reminder = local
-                ? "Copy it to another device to protect against loss of this Mac."
-                : "Keep the recovery card separate from this file."
-            success = "Saved and verified \(url.lastPathComponent). \(reminder)"
-        }
+                isSelection: isSelection,
+                attachment: attachment,
+                initialURL: initialURL,
+                originLabel: "Backups",
+                onRestoredFiles: onRestoredFiles
+            ),
+            library: library,
+            store: store,
+            queue: queue,
+            onClose: { dismiss() }
+        )
     }
 
-    private func exportToDrive(_ source: DriveArchive.Source, account: AccountStore.Account) {
-        guard let generatedCode else { return }
-        let library = library, secret = generatedCode.canonicalV2Code, planned = backupName, step = reportPhase
-        run(pipeline: .exportCloud) {
-            let name = try await queue.driveOperation(
-                "Saving encrypted backup to My Drive",
-                accounts: [account.id],
-                kind: .backupExport,
-                onStart: { job = $0 },
-                perform: { report in
-                    let target = try await library.cloudDrive(for: account)
-                    return try await DriveArchive.exportToDrive(source, code: secret, target: target, name: planned, phase: step, progress: report)
-                }
-            )
-            clearCreationBuffers()
-            library.changed(account.id)
-            success = "Saved and verified \(name) in My Drive for \(account.handle). Open it with your recovery code to restore."
-        }
-    }
-
-    private func verify() {
-        guard let input else { return }
-        let secret = recoveryCode, service = store.service, disk = library.disk, shelf = library.backups
-        run(pipeline: .verify) {
-            phase = .verifying
-            let inspected = try await queue.driveOperation(
-                "Verifying backup",
-                accounts: accounts,
-                kind: .backupExport,
-                onStart: {
-                    job = $0
-                    queue.updatePhase(DriveArchive.Phase.verifying.rawValue, for: $0)
-                },
-                perform: { report in
-                    try await DriveArchive.inspectWithSession(input, code: secret, service: service, progress: report)
-                }
-            )
-            let verified = inspected.summary
-            try? await shelf.recordVerification(for: input, summary: verified)
-            library.backupsChanged()
-            let tree: DriveArchiveTree?
-            let localCatalog: DriveCatalog?
-            if let catalog = verified.catalog {
-                localCatalog = try? await disk.load()
-                tree = await Task.detached(priority: .userInitiated) {
-                    DriveArchiveTree.build(archive: catalog, local: localCatalog)
-                }.value
-            } else {
-                localCatalog = nil
-                tree = nil
-            }
-            try Task.checkCancellation()
-            summary = verified
-            previewSession = inspected.previewSession
-            selectedRestoreDestination = .local
-            userSelectedRestoreDestination = false
-            restoreReadiness = [.local: .ready]
-            if let localCatalog {
-                targetCatalogs = [.local: localCatalog]
-            } else {
-                targetCatalogs = [:]
-            }
-            explorer.load(tree: tree)
-            if let catalog = verified.catalog {
-                startProbingRestoreDestinations(for: catalog)
-            }
-        }
-    }
-
-    private func startProbingRestoreDestinations(for archiveCatalog: DriveCatalog) {
-        destinationProbeTask?.cancel()
-        let connected = accountStore.accounts
-        guard !connected.isEmpty else { return }
-
-        let preferredSourceDID = accounts.count == 1 ? accounts.first : nil
-        for account in connected {
-            let dest = DriveArchiveRestoreDestination.cloudDrive(accountDID: account.id, handle: account.handle)
-            restoreReadiness[dest] = .checking
-        }
-
-        destinationProbeTask = Task {
-            let keyStore = KeychainDriveVaultKeyStore()
-            for account in connected {
-                guard !Task.isCancelled else { return }
-                let dest = DriveArchiveRestoreDestination.cloudDrive(accountDID: account.id, handle: account.handle)
-                do {
-                    let storage = try await library.cloudDrive(for: account)
-                    if try await storage.isEncrypted() {
-                        try keyStore.requireNotLocked(for: storage.spaceURI)
-                        guard try await storage.storedRecoveryCode() != nil else {
-                            throw DriveError.vaultLocked
-                        }
-                    }
-                    let catalog = try await storage.load()
-                    guard !Task.isCancelled else { return }
-                    targetCatalogs[dest] = catalog
-                    restoreReadiness[dest] = .ready
-                    if !userSelectedRestoreDestination, preferredSourceDID == account.id {
-                        selectedRestoreDestination = dest
-                        rebuildExplorerTree(archive: archiveCatalog, target: catalog)
-                    } else if selectedRestoreDestination == dest {
-                        rebuildExplorerTree(archive: archiveCatalog, target: catalog)
-                    }
-                } catch is CancellationError {
-                    return
-                } catch DriveError.vaultLocked {
-                    restoreReadiness[dest] = .locked
-                } catch {
-                    restoreReadiness[dest] = .unavailable(DriveBrowser.describe(error))
-                }
-            }
-
-            let discovered = await TeamDrivesModel.discoverDrives(for: connected)
-            guard !Task.isCancelled else { return }
-            availableTeamDrives = discovered
-
-            let teamModel = TeamDrivesModel()
-            for entry in discovered {
-                guard !Task.isCancelled else { return }
-                let dest = DriveArchiveRestoreDestination.teamDrive(
-                    accountDID: entry.accountDID,
-                    accountHandle: entry.accountHandle,
-                    metadata: entry.drive.metadata
-                )
-                guard entry.drive.canWrite else {
-                    restoreReadiness[dest] = .readOnly
-                    continue
-                }
-                guard let account = connected.first(where: { $0.id == entry.accountDID }) else {
-                    restoreReadiness[dest] = .unavailable("Sign in to the account that owns this Team Shared Drive.")
-                    continue
-                }
-                restoreReadiness[dest] = .checking
-                do {
-                    let storage = try teamModel.makeStorage(for: entry.drive.metadata, account: account)
-                    try keyStore.requireNotLocked(for: storage.spaceURI)
-                    guard try await storage.storedRecoveryCode() != nil else {
-                        throw DriveError.vaultLocked
-                    }
-                    let catalog = try await storage.load()
-                    guard !Task.isCancelled else { return }
-                    targetCatalogs[dest] = catalog
-                    restoreReadiness[dest] = .ready
-                    if selectedRestoreDestination == dest {
-                        rebuildExplorerTree(archive: archiveCatalog, target: catalog)
-                    }
-                } catch is CancellationError {
-                    return
-                } catch DriveError.vaultLocked {
-                    restoreReadiness[dest] = .locked
-                } catch DriveError.wrongPolicy {
-                    restoreReadiness[dest] = .readOnly
-                } catch {
-                    restoreReadiness[dest] = .unavailable(DriveBrowser.describe(error))
-                }
-            }
-        }
-    }
-
-    private func resolveRestoreStorage(for destination: DriveArchiveRestoreDestination) async throws -> any DriveStorage {
-        let keyStore = KeychainDriveVaultKeyStore()
-        switch destination {
-        case .local:
-            return library.disk
-        case .cloudDrive(let accountDID, _):
-            guard let account = accountStore.accounts.first(where: { $0.id == accountDID }) else {
-                throw DriveError.missing
-            }
-            let storage = try await library.cloudDrive(for: account)
-            if try await storage.isEncrypted() {
-                try keyStore.requireNotLocked(for: storage.spaceURI)
-                guard try await storage.storedRecoveryCode() != nil else {
-                    throw DriveError.vaultLocked
-                }
-            }
-            return storage
-        case .teamDrive(let accountDID, _, let metadata):
-            guard metadata.canWrite else {
-                throw DriveError.wrongPolicy
-            }
-            guard let account = accountStore.accounts.first(where: { $0.id == accountDID }) else {
-                throw DriveError.missing
-            }
-            let storage = try TeamDrivesModel().makeStorage(for: metadata, account: account)
-            try keyStore.requireNotLocked(for: storage.spaceURI)
-            guard try await storage.storedRecoveryCode() != nil else {
-                throw DriveError.vaultLocked
-            }
-            return storage
-        }
-    }
-
-    private func canExtract(_ catalog: DriveCatalog) -> Bool {
-        if !isSelective { return catalog.items.values.contains { $0.parent == nil && $0.trashedAt == nil } }
-        return !explorer.selection.isEmpty && explorer.selection.allSatisfy {
-            guard let item = catalog.items[$0] else { return false }
-            return !catalog.isTrashed(item)
-        }
-    }
-
-    private func extract(selectionOverride: Set<UUID>? = nil) {
-        guard let input, let summary, let directory = DrivePanels.directory("Save Current Files") else { return }
-        let chosen = selectionOverride ?? (isSelective ? explorer.selection : nil)
-        let secret = recoveryCode, step = reportPhase
-        run(pipeline: .extract) {
-            let url = try await queue.driveOperation(
-                "Recovering current files",
-                accounts: accounts,
-                kind: .backupExport,
-                recordDestination: true,
-                onStart: { job = $0 },
-                perform: { report in
-                    try await DriveArchive.extract(input, code: secret, verified: summary, selection: chosen, to: directory, phase: step, progress: report)
-                }
-            )
-            output = url
-            success = "Saved current files to \(directory.lastPathComponent). Your library is unchanged."
-            recoveryInputCode.clear()
-            recoveryValidationMessage = nil
-            previewSession = nil
-        }
-    }
-
-    private func restore() {
-        guard let input, let summary else { return }
-        if summary.kind == .drive && !selectedRestoreReadiness.isReady {
-            problem = selectedRestoreReadiness.blockingMessage
-            return
-        }
-        let chosen = isSelective ? explorer.selection : nil
-        let destination = summary.kind == .drive ? selectedRestoreDestination : .local
-        let secret = recoveryCode, root = store.rootDirectory, service = store.service, step = reportPhase
-        let jobAccounts: Set<String> = destination.accountDID.map { accounts.union([$0]) } ?? accounts
-        let jobTitle = summary.kind == .drive ? "Restoring to \(destination.shortName)" : "Restoring backup"
-        run(pipeline: .restore) {
-            let targetStorage = try await resolveRestoreStorage(for: destination)
-            let result = try await queue.driveOperation(
-                jobTitle,
-                accounts: jobAccounts,
-                kind: .backupExport,
-                onStart: { job = $0 },
-                perform: { report in
-                    try await DriveArchive.restore(
-                        input,
-                        code: secret,
-                        to: targetStorage,
-                        repositories: root,
-                        service: service,
-                        verified: summary,
-                        selection: chosen,
-                        phase: step,
-                        progress: report
-                    )
-                }
-            )
-            switch result {
-            case .drive:
-                switch destination {
-                case .local:
-                    library.changed()
-                case .cloudDrive(let did, _):
-                    library.changed(did)
-                case .teamDrive(let did, _, let metadata):
-                    library.changed(TeamDriveMetadata.replicaKey(for: metadata.spaceURI))
-                    library.changed(did)
-                }
-                restoredSource = destination.browserSource
-                success = "Your files and version history are now in \(destination.shortName). Deleted items are in Trash."
-            case .repository(let package):
-                await store.reload()
-                output = package.packageURL
-                success = "The verified repository is available in Backups on this Mac."
-            }
-            recoveryInputCode.clear()
-            recoveryValidationMessage = nil
-            previewSession = nil
-        }
-    }
-}
-
-/// Isolated archive tree row that keeps hover state local so moving the pointer never
-/// re-evaluates `DriveArchiveSheet.body`.
-private struct DriveArchiveTreeRowView: View {
-    let row: DriveArchiveTreeRow
-    let selectionState: DriveArchiveTree.SelectionState
-    let isFocused: Bool
-    let isLoadingPreview: Bool
-    let isAnyPreviewLoading: Bool
-    let onToggleSelection: () -> Void
-    let onToggleExpanded: () -> Void
-    let onFocus: () -> Void
-    let onPreview: () -> Void
-
-    @State private var isHovered = false
-
-    private var node: DriveArchiveTreeNode { row.node }
-    private var item: DriveItem { row.node.item }
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Color.clear
-                .frame(width: CGFloat(node.depth) * 16, height: 1)
-
-            Button(action: onToggleSelection) {
-                Image(systemName: selectionSymbol(for: selectionState))
-                    .foregroundStyle(selectionState == .none ? Color.secondary : DriveTheme.systemAccent)
-                    .font(.body)
-            }
-            .buttonStyle(.plain)
-            .help(selectionState == .all ? "Deselect" : "Select")
-            .accessibilityLabel("\(selectionState == .all ? "Deselect" : "Select") \(item.name)")
-            .accessibilityValue(selectionState == .all ? "Selected" : (selectionState == .partial ? "Partially selected" : "Not selected"))
-
-            if row.hasChildren {
-                Button(action: onToggleExpanded) {
-                    Image(systemName: row.isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 12)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("\(row.isExpanded ? "Collapse" : "Expand") \(item.name)")
-                .accessibilityValue(row.isExpanded ? "Expanded" : "Collapsed")
-            } else {
-                Color.clear.frame(width: 12, height: 1)
-            }
-
-            DriveIcon(item: item, size: 18)
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(item.name)
-                    .font(.body)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                if !item.isFolder && item.versions.count > 1 {
-                    Text("\(item.versions.count) versions")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .monospacedDigit()
-                }
-            }
-
-            Spacer(minLength: 8)
-
-            collisionIndicator
-
-            if !item.isFolder {
-                Text(item.displaySize)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                    .frame(minWidth: 64, alignment: .trailing)
-
-                Button(action: onPreview) {
-                    if isLoadingPreview {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Image(systemName: "eye")
-                            .font(.caption)
-                            .foregroundStyle(isFocused ? DriveTheme.systemAccent : Color.secondary)
-                    }
-                }
-                .buttonStyle(.borderless)
-                .disabled(item.current == nil || isAnyPreviewLoading)
-                .help("Quick Look preview (Space)")
-                .accessibilityLabel("Quick Look \(item.name)")
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .frame(minHeight: 34)
-        .background(isFocused ? DriveTheme.selectionFill : (isHovered ? DriveTheme.hoverFill : Color.clear))
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            isHovered = hovering
-        }
-        .onTapGesture(count: 2) {
-            onFocus()
-            if row.hasChildren {
-                onToggleExpanded()
-            } else if !item.isFolder && item.current != nil {
-                onPreview()
-            }
-        }
-        .onTapGesture(perform: onFocus)
-    }
-
-    private func selectionSymbol(for state: DriveArchiveTree.SelectionState) -> String {
-        switch state {
-        case .none: "square"
-        case .partial: "minus.square.fill"
-        case .all: "checkmark.square.fill"
-        }
-    }
-
-    @ViewBuilder
-    private var collisionIndicator: some View {
-        switch node.collision {
-        case .newerOnMac(let date):
-            Label("Newer on Mac", systemImage: "exclamationmark.triangle.fill")
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(DriveTheme.conflictAmber)
-                .help("On My Mac copy modified \(date.formatted(date: .abbreviated, time: .shortened))")
-        case .olderOnMac(let date):
-            Label("Older on Mac", systemImage: "clock.arrow.circlepath")
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(DriveTheme.conflictAmber)
-                .help("On My Mac copy modified \(date.formatted(date: .abbreviated, time: .shortened))")
-        case .identical:
-            Label("Identical", systemImage: "checkmark.circle")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-        case .new where node.section == .files && !node.item.isFolder:
-            Text("New")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-        case .folderExists where node.hasDescendantConflict:
-            Label("Contains conflicts", systemImage: "exclamationmark.triangle.fill")
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(DriveTheme.conflictAmber)
-        default:
-            EmptyView()
-        }
+    @discardableResult
+    nonisolated static func copyRecoveryCode(
+        _ code: String,
+        clearAfter: TimeInterval = SecurePasteboard.defaultClearDelay,
+        pasteboard: any PasteboardWriting = AppKitPasteboard(),
+        schedule: SecurePasteboard.Scheduler = SecurePasteboard.defaultScheduler
+    ) -> Int? {
+        SecurePasteboard.copySecret(
+            code,
+            clearAfter: clearAfter,
+            pasteboard: pasteboard,
+            schedule: schedule
+        )
     }
 }

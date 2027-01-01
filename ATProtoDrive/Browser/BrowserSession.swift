@@ -271,11 +271,27 @@ public final class BrowserSession {
     var isOpenSpaceSheetPresented = false
     var activeDriveDropTarget: DriveSidebarDropTarget?
     var navigationGuard: NavigationGuard?
+    var activeArchiveSession: ActiveArchiveSession?
     var activeDriveLens: DriveWorkspaceLens?
     var requestedDriveLens: DriveWorkspaceLens?
     private(set) var requestedDriveLensToken = 0
     var pendingDriveAction: DrivePendingAction?
     private(set) var pendingDriveActionToken = 0
+
+    func openArchiveSession(_ archiveSession: ActiveArchiveSession) {
+        if let navigationGuard, !navigationGuard.shouldAllow(.selectSource(selectedSource)) {
+            return
+        }
+        requestStudioNavigation { [weak self] in
+            guard let self else { return }
+            self.activeArchiveSession = archiveSession
+            self.isInspectorPresented = true
+        }
+    }
+
+    func closeArchiveSession() {
+        activeArchiveSession = nil
+    }
 
     func requestDriveLens(_ lens: DriveWorkspaceLens, for accountDID: String) {
         if lens == .storage {
@@ -505,6 +521,7 @@ public final class BrowserSession {
     }
 
     var supportsInspector: Bool {
+        if activeArchiveSession != nil { return true }
         switch selectedSource {
         case .openedPublicRepository, .account(_, .publicRecords), .account(_, .publicBlobs), .account(_, .spaces): true
         default: selectedSource?.isDrive == true
@@ -539,7 +556,14 @@ public final class BrowserSession {
             || (current.isLocalDrive && source.isLocalDrive)
             || (current.accountDriveDID != nil && current.accountDriveDID == source.accountDriveDID)) {
             let target = BrowserPath(source: source)
-            guard path != target else { return }
+            if path == target {
+                guard activeArchiveSession != nil else { return }
+                if let navigationGuard, !navigationGuard.shouldAllow(.goToLocation(source)) {
+                    return
+                }
+                activeArchiveSession = nil
+                return
+            }
             if shouldGuardNavigation(to: target),
                let navigationGuard, !navigationGuard.shouldAllow(.goToLocation(source)) {
                 return
@@ -548,7 +572,14 @@ public final class BrowserSession {
                 self?.performNavigate(to: target)
             }
         } else {
-            guard selectedSource != source else { return }
+            if selectedSource == source {
+                guard activeArchiveSession != nil else { return }
+                if let navigationGuard, !navigationGuard.shouldAllow(.goToLocation(source)) {
+                    return
+                }
+                activeArchiveSession = nil
+                return
+            }
             if let navigationGuard, !navigationGuard.shouldAllow(.goToLocation(source)) {
                 return
             }
@@ -708,6 +739,12 @@ public final class BrowserSession {
     public func selectSource(_ source: BrowserSource?) {
         let canonical = source?.canonicalized
         if selectedSource == canonical {
+            if activeArchiveSession != nil {
+                if let navigationGuard, !navigationGuard.shouldAllow(.selectSource(source)) {
+                    return
+                }
+                activeArchiveSession = nil
+            }
             _ = applyLegacyMigration(for: source)
             return
         }
@@ -726,6 +763,7 @@ public final class BrowserSession {
     }
 
     private func selectSourceUnchecked(_ source: BrowserSource?) {
+        activeArchiveSession = nil
         publicFilePreview.dismiss()
         clearInspectorChecks()
         inspectedSpaceRecord = nil
@@ -849,6 +887,7 @@ public final class BrowserSession {
     }
 
     private func applyNavigation(_ newPath: BrowserPath) {
+        activeArchiveSession = nil
         publicFilePreview.dismiss()
         clearInspectorChecks()
         inspectedSpaceRecord = nil

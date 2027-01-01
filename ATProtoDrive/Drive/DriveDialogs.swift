@@ -76,7 +76,6 @@ final class DriveNameLookup {
 struct DriveDialogView: View {
     let dialog: DriveDialog
     @Bindable var model: DriveBrowser
-    @Environment(BackupStore.self) private var backups
     @State private var name = ""
     @State private var names = DriveNameLookup()
     @State private var groupItems: [DriveItem] = []
@@ -89,19 +88,8 @@ struct DriveDialogView: View {
     var body: some View {
         Group {
             switch dialog {
-            case .backup:
-                DriveArchiveSheet(source: .drive(model.catalog, model.storage), library: model.library, store: backups,
-                                  queue: model.queue, accounts: model.accounts)
-            case .backupSelection(let subset):
-                DriveArchiveSheet(source: .drive(subset, model.storage), library: model.library, store: backups,
-                                  queue: model.queue, accounts: model.accounts, isSelection: true)
-            case .openBackup(let item):
-                if let version = item.current {
-                    DriveArchiveSheet(source: nil, library: model.library, store: backups, queue: model.queue,
-                                      accounts: model.accounts, attachment: .init(name: item.name, version: version, storage: model.storage))
-                }
-            case .recover:
-                DriveArchiveSheet(source: nil, library: model.library, store: backups, queue: model.queue)
+            case .backup, .backupSelection, .openBackup, .recover:
+                EmptyView()
             case .compare(let item):
                 if let disk = DriveTextPreview.localSource(for: item, in: model),
                    let previous = DriveTextPreview.comparisonHistory(for: item).first, let current = item.current {

@@ -170,7 +170,6 @@ private struct BrowserSceneRoot: View {
     @Environment(DriveAppCoordinator.self) private var appCoordinator
     @Environment(\.openSettings) private var openSettings
     @Environment(\.openWindow) private var openWindow
-    @State private var pendingArchive: DriveArchive.OpenFile?
     @State private var pendingShareLink: SpaceRef?
     @State private var shareLinkNotice: String?
     @State private var queuedDeepLink: DriveDeepLinkRoute?
@@ -263,7 +262,18 @@ private struct BrowserSceneRoot: View {
         .onOpenURL { url in
             if let backup = DriveArchive.OpenFile(url) {
                 DriveAppCoordinator.activateMainWindow(openWindow: openWindow)
-                pendingArchive = backup
+                let originLabel = session.selectedSource == .global(.localDrive) ? "On My Mac" : "Backups"
+                session.openArchiveSession(
+                    ActiveArchiveSession(
+                        source: nil,
+                        initialURL: backup.url,
+                        originLabel: originLabel,
+                        onRestoredFiles: { destination in
+                            session.closeArchiveSession()
+                            session.selectSource(destination)
+                        }
+                    )
+                )
             } else if let shareRef = DriveDeepLinkResolver.parseShareLinkURL(url) {
                 DriveAppCoordinator.activateMainWindow(openWindow: openWindow)
                 routeShareLink(shareRef, allowDeferUntilRestore: true)
@@ -344,11 +354,6 @@ private struct BrowserSceneRoot: View {
         } message: {
             if let shareLinkNotice {
                 Text(shareLinkNotice)
-            }
-        }
-        .sheet(item: $pendingArchive) { file in
-            DriveArchiveSheet(source: nil, library: library, store: backupStore, queue: transferQueue, initialURL: file.url) { destination in
-                session.selectSource(destination)
             }
         }
         #if DEBUG
