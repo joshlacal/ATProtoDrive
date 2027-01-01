@@ -302,6 +302,46 @@ struct DriveInspector: View {
                             }
                         }
                 }
+
+                if model.supportsOfflinePinning {
+                    let offlineState = model.offlineSelectionState(for: model.selection)
+                    let isTogglingOffline = !model.togglingOfflineItemIDs.isDisjoint(with: model.selection)
+                    if offlineState.totalCount > 0 {
+                        Divider()
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Offline Availability")
+                                .foregroundStyle(.secondary)
+                            Text(offlineState.summaryText)
+                                .font(.callout)
+                                .monospacedDigit()
+                            if isTogglingOffline {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.small)
+                                    Text("Updating offline state…")
+                                        .font(.callout)
+                                        .foregroundStyle(.secondary)
+                                }
+                            } else {
+                                HStack(spacing: 8) {
+                                    if offlineState.canKeepOffline {
+                                        Button("Keep Offline", systemImage: "pin") {
+                                            model.setOfflinePinned(true, for: model.selection)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .disabled(model.busy != nil)
+                                    }
+                                    if offlineState.canFreeUpSpace {
+                                        Button("Free Up Space", systemImage: "icloud.and.arrow.down") {
+                                            model.setOfflinePinned(false, for: model.selection)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .disabled(model.busy != nil)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -561,6 +601,66 @@ struct DriveItemDetails: View {
             }
             if !trash && model.query.showsLocation {
                 Button("Show in Folder", systemImage: "folder") { reveal(item) }.buttonStyle(.link)
+            }
+        }
+        if model.supportsOfflinePinning && !trash {
+            Divider()
+            offlineAvailabilitySection
+        }
+    }
+
+    private func offlineStatusText(availability: DriveOfflineAvailability, isPendingUpload: Bool) -> String {
+        switch availability {
+        case .pinned:
+            return isMountedInFinder ? "Pinned Offline · Synced with Finder" : "Pinned Offline"
+        case .cached:
+            return isPendingUpload ? "Cached Locally · Upload pending" : "Cached Locally"
+        case .cloudOnly:
+            return "Cloud Only"
+        }
+    }
+
+    @ViewBuilder
+    private var offlineAvailabilitySection: some View {
+        let availability = model.offlineAvailability(for: item)
+        let isPendingUpload = model.isItemPendingUpload(item)
+        let isToggling = model.togglingOfflineItemIDs.contains(item.id)
+        let statusText = offlineStatusText(availability: availability, isPendingUpload: isPendingUpload)
+
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Offline Availability").foregroundStyle(.secondary)
+            Text(statusText)
+                .font(.callout)
+                .foregroundStyle(availability == .cloudOnly ? .secondary : .primary)
+            if isToggling {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("Updating offline state…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    if availability != .pinned {
+                        Button("Keep Offline", systemImage: "pin") {
+                            model.setOfflinePinned(true, for: item)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(model.busy != nil)
+                    }
+                    if availability != .cloudOnly && model.offlineStatus != nil {
+                        Button("Free Up Space", systemImage: "icloud.and.arrow.down") {
+                            model.setOfflinePinned(false, for: item)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(model.busy != nil || isPendingUpload)
+                        .help(
+                            isPendingUpload
+                                ? "Sync pending local changes before freeing local space"
+                                : "Remove local copy while keeping this item in the cloud"
+                        )
+                    }
+                }
             }
         }
     }

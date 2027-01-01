@@ -481,8 +481,7 @@ public struct PublicRepositoryView: View {
                                 Divider()
                                 Button("Copy NSID", systemImage: "doc.on.doc") {
                                     #if os(macOS)
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(row.nsid, forType: .string)
+                                    PasteboardHelper.copyString(row.nsid)
                                     copiedNSID = row.nsid
                                     let target = row.nsid
                                     Task {

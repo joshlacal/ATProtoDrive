@@ -707,7 +707,30 @@ enum DriveSpaceCipher {
 enum DriveVaultState: String, Sendable {
     /// `vault/self` may be stored, but the first encrypted revision is unconfirmed.
     case upgrading
+    /// A recovery key rotation is in progress; both old and new codes stay staged until `revision + 1` commits.
+    case rotating
     case encrypted
+}
+
+/// Crash-safe Keychain staging payload persisted during format 2 recovery key rotation.
+/// Keeps the previous descriptor (so an interrupted rotation can still decrypt the
+/// pre-rotation head after `vault/self` has been updated) alongside the new descriptor
+/// and new recovery code until `revision + 1` commits.
+struct DriveVaultRotationStage: Codable, Equatable, Sendable {
+    let previousSalt: Data
+    let previousVerifier: Data
+    let newRecoveryCode: String
+    let newSalt: Data
+    let newVerifier: Data
+    let sourceRevision: Int
+
+    var previousDescriptor: DriveSpaceVaultDescriptor? {
+        try? DriveSpaceVaultDescriptor(salt: previousSalt, verifier: previousVerifier)
+    }
+
+    var newDescriptor: DriveSpaceVaultDescriptor? {
+        try? DriveSpaceVaultDescriptor(salt: newSalt, verifier: newVerifier)
+    }
 }
 
 enum DriveKeychainError: LocalizedError, Equatable, Sendable {
@@ -792,17 +815,24 @@ protocol DriveVaultKeyStore: Sendable {
     func removeRecoveryCode(for spaceURI: String) throws
     /// Removes all stored recovery codes (`vault.v2`) while preserving non-secret vault state and anti-rollback marks.
     func removeAllRecoveryCodes() throws
+    /// Reads an in-progress rotation stage if one was persisted before a crash or interruption.
+    func rotationStage(for spaceURI: String) throws -> DriveVaultRotationStage?
+    /// Stages or clears a rotation payload in Keychain.
+    func setRotationStage(_ stage: DriveVaultRotationStage?, for spaceURI: String) throws
 }
 
 extension DriveVaultKeyStore {
+    func rotationStage(for spaceURI: String) throws -> DriveVaultRotationStage? { nil }
+    func setRotationStage(_ stage: DriveVaultRotationStage?, for spaceURI: String) throws {}
+
     /// Fail-closed check before reading any local plaintext cache or replica.
     /// Throws `DriveError.vaultLocked` when this Mac knows the Space is encrypted
-    /// (or upgrading) and has no recovery code in Keychain, or propagates
+    /// (or upgrading/rotating) and has no recovery code in Keychain, or propagates
     /// `DriveKeychainError` when Keychain state or recovery code cannot be read.
     func requireNotLocked(for spaceURI: String) throws {
         guard !spaceURI.isEmpty else { return }
         let state = try vaultState(for: spaceURI)
-        if state == .encrypted || state == .upgrading {
+        if state == .encrypted || state == .upgrading || state == .rotating {
             guard try recoveryCode(for: spaceURI) != nil else {
                 throw DriveError.vaultLocked
             }
@@ -813,6 +843,7 @@ extension DriveVaultKeyStore {
 struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
     static let service = "blue.catbird.atprotodrive.vault.v2"
     static let stateService = "blue.catbird.atprotodrive.vault-state.v2"
+    static let rotationService = "blue.catbird.atprotodrive.vault-rotation.v2"
     private static let maximumLegacyBulkDeleteIterations = 10_000
 
     let accessGroup: String?
@@ -841,9 +872,11 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
         if let accessGroup, !accessGroup.isEmpty {
             query[kSecAttrAccessGroup as String] = accessGroup
         }
+        #if os(macOS)
         if dataProtection {
             query[kSecUseDataProtectionKeychain as String] = true
         }
+        #endif
         return query
     }
 
@@ -863,15 +896,53 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
         let normalized = DriveSpaceCipher.normalizeCode(code)
         guard !normalized.isEmpty else { throw DriveError.invalidCode }
         try save(Data(normalized.utf8), query: baseQuery(for: spaceURI, dataProtection: true))
+        #if os(macOS)
         try? deleteSingle(baseQuery(for: spaceURI, service: Self.service, dataProtection: false))
+        #endif
     }
 
     func removeRecoveryCode(for spaceURI: String) throws {
-        try deleteFromBothStores(spaceURI: spaceURI, service: Self.service)
+        var firstError: Error?
+        do {
+            try deleteFromBothStores(spaceURI: spaceURI, service: Self.service)
+        } catch {
+            firstError = error
+        }
+        do {
+            try deleteFromBothStores(spaceURI: spaceURI, service: Self.rotationService)
+        } catch {
+            if firstError == nil { firstError = error }
+        }
+        if let firstError { throw firstError }
     }
 
     func removeAllRecoveryCodes() throws {
-        try deleteAllFromBothStores(service: Self.service)
+        var firstError: Error?
+        do {
+            try deleteAllFromBothStores(service: Self.service)
+        } catch {
+            firstError = error
+        }
+        do {
+            try deleteAllFromBothStores(service: Self.rotationService)
+        } catch {
+            if firstError == nil { firstError = error }
+        }
+        if let firstError { throw firstError }
+    }
+
+    func rotationStage(for spaceURI: String) throws -> DriveVaultRotationStage? {
+        guard let data = try data(for: spaceURI, service: Self.rotationService) else { return nil }
+        do {
+            return try JSONDecoder().decode(DriveVaultRotationStage.self, from: data)
+        } catch {
+            throw DriveKeychainError.invalidPayload
+        }
+    }
+
+    func setRotationStage(_ stage: DriveVaultRotationStage?, for spaceURI: String) throws {
+        let encoded = try stage.map { try JSONEncoder().encode($0) }
+        try setData(encoded, for: spaceURI, service: Self.rotationService)
     }
 
     func vaultState(for spaceURI: String) throws -> DriveVaultState? {
@@ -902,6 +973,7 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
             throw DriveKeychainError.from(status: dpStatus)
         }
 
+        #if os(macOS)
         // Fallback to legacy file-based Keychain only when absent from Data Protection Keychain.
         var legacyQuery = baseQuery(for: spaceURI, service: service, dataProtection: false)
         legacyQuery[kSecReturnData as String] = true
@@ -919,6 +991,9 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
         try save(data, query: baseQuery(for: spaceURI, service: service, dataProtection: true))
         try? deleteSingle(baseQuery(for: spaceURI, service: service, dataProtection: false))
         return data
+        #else
+        return nil
+        #endif
     }
 
     func setData(_ data: Data?, for spaceURI: String, service: String) throws {
@@ -927,14 +1002,24 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
             return
         }
         try save(data, query: baseQuery(for: spaceURI, service: service, dataProtection: true))
+        #if os(macOS)
         try? deleteSingle(baseQuery(for: spaceURI, service: service, dataProtection: false))
+        #endif
+    }
+
+    private static var accessibility: CFString {
+        #if os(iOS)
+        kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        #else
+        kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        #endif
     }
 
     /// Update in place so a failed write cannot destroy the only stored copy.
     private func save(_ data: Data, query: [String: Any]) throws {
         let values: [String: Any] = [
             kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecAttrAccessible as String: Self.accessibility,
         ]
         var status = backend.update(query, attributes: values)
         if status == errSecItemNotFound {
@@ -950,11 +1035,13 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
         } catch {
             firstError = error
         }
+        #if os(macOS)
         do {
             try deleteSingle(baseQuery(for: spaceURI, service: service, dataProtection: false))
         } catch {
             if firstError == nil { firstError = error }
         }
+        #endif
         if let firstError { throw firstError }
     }
 
@@ -965,6 +1052,7 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
         } catch {
             firstError = error
         }
+        #if os(macOS)
         do {
             let legacyQuery = baseQuery(for: nil, service: service, dataProtection: false)
             // Legacy file-based macOS Keychain deletes one matching item per SecItemDelete call.
@@ -978,6 +1066,7 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
         } catch {
             if firstError == nil { firstError = error }
         }
+        #endif
         if let firstError { throw firstError }
     }
 
@@ -993,6 +1082,7 @@ final class InMemoryDriveVaultKeyStore: DriveVaultKeyStore, @unchecked Sendable 
     private let lock = NSLock()
     private var storage: [String: String] = [:]
     private var states: [String: DriveVaultState] = [:]
+    private var rotationStages: [String: DriveVaultRotationStage] = [:]
     private var recoveryCodeError: Error?
 
     func setRecoveryCodeErrorForTesting(_ error: Error?) {
@@ -1025,12 +1115,22 @@ final class InMemoryDriveVaultKeyStore: DriveVaultKeyStore, @unchecked Sendable 
     func removeRecoveryCode(for spaceURI: String) throws {
         lock.withLock {
             storage.removeValue(forKey: spaceURI)
+            rotationStages.removeValue(forKey: spaceURI)
         }
     }
 
     func removeAllRecoveryCodes() throws {
         lock.withLock {
             storage.removeAll()
+            rotationStages.removeAll()
         }
+    }
+
+    func rotationStage(for spaceURI: String) throws -> DriveVaultRotationStage? {
+        lock.withLock { rotationStages[spaceURI] }
+    }
+
+    func setRotationStage(_ stage: DriveVaultRotationStage?, for spaceURI: String) throws {
+        lock.withLock { rotationStages[spaceURI] = stage }
     }
 }

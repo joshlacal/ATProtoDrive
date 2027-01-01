@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>ATProtoDrive — Review Finder Updates</title>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-tertiary-container": "#4a1b00",
+            "inverse-primary": "#005db8",
+            "on-primary-fixed-variant": "#00468d",
+            "on-primary-fixed": "#001b3e",
+            "primary-fixed": "#d6e3ff",
+            "background": "#121316",
+            "tertiary-fixed-dim": "#ffb691",
+            "surface-container-highest": "#343538",
+            "surface-bright": "#38393c",
+            "inverse-on-surface": "#303034",
+            "on-secondary-fixed-variant": "#46464b",
+            "outline": "#8b91a0",
+            "on-surface-variant": "#c0c6d6",
+            "surface-container": "#1f1f23",
+            "on-background": "#e3e2e6",
+            "secondary": "#c7c6cb",
+            "surface-tint": "#aac7ff",
+            "on-tertiary-fixed-variant": "#793100",
+            "inverse-surface": "#e3e2e6",
+            "surface-dim": "#121316",
+            "surface": "#121316",
+            "on-surface": "#e3e2e6",
+            "tertiary-container": "#eb6a12",
+            "surface-container-low": "#1b1b1f",
+            "secondary-container": "#46464b",
+            "on-tertiary-fixed": "#341100",
+            "error": "#ffb4ab",
+            "on-secondary": "#2f3034",
+            "on-error": "#690005",
+            "tertiary-fixed": "#ffdbcb",
+            "secondary-fixed-dim": "#c7c6cb",
+            "on-error-container": "#ffdad6",
+            "surface-container-high": "#292a2d",
+            "on-primary-container": "#002957",
+            "tertiary": "#ffb691",
+            "on-secondary-fixed": "#1a1b1f",
+            "surface-container-lowest": "#0d0e11",
+            "on-primary": "#003064",
+            "secondary-fixed": "#e3e2e7",
+            "surface-variant": "#343538",
+            "outline-variant": "#414754",
+            "on-secondary-container": "#b5b4ba",
+            "primary-container": "#3e90ff",
+            "primary-fixed-dim": "#aac7ff",
+            "primary": "#aac7ff",
+            "on-tertiary": "#552000",
+            "error-container": "#93000a"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xl": "1.5rem",
+            "margin": "1rem",
+            "gutter": "0.5rem",
+            "space-md": "0.75rem",
+            "space-sm": "0.5rem",
+            "space-xs": "0.25rem",
+            "space-lg": "1rem"
+          },
+          "fontFamily": {
+            "headline-lg": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "headline-sm": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "mono-sm": ["SF Mono", "ui-monospace", "SFMono-Regular", "Menlo", "monospace"],
+            "mono-md": ["SF Mono", "ui-monospace", "SFMono-Regular", "Menlo", "monospace"],
+            "body-md": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "body-sm": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "label-md": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "headline-md": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "label-lg": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "body-lg": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"]
+          },
+          "fontSize": {
+            "headline-lg": ["22px", { "lineHeight": "28px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-sm": ["15px", { "lineHeight": "20px", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "mono-md": ["12px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "label-md": ["11px", { "lineHeight": "14px", "fontWeight": "500" }],
+            "headline-md": ["17px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "label-lg": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
+            "body-lg": ["14px", { "lineHeight": "20px", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 16px;
+      line-height: 1;
+    }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+  </style>
+</head>
+<body class="bg-surface-container-lowest text-on-surface antialiased min-h-screen flex items-center justify-center p-space-lg">
+<!-- 1280x800 Native macOS Desktop Application Window -->
+<div class="relative w-[1280px] h-[800px] bg-surface rounded-xl border border-outline-variant overflow-hidden flex flex-col shadow-2xl">
+<!-- TopNavBar (Shared Component) -->
+<header class="flex justify-between items-center w-full px-space-lg py-space-sm bg-surface-container-low dark:bg-surface-container-low backdrop-blur-xl border-b border-outline-variant dark:border-outline-variant z-10">
+<div class="flex items-center gap-space-lg">
+<!-- macOS Window Controls -->
+<div class="flex items-center gap-space-sm mr-space-xs">
+<span class="w-3 h-3 rounded-full bg-surface-container-highest border border-outline-variant"></span>
+<span class="w-3 h-3 rounded-full bg-surface-container-highest border border-outline-variant"></span>
+<span class="w-3 h-3 rounded-full bg-surface-container-highest border border-outline-variant"></span>
+</div>
+<span class="font-headline-sm text-headline-sm text-on-surface dark:text-on-surface tracking-tight">ATProtoDrive</span>
+<nav class="flex items-center gap-space-md ml-space-sm">
+<a class="text-primary dark:text-primary font-label-lg text-label-lg px-space-sm py-space-xs rounded-lg bg-surface-container-high" href="#">Files</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant font-label-lg text-label-lg px-space-sm py-space-xs rounded-lg hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-all duration-150" href="#">Revisions</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant font-label-lg text-label-lg px-space-sm py-space-xs rounded-lg hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-all duration-150" href="#">Sync Status</a>
+</nav>
+</div>
+<div class="flex items-center gap-space-sm">
+<div class="flex items-center gap-space-xs bg-surface-container-lowest border border-outline-variant rounded-lg px-space-sm py-space-xs w-48">
+<span class="material-symbols-outlined text-on-surface-variant">search</span>
+<input class="bg-transparent border-0 p-0 text-body-sm font-body-sm text-on-surface placeholder-on-surface-variant focus:ring-0 w-full" placeholder="Search drive..." readonly="" type="text"/>
+</div>
+<button class="p-space-xs rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all duration-150">
+<span class="material-symbols-outlined">view_column</span>
+</button>
+<button class="p-space-xs rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all duration-150">
+<span class="material-symbols-outlined">history</span>
+</button>
+<button class="p-space-xs rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all duration-150">
+<span class="material-symbols-outlined">more_horiz</span>
+</button>
+<button class="ml-space-xs px-space-md py-space-xs rounded-lg bg-surface-container border border-outline-variant font-label-lg text-label-lg text-on-surface">Done</button>
+</div>
+</header>
+<!-- Main Workspace (Subtly Dimmed Behind Modal Sheet) -->
+<div class="flex flex-1 overflow-hidden relative">
+<!-- SideNavBar (Shared Component) -->
+<aside class="flex flex-col justify-between w-60 h-full px-space-sm py-space-md bg-surface-container-low dark:bg-surface-container-low backdrop-blur-xl border-r border-outline-variant dark:border-outline-variant opacity-50 pointer-events-none select-none">
+<div>
+<div class="px-space-sm pb-space-md mb-space-sm border-b border-outline-variant">
+<div class="font-headline-sm text-headline-sm text-on-surface dark:text-on-surface">ATProtoDrive</div>
+<div class="font-body-sm text-body-sm text-on-surface-variant">@alice.bsky.social</div>
+</div>
+<nav class="flex flex-col gap-space-xs">
+<a class="flex items-center gap-space-sm px-space-sm py-space-xs rounded-lg text-on-surface-variant dark:text-on-surface-variant font-label-md text-label-md" href="#">
+<span class="material-symbols-outlined">computer</span>
+<span>On My Mac</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-space-xs rounded-lg bg-surface-container-high text-primary dark:text-primary font-label-lg text-label-lg" href="#">
+<span class="material-symbols-outlined">cloud_sync</span>
+<span>ATProto Account</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-space-xs rounded-lg text-on-surface-variant dark:text-on-surface-variant font-label-md text-label-md" href="#">
+<span class="material-symbols-outlined">folder_shared</span>
+<span>Shared Drives</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-space-xs rounded-lg text-on-surface-variant dark:text-on-surface-variant font-label-md text-label-md" href="#">
+<span class="material-symbols-outlined">history</span>
+<span>Recent</span>
+</a>
+</nav>
+</div>
+<div class="flex flex-col gap-space-xs pt-space-sm border-t border-outline-variant">
+<a class="flex items-center gap-space-sm px-space-sm py-space-xs rounded-lg text-on-surface-variant dark:text-on-surface-variant font-label-md text-label-md" href="#">
+<span class="material-symbols-outlined">lock</span>
+<span>Encrypted</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-space-xs rounded-lg text-on-surface-variant dark:text-on-surface-variant font-label-md text-label-md" href="#">
+<span class="material-symbols-outlined">settings</span>
+<span>Settings</span>
+</a>
+</div>
+</aside>
+<!-- Dimmed File Workspace Canvas -->
+<main class="flex-1 bg-surface p-space-lg opacity-35 pointer-events-none select-none overflow-hidden">
+<div class="flex items-center justify-between pb-space-sm mb-space-sm border-b border-outline-variant">
+<span class="font-body-sm text-body-sm text-on-surface-variant">My Drive / docs / q3-planning</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums">6 items · 24.8 KB</span>
+</div>
+<div class="divide-y divide-outline-variant/40">
+<div class="flex items-center justify-between py-space-sm text-body-md font-body-md text-on-surface">
+<span>Quarter-Notes.md</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums">6.2 KB</span>
+</div>
+<div class="flex items-center justify-between py-space-sm text-body-md font-body-md text-on-surface bg-surface-container-lowest/60">
+<span>Sync-Policy.json</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums">4.8 KB</span>
+</div>
+<div class="flex items-center justify-between py-space-sm text-body-md font-body-md text-on-surface">
+<span>Release-Checklist.md</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums">7.4 KB</span>
+</div>
+</div>
+</main>
+<!-- Dimming Scrim -->
+<div class="absolute inset-0 bg-surface-container-lowest/60 backdrop-blur-[2px] flex items-center justify-center z-20">
+<!-- Centered Finder Update Review Sheet -->
+<section class="w-[980px] h-[620px] bg-surface-container-low border border-outline-variant rounded-xl shadow-2xl flex flex-col overflow-hidden">
+<!-- 1. Clean Header -->
+<div class="flex items-center justify-between px-space-lg py-space-md bg-surface-container-low">
+<div>
+<h1 class="font-headline-md text-headline-md text-on-surface">Review Finder Updates</h1>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">My Drive · @alice.bsky.social</p>
+</div>
+<div class="flex items-center gap-space-xs bg-surface-container-lowest border border-outline-variant focus-within:border-primary-container rounded-lg px-space-sm py-space-xs w-60 transition-colors">
+<span class="material-symbols-outlined text-on-surface-variant">search</span>
+<input class="bg-transparent border-0 p-0 text-body-sm font-body-sm text-on-surface placeholder-on-surface-variant focus:ring-0 w-full" id="sheet-search" placeholder="Filter files..." type="text"/>
+</div>
+</div>
+<!-- 2. 1px Hairline Rule + Single-Row Segmented Category Bar -->
+<div class="border-t border-b border-outline-variant px-space-lg py-space-sm bg-surface-container-low flex items-center justify-between">
+<div class="inline-flex items-center bg-surface-container-lowest border border-outline-variant rounded-lg p-0.5 gap-0.5" role="tablist">
+<button class="filter-tab px-space-md py-space-xs rounded font-label-lg text-label-lg text-on-surface-variant hover:text-on-surface transition-colors" data-filter="all">All 6</button>
+<button class="filter-tab px-space-md py-space-xs rounded font-label-lg text-label-lg text-on-surface-variant hover:text-on-surface transition-colors" data-filter="new">New 1</button>
+<button class="filter-tab px-space-md py-space-xs rounded font-label-lg text-label-lg bg-primary-container text-on-surface" data-filter="modified">Modified 3</button>
+<button class="filter-tab px-space-md py-space-xs rounded font-label-lg text-label-lg text-on-surface-variant hover:text-on-surface transition-colors" data-filter="older">Older Copy 1</button>
+<button class="filter-tab px-space-md py-space-xs rounded font-label-lg text-label-lg text-on-surface-variant hover:text-on-surface transition-colors" data-filter="blocked">Blocked 1</button>
+</div>
+<span class="font-body-sm text-body-sm text-tertiary">1 older copy detected</span>
+</div>
+<!-- 3. Main Body Divided by a Single Vertical 1px Hairline -->
+<div class="flex flex-1 min-h-0">
+<!-- Left Pane: Selectable File List -->
+<div class="w-[330px] border-r border-outline-variant bg-surface-container-lowest flex flex-col overflow-y-auto">
+<div class="divide-y divide-outline-variant/50">
+<!-- Selected File: Quarter-Notes.md -->
+<div class="file-row flex items-start gap-space-sm px-space-md py-space-sm bg-primary-container/20 border-l-2 border-primary-container cursor-pointer">
+<input checked="" class="file-checkbox mt-1 rounded border-outline-variant bg-surface-container-lowest text-primary-container focus:ring-0 focus:ring-offset-0" type="checkbox"/>
+<div class="flex-1 min-w-0">
+<div class="font-mono-sm text-mono-sm text-primary truncate">docs / q3-planning</div>
+<div class="font-body-md text-body-md text-on-surface font-medium truncate">Quarter-Notes.md</div>
+</div>
+<span class="font-mono-sm text-mono-sm text-on-surface tabular-nums shrink-0 mt-1">6.2 KB</span>
+</div>
+<!-- File: Sync-Policy.json -->
+<div class="file-row flex items-start gap-space-sm px-space-md py-space-sm hover:bg-surface-container-low cursor-pointer">
+<input checked="" class="file-checkbox mt-1 rounded border-outline-variant bg-surface-container-lowest text-primary-container focus:ring-0 focus:ring-offset-0" type="checkbox"/>
+<div class="flex-1 min-w-0">
+<div class="font-mono-sm text-mono-sm text-primary truncate">config / atproto</div>
+<div class="font-body-md text-body-md text-on-surface truncate">Sync-Policy.json</div>
+</div>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums shrink-0 mt-1">4.8 KB</span>
+</div>
+<!-- File: Release-Checklist.md -->
+<div class="file-row flex items-start gap-space-sm px-space-md py-space-sm hover:bg-surface-container-low cursor-pointer">
+<input checked="" class="file-checkbox mt-1 rounded border-outline-variant bg-surface-container-lowest text-primary-container focus:ring-0 focus:ring-offset-0" type="checkbox"/>
+<div class="flex-1 min-w-0">
+<div class="font-mono-sm text-mono-sm text-primary truncate">docs / releases</div>
+<div class="font-body-md text-body-md text-on-surface truncate">Release-Checklist.md</div>
+</div>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums shrink-0 mt-1">7.4 KB</span>
+</div>
+</div>
+</div>
+<!-- Right Pane: Hairline-Split Side-by-Side Diff -->
+<div class="flex-1 bg-surface flex flex-col min-w-0 overflow-hidden">
+<!-- Diff Column Headers -->
+<div class="grid grid-cols-2 border-b border-outline-variant bg-surface-container-low">
+<div class="px-space-md py-space-xs border-r border-outline-variant font-label-md text-label-md text-on-surface-variant">Current in Drive</div>
+<div class="px-space-md py-space-xs font-label-md text-label-md text-on-surface-variant">Incoming from Finder</div>
+</div>
+<!-- Diff Content -->
+<div class="grid grid-cols-2 flex-1 overflow-y-auto font-mono-sm text-mono-sm tabular-nums">
+<!-- Left Column: Current in Drive -->
+<div class="border-r border-outline-variant py-space-sm">
+<div class="flex px-space-md py-0.5 text-on-surface-variant">
+<span class="w-7 text-outline select-none">14</span>
+<span># Q3 ATProtoDrive Sync Notes</span>
+</div>
+<div class="flex px-space-md py-0.5 text-on-surface-variant">
+<span class="w-7 text-outline select-none">15</span>
+<span></span>
+</div>
+<div class="flex px-space-md py-0.5 bg-error-container/20 text-error">
+<span class="w-7 text-error/70 select-none">16</span>
+<span>- Default chunk size: 256 KB</span>
+</div>
+<div class="flex px-space-md py-0.5 bg-error-container/20 text-error">
+<span class="w-7 text-error/70 select-none">17</span>
+<span>- Conflict mode: prompt-on-all</span>
+</div>
+<div class="flex px-space-md py-0.5 text-on-surface-variant">
+<span class="w-7 text-outline select-none">18</span>
+<span>- Repo DID: did:plc:alice42</span>
+</div>
+<div class="flex px-space-md py-0.5 text-on-surface-variant">
+<span class="w-7 text-outline select-none">19</span>
+<span></span>
+</div>
+<div class="flex px-space-md py-0.5 text-on-surface-variant">
+<span class="w-7 text-outline select-none">20</span>
+<span>## Verification</span>
+</div>
+<div class="flex px-space-md py-0.5 text-on-surface-variant">
+<span class="w-7 text-outline select-none">21</span>
+<span>Verify CIDs before commit.</span>
+</div>
+</div>
+<!-- Right Column: Incoming from Finder -->
+<div class="py-space-sm">
+<div class="flex px-space-md py-0.5 text-on-surface">
+<span class="w-7 text-outline select-none">14</span>
+<span># Q3 ATProtoDrive Sync Notes</span>
+</div>
+<div class="flex px-space-md py-0.5 text-on-surface">
+<span class="w-7 text-outline select-none">15</span>
+<span></span>
+</div>
+<div class="flex px-space-md py-0.5 bg-primary-container/15 text-primary">
+<span class="w-7 text-primary/70 select-none">16</span>
+<span>+ Default chunk size: 512 KB</span>
+</div>
+<div class="flex px-space-md py-0.5 bg-primary-container/15 text-primary">
+<span class="w-7 text-primary/70 select-none">17</span>
+<span>+ Conflict mode: review-sheet</span>
+</div>
+<div class="flex px-space-md py-0.5 text-on-surface">
+<span class="w-7 text-outline select-none">18</span>
+<span>- Repo DID: did:plc:alice42</span>
+</div>
+<div class="flex px-space-md py-0.5 text-on-surface">
+<span class="w-7 text-outline select-none">19</span>
+<span></span>
+</div>
+<div class="flex px-space-md py-0.5 text-on-surface">
+<span class="w-7 text-outline select-none">20</span>
+<span>## Verification</span>
+</div>
+<div class="flex px-space-md py-0.5 text-on-surface">
+<span class="w-7 text-outline select-none">21</span>
+<span>Verify CIDs before commit.</span>
+</div>
+</div>
+</div>
+</div>
+</div>
+<!-- 4. Quiet Bottom Footer -->
+<footer class="border-t border-outline-variant px-space-lg py-space-md bg-surface-container-low flex items-center justify-between">
+<span class="font-body-sm text-body-sm text-on-surface-variant tabular-nums" id="selection-summary">4 of 6 selected · 18.4 KB</span>
+<div class="flex items-center gap-space-sm">
+<button class="px-space-md py-space-xs rounded-lg bg-surface-container border border-outline-variant font-label-lg text-label-lg text-on-surface hover:bg-surface-container-high transition-colors">Cancel</button>
+<button class="px-space-md py-space-xs rounded-lg bg-primary-container font-label-lg text-label-lg text-on-surface hover:opacity-95 active:scale-95 transition-all duration-150">Apply Selected Updates</button>
+</div>
+</footer>
+</section>
+</div>
+</div>
+</div>
+<script>
+    document.querySelectorAll('.filter-tab').forEach(tab => {
+      tab.addEventListener('click', () => {
+        document.querySelectorAll('.filter-tab').forEach(t => {
+          t.classList.remove('bg-primary-container', 'text-on-surface');
+          t.classList.add('text-on-surface-variant');
+        });
+        tab.classList.add('bg-primary-container', 'text-on-surface');
+        tab.classList.remove('text-on-surface-variant');
+      });
+    });
+
+    document.querySelectorAll('.file-row').forEach(row => {
+      row.addEventListener('click', (e) => {
+        if (e.target.type === 'checkbox') return;
+        document.querySelectorAll('.file-row').forEach(r => {
+          r.classList.remove('bg-primary-container/20', 'border-l-2', 'border-primary-container');
+          r.classList.add('hover:bg-surface-container-low');
+        });
+        row.classList.add('bg-primary-container/20', 'border-l-2', 'border-primary-container');
+        row.classList.remove('hover:bg-surface-container-low');
+      });
+    });
+  </script>
+</body></html>

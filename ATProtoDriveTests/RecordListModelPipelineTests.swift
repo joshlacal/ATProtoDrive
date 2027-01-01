@@ -1444,14 +1444,11 @@ struct ForeignRepoArchiveLimitTests {
 
         let recoveryCode = "ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ12-3456-7890-ABCD"
         let copyFlows: [(String, (String, any PasteboardWriting, SecurePasteboard.Scheduler) -> Int?)] = [
-            ("LabyrinthRecoveryCardView", { code, pb, sched in
-                LabyrinthRecoveryCardView.copyRecoveryCode(code, pasteboard: pb, schedule: sched)
+            ("PasteboardHelper.copySecret", { code, pb, sched in
+                PasteboardHelper.copySecret(code, pasteboard: pb, schedule: sched)
             }),
-            ("DriveWorkspace", { code, pb, sched in
-                DriveWorkspace.copyRecoveryCode(code, pasteboard: pb, schedule: sched)
-            }),
-            ("DriveArchiveSheet", { code, pb, sched in
-                DriveArchiveSheet.copyRecoveryCode(code, pasteboard: pb, schedule: sched)
+            ("SecurePasteboard.copySecret", { code, pb, sched in
+                SecurePasteboard.copySecret(code, pasteboard: pb, schedule: sched)
             }),
         ]
 
@@ -1485,6 +1482,56 @@ struct ForeignRepoArchiveLimitTests {
             scheduler.runLast()
             #expect(pasteboard.readString() == "at://did:plc:alice/app.bsky.feed.post/1")
         }
+    }
+
+    @Test("PasteboardHelper.changeCount tracks copyString, copySecret, and clearIfUnchanged mutations")
+    func testPasteboardHelperChangeCountTracksClipboardMutations() {
+        final class ScheduledActionBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var action: (@Sendable () -> Void)?
+
+            func store(_ block: @escaping @Sendable () -> Void) {
+                lock.withLock { action = block }
+            }
+
+            func run() {
+                let block = lock.withLock { action }
+                block?()
+            }
+        }
+
+        let pasteboard = InMemoryPasteboard()
+        let scheduled = ScheduledActionBox()
+
+        #expect(PasteboardHelper.changeCount(pasteboard: pasteboard) == 0)
+
+        #expect(PasteboardHelper.copyString("at://did:plc:alice/app.bsky.feed.post/1", pasteboard: pasteboard))
+        let afterPlainCopy = PasteboardHelper.changeCount(pasteboard: pasteboard)
+        #expect(afterPlainCopy == 1)
+
+        let secretGeneration = PasteboardHelper.copySecret(
+            "ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ12-3456-7890-ABCD",
+            pasteboard: pasteboard,
+            schedule: { _, action in
+                scheduled.store(action)
+            }
+        )
+        #expect(secretGeneration == 2)
+        #expect(PasteboardHelper.changeCount(pasteboard: pasteboard) == 2)
+
+        // Failed writes do not advance changeCount.
+        pasteboard.failNextWrite = true
+        #expect(!PasteboardHelper.copyString("should-not-write", pasteboard: pasteboard))
+        #expect(PasteboardHelper.changeCount(pasteboard: pasteboard) == 2)
+
+        // Stale clearIfUnchanged does not advance changeCount.
+        #expect(!pasteboard.clearIfUnchanged(expectedChangeCount: afterPlainCopy))
+        #expect(PasteboardHelper.changeCount(pasteboard: pasteboard) == 2)
+
+        // Matching clearIfUnchanged via scheduled auto-clear advances changeCount.
+        scheduled.run()
+        #expect(PasteboardHelper.changeCount(pasteboard: pasteboard) == 3)
+        #expect(PasteboardHelper.readString(pasteboard: pasteboard) == nil)
     }
 
     @Test("BlobFileHelper.writeTempFile enforces 0o700 directory, 0o600 file, and isExcludedFromBackup")

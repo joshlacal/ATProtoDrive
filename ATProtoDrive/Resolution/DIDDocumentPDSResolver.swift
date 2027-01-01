@@ -163,8 +163,6 @@ public actor DIDDocumentPDSResolver: DIDDocumentPDSResolving {
         }
     }
 
-    public static let liveFetch: DIDDocumentFetch = makeLiveFetch(allowLocalhostDevelopment: false)
-
     /// Default TTL (5 minutes) for validated DID documents cached in memory.
     public static let defaultCacheTTL: TimeInterval = 5 * 60
 
