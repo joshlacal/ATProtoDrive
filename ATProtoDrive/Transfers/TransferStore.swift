@@ -1,5 +1,20 @@
 import Foundation
 
+/// Capacity errors thrown by `TransferStore.save(_:)` before overwriting persisted state.
+public enum TransferStoreError: LocalizedError, Equatable, Sendable {
+    case recordLimitExceeded(count: Int, limit: Int)
+    case payloadSizeLimitExceeded(byteCount: Int, limit: Int)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .recordLimitExceeded(count, limit):
+            return "Transfer history capacity exceeded (\(count) records; limit \(limit)). Clear finished or interrupted transfers before persisting more."
+        case let .payloadSizeLimitExceeded(byteCount, limit):
+            return "Transfer history size limit exceeded (\(byteCount) bytes; limit \(limit) bytes). Clear finished or interrupted transfers before persisting more."
+        }
+    }
+}
+
 /// Atomic JSON persistence for durable `TransferJobRecord` history.
 ///
 /// Stores metadata-only records at a configurable `fileURL` (defaulting to
@@ -23,17 +38,25 @@ public struct TransferStore: Sendable {
     public static let relaunchInterruptionMessage =
         "Interrupted because ATProtoDrive closed before the transfer finished."
     public static let maximumFileBytes = 4 * 1024 * 1024
+    public static let defaultMaxPersistedRecordCount = 2_000
+    public static let defaultMaxPersistedBytes = maximumFileBytes
 
     public let fileURL: URL
+    public let maxPersistedRecordCount: Int
+    public let maxPersistedBytes: Int
     private let readData: DataReader
     private let writeData: AtomicDataWriter
 
     public init(
         fileURL: URL = TransferStore.defaultFileURL(),
+        maxPersistedRecordCount: Int = TransferStore.defaultMaxPersistedRecordCount,
+        maxPersistedBytes: Int = TransferStore.defaultMaxPersistedBytes,
         readData: @escaping DataReader = TransferStore.defaultReadData,
         writeData: @escaping AtomicDataWriter = TransferStore.defaultWriteData
     ) {
         self.fileURL = fileURL
+        self.maxPersistedRecordCount = max(0, maxPersistedRecordCount)
+        self.maxPersistedBytes = max(0, maxPersistedBytes)
         self.readData = readData
         self.writeData = writeData
     }
@@ -122,13 +145,25 @@ public struct TransferStore: Sendable {
     }
 
     /// Atomically encodes and writes transfer job metadata to `fileURL`.
-    /// Rejects encoded payloads larger than `maximumFileBytes` before invoking the
-    /// atomic writer so any previously readable file at `fileURL` stays intact.
+    ///
+    /// Enforces `maxPersistedRecordCount`, `maxPersistedBytes`, and `maximumFileBytes`
+    /// before invoking the atomic writer so persistence stays bounded and capacity errors
+    /// surface without overwriting existing persisted state or silently disposing of pending work.
     public func save(_ jobs: [TransferJobRecord]) throws {
+        if jobs.count > maxPersistedRecordCount {
+            throw TransferStoreError.recordLimitExceeded(
+                count: jobs.count,
+                limit: maxPersistedRecordCount
+            )
+        }
         let encoder = Self.makeEncoder()
         let data = try encoder.encode(Self.sortedRecords(jobs))
-        guard data.count <= Self.maximumFileBytes else {
-            throw PrivateFileStorage.ReadError.tooLarge(maximumBytes: Self.maximumFileBytes)
+        let effectiveMaxBytes = min(maxPersistedBytes, Self.maximumFileBytes)
+        if data.count > effectiveMaxBytes {
+            throw TransferStoreError.payloadSizeLimitExceeded(
+                byteCount: data.count,
+                limit: effectiveMaxBytes
+            )
         }
         try writeData(data, fileURL)
     }
@@ -136,7 +171,7 @@ public struct TransferStore: Sendable {
     private static func makeEncoder() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.outputFormatting = [.sortedKeys]
         return encoder
     }
 
@@ -162,5 +197,68 @@ public struct TransferStore: Sendable {
                 return lhs.id.uuidString < rhs.id.uuidString
             }
         }
+    }
+
+    /// Bounds disposable finished history (`.completed` and `.cancelled`) while never
+    /// pruning active jobs or recoverable attention work (`.failed` and `.interrupted`).
+    ///
+    /// Disposable history is capped to the remaining slots under `maxFinishedCount`
+    /// (after accounting for `.failed` and `.interrupted` records) and, when provided,
+    /// under `maxPersistedRecordCount` (after accounting for all non-disposable records).
+    public static func pruneFinishedHistory(
+        _ records: [TransferJobRecord],
+        maxFinishedCount: Int,
+        maxPersistedRecordCount: Int? = nil
+    ) -> (records: [TransferJobRecord], prunedIDs: Set<UUID>) {
+        let finishedLimit = max(0, maxFinishedCount)
+        var nonDisposableCount = 0
+        var recoverableFinishedCount = 0
+        var disposable: [TransferJobRecord] = []
+
+        for record in records {
+            if record.state.isDisposableHistory {
+                disposable.append(record)
+            } else {
+                nonDisposableCount += 1
+                if record.state.isFinished {
+                    recoverableFinishedCount += 1
+                }
+            }
+        }
+
+        var disposableLimit = max(0, finishedLimit - recoverableFinishedCount)
+        if let maxPersistedRecordCount {
+            let persistenceLimit = max(0, maxPersistedRecordCount)
+            disposableLimit = min(disposableLimit, max(0, persistenceLimit - nonDisposableCount))
+        }
+
+        guard disposable.count > disposableLimit else {
+            return (records, [])
+        }
+
+        let rankedDisposable = disposable.sorted { lhs, rhs in
+            if lhs.updatedAt != rhs.updatedAt {
+                return lhs.updatedAt > rhs.updatedAt
+            }
+            if lhs.createdAt != rhs.createdAt {
+                return lhs.createdAt > rhs.createdAt
+            }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
+
+        let keptDisposableIDs = Set(rankedDisposable.prefix(disposableLimit).map(\.id))
+        var kept: [TransferJobRecord] = []
+        kept.reserveCapacity(records.count - (disposable.count - disposableLimit))
+        var prunedIDs: Set<UUID> = []
+        prunedIDs.reserveCapacity(disposable.count - disposableLimit)
+
+        for record in records {
+            if !record.state.isDisposableHistory || keptDisposableIDs.contains(record.id) {
+                kept.append(record)
+            } else {
+                prunedIDs.insert(record.id)
+            }
+        }
+        return (kept, prunedIDs)
     }
 }

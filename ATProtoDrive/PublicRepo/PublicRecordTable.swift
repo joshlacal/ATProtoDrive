@@ -1047,8 +1047,7 @@ public struct PublicRecordTable: View {
                     }
                     Button {
                         let uris = selectedItems.map(\.record.uri).sorted().joined(separator: "\n")
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(uris, forType: .string)
+                        PasteboardHelper.copyString(uris)
                         flashCopied("Copied \(selectedItems.count) URIs")
                     } label: {
                         Label("Copy \(selectedItems.count) AT URIs", systemImage: "link")

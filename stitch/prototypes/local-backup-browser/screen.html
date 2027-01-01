@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>ATProtoDrive — Local Backup Browser</title>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-tertiary": "#552000",
+            "error": "#ffb4ab",
+            "surface-bright": "#38393c",
+            "tertiary-fixed": "#ffdbcb",
+            "secondary-fixed": "#e3e2e7",
+            "primary": "#aac7ff",
+            "tertiary": "#ffb691",
+            "on-primary-fixed-variant": "#00468d",
+            "primary-fixed": "#d6e3ff",
+            "tertiary-container": "#eb6a12",
+            "on-background": "#e3e2e6",
+            "secondary": "#c7c6cb",
+            "on-primary-fixed": "#001b3e",
+            "on-error-container": "#ffdad6",
+            "surface-container-highest": "#343538",
+            "outline-variant": "#414754",
+            "tertiary-fixed-dim": "#ffb691",
+            "secondary-fixed-dim": "#c7c6cb",
+            "primary-container": "#3e90ff",
+            "inverse-primary": "#005db8",
+            "secondary-container": "#46464b",
+            "on-tertiary-container": "#4a1b00",
+            "on-surface-variant": "#c0c6d6",
+            "on-secondary-fixed-variant": "#46464b",
+            "on-secondary": "#2f3034",
+            "outline": "#8b91a0",
+            "on-primary": "#003064",
+            "surface-dim": "#121316",
+            "background": "#121316",
+            "surface-tint": "#aac7ff",
+            "on-secondary-fixed": "#1a1b1f",
+            "error-container": "#93000a",
+            "surface-container-lowest": "#0d0e11",
+            "on-surface": "#e3e2e6",
+            "primary-fixed-dim": "#aac7ff",
+            "on-tertiary-fixed": "#341100",
+            "on-error": "#690005",
+            "on-secondary-container": "#b5b4ba",
+            "surface-container-high": "#292a2d",
+            "surface-container-low": "#1b1b1f",
+            "on-primary-container": "#002957",
+            "inverse-surface": "#e3e2e6",
+            "surface-container": "#1f1f23",
+            "inverse-on-surface": "#303034",
+            "surface": "#121316",
+            "on-tertiary-fixed-variant": "#793100",
+            "surface-variant": "#343538"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "gutter": "0.5rem",
+            "space-xs": "0.25rem",
+            "space-md": "0.75rem",
+            "space-sm": "0.5rem",
+            "space-lg": "1rem",
+            "margin": "1rem",
+            "space-xl": "1.5rem"
+          },
+          "fontFamily": {
+            "label-lg": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "body-lg": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "body-md": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "headline-sm": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "body-sm": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "headline-lg": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "label-md": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "headline-md": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "mono-sm": ["SF Mono", "ui-monospace", "SFMono-Regular", "Menlo", "monospace"],
+            "mono-md": ["SF Mono", "ui-monospace", "SFMono-Regular", "Menlo", "monospace"]
+          },
+          "fontSize": {
+            "label-lg": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
+            "body-lg": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
+            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "20px", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "headline-lg": ["22px", { "lineHeight": "28px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "label-md": ["11px", { "lineHeight": "14px", "fontWeight": "500" }],
+            "headline-md": ["17px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "mono-md": ["12px", { "lineHeight": "18px", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>.tabular-nums {
+    font-variant-numeric: tabular-nums
+    }
+.macos-accent-bg {
+    background-color: #0a84ff;
+    color: #fff
+    }
+.macos-accent-text {
+    color: #0a84ff
+    }
+.macos-verified-text {
+    color: #30d158
+    }
+.diff-line-added {
+    background-color: rgba(48, 209, 88, 0.12)
+    }
+.diff-line-added-text {
+    color: #30d158
+    }
+.diff-line-removed {
+    background-color: rgba(255, 69, 58, 0.12)
+    }
+.diff-line-removed-text {
+    color: #ff6961
+    }
+.traffic-close {
+    background-color: #ff5f57
+    }
+.traffic-min {
+    background-color: #febc2e
+    }
+.traffic-max {
+    background-color: #28c840
+    }
+.macos-checkbox {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 0.25rem;
+    border: 1px solid #525763;
+    background-color: #0d0e11;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0
+    }
+.macos-checkbox:checked {
+    background-color: #0a84ff;
+    border-color: #0a84ff;
+    background-image: url(https://lh3.googleusercontent.com/aida-public/AB6AXuA8VMKq0_9w1xY_pxfeWqVIyVBvVD23RS8b5XR4aMjtRA6piX72kR1eBI_ngFPhZWjYlYkN-v2qT9lJ5fXC9EjaSB4wanFIku6M72Y7TPbhxiIve-oqLy6Angv8nLuclf02hsufcpBkr6MuFaKPJUpVR5DfiPrKXMxAzGqDdSwdCHrL9hPPkPeE8N_uanjwXnRAhn0wso5lzZxY6Q6XhHD3Mb2gUAg3VKOfJLorTxQmWCPP2-WWF2XihRwu7DfywlA);
+    background-size: 11px 11px;
+    background-position: center;
+    background-repeat: no-repeat
+    }
+.material-symbols-outlined {
+    font-variation-settings: "FILL" 0, "wght" 400, "GRAD" 0, "opsz" 20;
+    vertical-align: middle;
+    user-select: none
+    }
+::-webkit-scrollbar {
+    width: 6px;
+    height: 6px
+    }
+::-webkit-scrollbar-track {
+    background: transparent
+    }
+::-webkit-scrollbar-thumb {
+    background: rgba(139, 145, 160, 0.25);
+    border-radius: 3px
+    }</style>
+</head>
+<body class="bg-surface-container-lowest text-on-surface min-h-screen flex items-center justify-center p-space-lg antialiased selection:bg-primary-container selection:text-on-surface">
+<!-- Native macOS Desktop Window (1280x800) -->
+<div class="w-[1280px] h-[800px] bg-surface rounded-xl border border-outline-variant shadow-2xl flex flex-col overflow-hidden">
+<!-- 1. Native macOS Window Titlebar -->
+<header class="h-9 bg-surface-container-low/95 backdrop-blur-xl border-b border-outline-variant flex items-center justify-between px-space-lg shrink-0 select-none">
+<div class="flex items-center gap-2">
+<span class="w-3 h-3 rounded-full traffic-close inline-block border border-black/20"></span>
+<span class="w-3 h-3 rounded-full traffic-min inline-block border border-black/20"></span>
+<span class="w-3 h-3 rounded-full traffic-max inline-block border border-black/20"></span>
+</div>
+<div class="flex items-center gap-1.5 text-on-surface-variant font-label-lg text-label-lg">
+<span class="material-symbols-outlined text-[15px] text-primary">cloud_sync</span>
+<span class="text-on-surface font-semibold">ATProtoDrive</span>
+<span class="text-outline-variant">—</span>
+<span class="text-on-surface-variant">Local Backup Browser</span>
+</div>
+<div class="w-14"></div>
+</header>
+<!-- 2. LocalBackupBrowserView Header Bar -->
+<section class="bg-surface-container-low/80 backdrop-blur-xl border-b border-outline-variant px-space-lg py-space-md flex items-center justify-between shrink-0">
+<!-- Left: Back button, Title, Subtitle, Verified Shield -->
+<div class="flex items-center gap-space-lg">
+<button class="inline-flex items-center gap-1 px-space-sm py-space-xs rounded-lg bg-surface-container-high border border-outline-variant text-on-surface font-label-lg text-label-lg hover:bg-surface-bright active:scale-95 transition-all" type="button">
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant">chevron_left</span>
+<span>Back to Repository Snapshots</span>
+</button>
+<div class="h-7 w-px bg-outline-variant"></div>
+<div class="flex flex-col">
+<div class="flex items-center gap-space-md">
+<h1 class="font-headline-md text-headline-md text-on-surface">Dec 30, 2026 Snapshot</h1>
+<div class="inline-flex items-center gap-1 macos-verified-text font-label-lg text-label-lg">
+<span class="material-symbols-outlined text-[15px]" style="font-variation-settings: 'FILL' 1;">verified_user</span>
+<span>Cryptographically Verified</span>
+</div>
+</div>
+<p class="font-mono-sm text-mono-sm text-on-surface-variant">@alice.bsky.social · .atprotodrivebackup</p>
+</div>
+</div>
+<!-- Right: Action Buttons -->
+<div class="flex items-center gap-space-sm">
+<button class="inline-flex items-center gap-1.5 px-space-md py-1.5 rounded-lg bg-surface-container-low border border-outline-variant text-on-surface font-label-lg text-label-lg hover:bg-surface-container-high active:scale-95 transition-all" type="button">
+<span class="material-symbols-outlined text-[15px] text-on-surface-variant">fact_check</span>
+<span>Verify Integrity</span>
+</button>
+<button class="inline-flex items-center gap-1.5 px-space-md py-1.5 rounded-lg bg-surface-container-low border border-outline-variant text-on-surface font-label-lg text-label-lg hover:bg-surface-container-high active:scale-95 transition-all" type="button">
+<span class="material-symbols-outlined text-[15px] text-on-surface-variant">folder_open</span>
+<span>Reveal in Finder</span>
+</button>
+<button class="inline-flex items-center gap-1.5 px-space-md py-1.5 rounded-lg macos-accent-bg font-label-lg text-label-lg hover:opacity-90 active:scale-95 transition-all" id="export-btn" type="button">
+<span class="material-symbols-outlined text-[15px]">ios_share</span>
+<span id="export-btn-label">Export Selected (4)</span>
+</button>
+</div>
+</section>
+<!-- 3. Single-Row Mode & Filter Toolbar -->
+<section class="bg-surface-container-low border-b border-outline-variant px-space-lg py-space-sm flex items-center justify-between shrink-0">
+<!-- Left: Segmented Inspector Mode Control -->
+<div class="inline-flex items-center p-0.5 rounded-lg bg-surface-container-lowest border border-outline-variant">
+<button class="px-space-md py-1 rounded macos-accent-bg font-label-lg text-label-lg transition-all" type="button">Diff</button>
+<button class="px-space-md py-1 rounded text-on-surface-variant hover:text-on-surface font-label-lg text-label-lg transition-all" type="button">Tree</button>
+<button class="px-space-md py-1 rounded text-on-surface-variant hover:text-on-surface font-label-lg text-label-lg transition-all" type="button">Raw JSON</button>
+</div>
+<!-- Center: Segmented Diff Filter -->
+<div class="inline-flex items-center p-0.5 rounded-lg bg-surface-container-lowest border border-outline-variant tabular-nums">
+<button class="filter-tab px-space-md py-1 rounded bg-surface-container-high text-on-surface font-label-lg text-label-lg transition-all" type="button">All 24</button>
+<button class="filter-tab px-space-md py-1 rounded text-on-surface-variant hover:text-on-surface font-label-lg text-label-lg transition-all" type="button">Added 6</button>
+<button class="filter-tab px-space-md py-1 rounded text-on-surface-variant hover:text-on-surface font-label-lg text-label-lg transition-all" type="button">Modified 14</button>
+<button class="filter-tab px-space-md py-1 rounded text-on-surface-variant hover:text-on-surface font-label-lg text-label-lg transition-all" type="button">Removed 4</button>
+</div>
+<!-- Right: Quiet Recessed Search Input -->
+<div class="relative w-56">
+<span class="material-symbols-outlined text-[15px] text-outline absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none">search</span>
+<input class="w-full pl-8 pr-space-sm py-1 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface placeholder-outline font-body-sm text-body-sm focus:outline-none focus:border-primary-container transition-colors" placeholder="Search records…" type="text"/>
+</div>
+</section>
+<!-- 4. Main Three-Pane Body -->
+<main class="flex-1 flex min-h-0 bg-surface">
+<!-- Left Pane: Collections (220px) -->
+<aside class="w-[220px] shrink-0 bg-surface-container-low/60 border-r border-outline-variant flex flex-col">
+<div class="px-space-md py-space-sm border-b border-outline-variant flex items-center justify-between">
+<span class="font-label-md text-label-md text-on-surface-variant uppercase tracking-wider">Collections · 4</span>
+</div>
+<nav class="p-space-xs space-y-0.5 overflow-y-auto flex-1">
+<button class="w-full flex items-center justify-between px-space-sm py-1.5 rounded-lg macos-accent-bg font-body-sm text-body-sm text-left" type="button">
+<span class="font-medium truncate">All Collections</span>
+<span class="font-mono-sm text-mono-sm tabular-nums opacity-90">24</span>
+</button>
+<button class="w-full flex items-center justify-between px-space-sm py-1.5 rounded-lg text-on-surface hover:bg-surface-container-high font-body-sm text-body-sm text-left transition-colors" type="button">
+<span class="font-mono-sm text-mono-sm truncate pr-2">app.bsky.feed.post</span>
+<span class="font-mono-sm text-mono-sm tabular-nums text-on-surface-variant shrink-0">+4 ~9 -2</span>
+</button>
+<button class="w-full flex items-center justify-between px-space-sm py-1.5 rounded-lg text-on-surface hover:bg-surface-container-high font-body-sm text-body-sm text-left transition-colors" type="button">
+<span class="font-mono-sm text-mono-sm truncate pr-2">app.bsky.graph.follow</span>
+<span class="font-mono-sm text-mono-sm tabular-nums text-on-surface-variant shrink-0">+2 ~3 -1</span>
+</button>
+<button class="w-full flex items-center justify-between px-space-sm py-1.5 rounded-lg text-on-surface hover:bg-surface-container-high font-body-sm text-body-sm text-left transition-colors" type="button">
+<span class="font-mono-sm text-mono-sm truncate pr-2">app.bsky.actor.profile</span>
+<span class="font-mono-sm text-mono-sm tabular-nums text-on-surface-variant shrink-0">~2</span>
+</button>
+<button class="w-full flex items-center justify-between px-space-sm py-1.5 rounded-lg text-on-surface hover:bg-surface-container-high font-body-sm text-body-sm text-left transition-colors" type="button">
+<span class="font-mono-sm text-mono-sm truncate pr-2">app.bsky.feed.like</span>
+<span class="font-mono-sm text-mono-sm tabular-nums text-on-surface-variant shrink-0">-1</span>
+</button>
+</nav>
+</aside>
+<!-- Middle Pane: Changed Records (280px) -->
+<section class="w-[280px] shrink-0 bg-surface border-r border-outline-variant flex flex-col">
+<div class="px-space-md py-space-sm border-b border-outline-variant flex items-center justify-between">
+<span class="font-label-md text-label-md text-on-surface-variant uppercase tracking-wider">Changed Records</span>
+<span class="font-mono-sm text-mono-sm text-outline tabular-nums">4 selected</span>
+</div>
+<div class="overflow-y-auto flex-1 divide-y divide-outline-variant/60">
+<!-- Selected Record Row -->
+<div class="record-row px-space-md py-space-sm flex items-start gap-space-sm macos-accent-bg cursor-pointer">
+<input checked="" class="macos-checkbox mt-0.5 record-checkbox" type="checkbox"/>
+<div class="flex-1 min-w-0">
+<div class="flex items-center justify-between gap-2">
+<span class="font-mono-md text-mono-md font-medium truncate">3lk4m8p2q9s2a</span>
+<span class="font-mono-sm text-mono-sm font-semibold">~</span>
+</div>
+<p class="font-mono-sm text-mono-sm opacity-85 truncate">app.bsky.feed.post</p>
+</div>
+</div>
+<!-- Record Row 2 -->
+<div class="record-row px-space-md py-space-sm flex items-start gap-space-sm hover:bg-surface-container-low cursor-pointer transition-colors">
+<input checked="" class="macos-checkbox mt-0.5 record-checkbox" type="checkbox"/>
+<div class="flex-1 min-w-0">
+<div class="flex items-center justify-between gap-2">
+<span class="font-mono-md text-mono-md text-on-surface truncate">3lk3z1q8w4e9b</span>
+<span class="font-mono-sm text-mono-sm diff-line-added-text font-semibold">+</span>
+</div>
+<p class="font-mono-sm text-mono-sm text-on-surface-variant truncate">app.bsky.feed.post</p>
+</div>
+</div>
+<!-- Record Row 3 -->
+<div class="record-row px-space-md py-space-sm flex items-start gap-space-sm hover:bg-surface-container-low cursor-pointer transition-colors">
+<input checked="" class="macos-checkbox mt-0.5 record-checkbox" type="checkbox"/>
+<div class="flex-1 min-w-0">
+<div class="flex items-center justify-between gap-2">
+<span class="font-mono-md text-mono-md text-on-surface truncate">3lk2n7x5c8v1d</span>
+<span class="font-mono-sm text-mono-sm text-tertiary font-semibold">~</span>
+</div>
+<p class="font-mono-sm text-mono-sm text-on-surface-variant truncate">app.bsky.graph.follow</p>
+</div>
+</div>
+<!-- Record Row 4 -->
+<div class="record-row px-space-md py-space-sm flex items-start gap-space-sm hover:bg-surface-container-low cursor-pointer transition-colors">
+<input checked="" class="macos-checkbox mt-0.5 record-checkbox" type="checkbox"/>
+<div class="flex-1 min-w-0">
+<div class="flex items-center justify-between gap-2">
+<span class="font-mono-md text-mono-md text-on-surface truncate">3lk1k4m9p2t6f</span>
+<span class="font-mono-sm text-mono-sm diff-line-removed-text font-semibold">-</span>
+</div>
+<p class="font-mono-sm text-mono-sm text-on-surface-variant truncate">app.bsky.feed.like</p>
+</div>
+</div>
+<!-- Additional quiet rows for realistic density -->
+<div class="record-row px-space-md py-space-sm flex items-start gap-space-sm hover:bg-surface-container-low cursor-pointer transition-colors">
+<input class="macos-checkbox mt-0.5 record-checkbox" type="checkbox"/>
+<div class="flex-1 min-w-0">
+<div class="flex items-center justify-between gap-2">
+<span class="font-mono-md text-mono-md text-on-surface truncate">3lk0p9v4b2n8x</span>
+<span class="font-mono-sm text-mono-sm diff-line-added-text font-semibold">+</span>
+</div>
+<p class="font-mono-sm text-mono-sm text-on-surface-variant truncate">app.bsky.graph.follow</p>
+</div>
+</div>
+<div class="record-row px-space-md py-space-sm flex items-start gap-space-sm hover:bg-surface-container-low cursor-pointer transition-colors">
+<input class="macos-checkbox mt-0.5 record-checkbox" type="checkbox"/>
+<div class="flex-1 min-w-0">
+<div class="flex items-center justify-between gap-2">
+<span class="font-mono-md text-mono-md text-on-surface truncate">self</span>
+<span class="font-mono-sm text-mono-sm text-tertiary font-semibold">~</span>
+</div>
+<p class="font-mono-sm text-mono-sm text-on-surface-variant truncate">app.bsky.actor.profile</p>
+</div>
+</div>
+</div>
+</section>
+<!-- Right Pane: Record Diff Inspector -->
+<section class="flex-1 min-w-0 bg-surface-container-lowest flex flex-col">
+<!-- Inspector Sub-Header -->
+<div class="px-space-lg py-space-sm bg-surface-container-low/40 border-b border-outline-variant flex items-center justify-between shrink-0">
+<div class="flex items-center gap-space-sm">
+<span class="font-mono-md text-mono-md text-on-surface font-medium">app.bsky.feed.post / 3lk4m8p2q9s2a</span>
+</div>
+<div class="flex items-center gap-space-md font-label-md text-label-md text-on-surface-variant tabular-nums">
+<span>Dec 28 Snapshot</span>
+<span class="material-symbols-outlined text-[14px] text-outline">arrow_forward</span>
+<span class="text-on-surface">Dec 30 Snapshot</span>
+</div>
+</div>
+<!-- Unified JSON Diff Canvas -->
+<div class="flex-1 overflow-y-auto py-space-md font-mono-md text-mono-md tabular-nums leading-6">
+<div class="flex px-space-lg hover:bg-surface-container-low/40">
+<span class="w-10 text-right pr-space-md text-outline select-none">1</span>
+<span class="w-10 text-right pr-space-md text-outline select-none">1</span>
+<span class="w-5 text-outline select-none"> </span>
+<span class="text-on-surface-variant">{</span>
+</div>
+<div class="flex px-space-lg hover:bg-surface-container-low/40">
+<span class="w-10 text-right pr-space-md text-outline select-none">2</span>
+<span class="w-10 text-right pr-space-md text-outline select-none">2</span>
+<span class="w-5 text-outline select-none"> </span>
+<span class="text-on-surface"> <span class="text-primary">"$type"</span>: <span class="text-secondary">"app.bsky.feed.post"</span>,</span>
+</div>
+<div class="flex px-space-lg hover:bg-surface-container-low/40">
+<span class="w-10 text-right pr-space-md text-outline select-none">3</span>
+<span class="w-10 text-right pr-space-md text-outline select-none">3</span>
+<span class="w-5 text-outline select-none"> </span>
+<span class="text-on-surface"> <span class="text-primary">"createdAt"</span>: <span class="text-secondary">"2026-12-28T14:22:09.412Z"</span>,</span>
+</div>
+<!-- Removed Line -->
+<div class="flex px-space-lg diff-line-removed">
+<span class="w-10 text-right pr-space-md diff-line-removed-text/70 select-none">4</span>
+<span class="w-10 text-right pr-space-md text-outline/30 select-none"></span>
+<span class="w-5 diff-line-removed-text select-none">-</span>
+<span class="diff-line-removed-text">  "text": "Testing local encrypted ATProto repository backups on macOS.",</span>
+</div>
+<!-- Added Line -->
+<div class="flex px-space-lg diff-line-added">
+<span class="w-10 text-right pr-space-md text-outline/30 select-none"></span>
+<span class="w-10 text-right pr-space-md diff-line-added-text/70 select-none">4</span>
+<span class="w-5 diff-line-added-text select-none">+</span>
+<span class="diff-line-added-text">  "text": "Testing local encrypted ATProto repository backups on macOS — verified.",</span>
+</div>
+<div class="flex px-space-lg hover:bg-surface-container-low/40">
+<span class="w-10 text-right pr-space-md text-outline select-none">5</span>
+<span class="w-10 text-right pr-space-md text-outline select-none">5</span>
+<span class="w-5 text-outline select-none"> </span>
+<span class="text-on-surface"> <span class="text-primary">"langs"</span>: [<span class="text-secondary">"en"</span>],</span>
+</div>
+<!-- Added Block -->
+<div class="flex px-space-lg diff-line-added">
+<span class="w-10 text-right pr-space-md text-outline/30 select-none"></span>
+<span class="w-10 text-right pr-space-md diff-line-added-text/70 select-none">6</span>
+<span class="w-5 diff-line-added-text select-none">+</span>
+<span class="diff-line-added-text">  "labels": {</span>
+</div>
+<div class="flex px-space-lg diff-line-added">
+<span class="w-10 text-right pr-space-md text-outline/30 select-none"></span>
+<span class="w-10 text-right pr-space-md diff-line-added-text/70 select-none">7</span>
+<span class="w-5 diff-line-added-text select-none">+</span>
+<span class="diff-line-added-text">    "$type": "com.atproto.label.defs#selfLabels",</span>
+</div>
+<div class="flex px-space-lg diff-line-added">
+<span class="w-10 text-right pr-space-md text-outline/30 select-none"></span>
+<span class="w-10 text-right pr-space-md diff-line-added-text/70 select-none">8</span>
+<span class="w-5 diff-line-added-text select-none">+</span>
+<span class="diff-line-added-text">    "values": []</span>
+</div>
+<div class="flex px-space-lg diff-line-added">
+<span class="w-10 text-right pr-space-md text-outline/30 select-none"></span>
+<span class="w-10 text-right pr-space-md diff-line-added-text/70 select-none">9</span>
+<span class="w-5 diff-line-added-text select-none">+</span>
+<span class="diff-line-added-text">  },</span>
+</div>
+<div class="flex px-space-lg hover:bg-surface-container-low/40">
+<span class="w-10 text-right pr-space-md text-outline select-none">6</span>
+<span class="w-10 text-right pr-space-md text-outline select-none">10</span>
+<span class="w-5 text-outline select-none"> </span>
+<span class="text-on-surface"> <span class="text-primary">"cid"</span>: <span class="text-secondary">"bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"</span></span>
+</div>
+<div class="flex px-space-lg hover:bg-surface-container-low/40">
+<span class="w-10 text-right pr-space-md text-outline select-none">7</span>
+<span class="w-10 text-right pr-space-md text-outline select-none">11</span>
+<span class="w-5 text-outline select-none"> </span>
+<span class="text-on-surface-variant">}</span>
+</div>
+</div>
+</section>
+</main>
+<!-- 5. Bottom Manifest Bar -->
+<footer class="h-8 bg-surface-container-low border-t border-outline-variant px-space-lg flex items-center justify-between shrink-0">
+<div class="flex items-center gap-space-sm font-mono-sm text-mono-sm text-on-surface-variant tabular-nums">
+<span>Snapshot Verification &amp; Manifest</span>
+<span class="text-outline-variant">·</span>
+<span>Commit <span class="text-on-surface">3lk4m8p</span></span>
+<span class="text-outline-variant">·</span>
+<span>SHA-256 <span class="text-on-surface">9f8a4c21e7…b30d</span></span>
+</div>
+<button class="macos-accent-text font-label-md text-label-md hover:underline active:opacity-75 transition-opacity" id="copy-sha-btn" type="button">
+        Copy SHA-256
+      </button>
+</footer>
+</div>
+<script>
+    // Update Export Selected (N) count dynamically when checkboxes change
+    const checkboxes = document.querySelectorAll('.record-checkbox');
+    const exportLabel = document.getElementById('export-btn-label');
+
+    function updateSelectedCount() {
+      const count = Array.from(checkboxes).filter(cb => cb.checked).length;
+      exportLabel.textContent = `Export Selected (${count})`;
+    }
+
+    checkboxes.forEach(cb => {
+      cb.addEventListener('change', (e) => {
+        e.stopPropagation();
+        updateSelectedCount();
+      });
+    });
+
+    // Copy SHA-256 feedback
+    const copyBtn = document.getElementById('copy-sha-btn');
+    copyBtn.addEventListener('click', () => {
+      const original = copyBtn.textContent;
+      copyBtn.textContent = 'Copied';
+      setTimeout(() => {
+        copyBtn.textContent = original;
+      }, 1500);
+    });
+  </script>
+</body></html>

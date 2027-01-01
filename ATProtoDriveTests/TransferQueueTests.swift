@@ -39,6 +39,10 @@ private actor AttemptCounter {
         count += 1
         return count
     }
+
+    func current() -> Int {
+        count
+    }
 }
 
 private actor BoolBox {
@@ -1022,6 +1026,575 @@ struct TransferQueueTests {
         #expect(persisted.first?.state == .completed)
     }
 
+    @Test("TransferStore writes compact JSON and remains backward compatible with legacy pretty-printed files")
+    func compactJSONAndLegacyCompatibility() throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-store-compact-json")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let record = TransferJobRecord(
+            kind: .blobDownload,
+            title: "compact.bin",
+            state: .completed,
+            bytesCompleted: 64,
+            totalBytes: 64,
+            destinationPath: "/tmp/compact.bin",
+            createdAt: baseDate,
+            updatedAt: baseDate
+        )
+
+        let store = TransferStore(fileURL: fileURL)
+        try store.save([record])
+
+        let compactData = try Data(contentsOf: fileURL)
+        let compactText = try #require(String(data: compactData, encoding: .utf8))
+        #expect(!compactText.contains("\n"))
+        #expect(try store.load(normalizeInFlight: false) == [record])
+
+        // Write legacy pretty-printed JSON and verify seamless decoding.
+        let legacyEncoder = JSONEncoder()
+        legacyEncoder.dateEncodingStrategy = .iso8601
+        legacyEncoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let legacyData = try legacyEncoder.encode([record])
+        try legacyData.write(to: fileURL, options: [.atomic])
+
+        let reloadedLegacy = try store.load(normalizeInFlight: false)
+        #expect(reloadedLegacy == [record])
+    }
+
+    @Test("automatic finished-history retention prunes older completed entries while keeping active and attention jobs")
+    func automaticFinishedHistoryRetention() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-retention")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let oldestCompleted = TransferJobRecord(
+            kind: .blobDownload,
+            title: "completed-1",
+            state: .completed,
+            createdAt: baseDate.addingTimeInterval(1),
+            updatedAt: baseDate.addingTimeInterval(1)
+        )
+        let cancelledMid = TransferJobRecord(
+            kind: .blobDownload,
+            title: "cancelled-2",
+            state: .cancelled,
+            createdAt: baseDate.addingTimeInterval(2),
+            updatedAt: baseDate.addingTimeInterval(2)
+        )
+        let newestCompleted = TransferJobRecord(
+            kind: .blobDownload,
+            title: "completed-3",
+            state: .completed,
+            createdAt: baseDate.addingTimeInterval(3),
+            updatedAt: baseDate.addingTimeInterval(3)
+        )
+        let oldFailed = TransferJobRecord(
+            kind: .blobDownload,
+            title: "failed-old",
+            state: .failed,
+            errorMessage: "Network lost",
+            createdAt: baseDate,
+            updatedAt: baseDate
+        )
+        let oldInterrupted = TransferJobRecord(
+            kind: .blobDownload,
+            title: "interrupted-old",
+            state: .interrupted,
+            errorMessage: TransferStore.relaunchInterruptionMessage,
+            createdAt: baseDate.addingTimeInterval(-1),
+            updatedAt: baseDate.addingTimeInterval(-1)
+        )
+
+        let store = TransferStore(fileURL: fileURL)
+        try store.save([oldestCompleted, cancelledMid, newestCompleted, oldFailed, oldInterrupted])
+
+        let queue = TransferQueue(
+            store: store,
+            restoreOnInit: false,
+            maxFinishedHistoryCount: 3
+        )
+        let activeStarted = AsyncSignal()
+        let activeRelease = AsyncSignal()
+        let activeID = queue.enqueueAndRun(kind: .blobDownload, title: "active-job") { _ in
+            await activeStarted.signal()
+            await activeRelease.wait()
+            return nil
+        }
+        await activeStarted.wait()
+
+        await queue.restore()
+        await queue.flushPersistence()
+
+        // Active job must remain intact, plus at most 3 finished jobs prioritizing failed/interrupted + newest completed.
+        #expect(queue.activeCount == 1)
+        #expect(queue.finishedCount == 3)
+        let keptIDs = Set(queue.jobs.map(\.id))
+        #expect(keptIDs.contains(activeID))
+        #expect(keptIDs.contains(oldFailed.id))
+        #expect(keptIDs.contains(oldInterrupted.id))
+        #expect(keptIDs.contains(newestCompleted.id))
+        #expect(!keptIDs.contains(oldestCompleted.id))
+        #expect(!keptIDs.contains(cancelledMid.id))
+
+        await activeRelease.signal()
+        await queue.waitForJob(id: activeID)
+
+        // After active job completes, total finished stays bounded at 3 (newest completed replaces older completed).
+        #expect(queue.finishedCount == 3)
+        #expect(queue.job(id: activeID)?.state == .completed)
+        #expect(queue.job(id: oldFailed.id) != nil)
+        #expect(queue.job(id: oldInterrupted.id) != nil)
+        #expect(queue.job(id: newestCompleted.id) == nil)
+
+        // Manual Clear Finished still removes all remaining finished records.
+        queue.clearFinished()
+        await queue.flushPersistence()
+        #expect(queue.jobs.isEmpty)
+        #expect(try store.load(normalizeInFlight: false).isEmpty)
+    }
+
+    @Test("saturated failure limit keeps preview terminal URL available to waiters while preserving retryable failures")
+    func saturatedFailureLimitPreservesPreviewResultAndRetryableWork() async throws {
+        // Default 200-entry limit saturated with retryable failures.
+        let defaultQueue = TransferQueue.inMemory()
+        var seededFailedIDs: [UUID] = []
+        seededFailedIDs.reserveCapacity(TransferQueue.defaultMaxFinishedHistoryCount)
+        for index in 0..<TransferQueue.defaultMaxFinishedHistoryCount {
+            let failedID = defaultQueue.enqueueAndRun(
+                kind: .blobDownload,
+                title: "failed-\(index)",
+                allowRetry: true
+            ) { _ in
+                throw TransferTestError.transientFailure
+            }
+            seededFailedIDs.append(failedID)
+        }
+        for failedID in seededFailedIDs {
+            await defaultQueue.waitForJob(id: failedID)
+        }
+
+        #expect(defaultQueue.finishedCount == TransferQueue.defaultMaxFinishedHistoryCount)
+        #expect(defaultQueue.retryableCount == TransferQueue.defaultMaxFinishedHistoryCount)
+
+        let previewURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("preview-saturated-\(UUID().uuidString).png")
+        let previewID = defaultQueue.enqueueAndRun(
+            kind: .blobPreview,
+            title: "preview.png"
+        ) { _ in
+            previewURL
+        }
+        let finishedPreviewRecord = await defaultQueue.waitForJob(id: previewID)
+        let finishedPreview = try #require(finishedPreviewRecord)
+        #expect(finishedPreview.state == .completed)
+        #expect(finishedPreview.destinationURL == previewURL)
+        #expect(defaultQueue.terminalResult(for: previewID) == finishedPreview)
+        #expect(defaultQueue.job(id: previewID) == nil)
+        #expect(defaultQueue.finishedCount == TransferQueue.defaultMaxFinishedHistoryCount)
+        #expect(defaultQueue.retryableCount == TransferQueue.defaultMaxFinishedHistoryCount)
+        #expect(seededFailedIDs.allSatisfy { defaultQueue.canRetry(jobID: $0) })
+
+        // Limit of 1 with one retryable failure also preserves both preview URL and retryable failure.
+        let singleQueue = TransferQueue.inMemory(maxFinishedHistoryCount: 1)
+        let singleFailedID = singleQueue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "single-failed",
+            allowRetry: true
+        ) { _ in
+            throw TransferTestError.transientFailure
+        }
+        await singleQueue.waitForJob(id: singleFailedID)
+
+        let singlePreviewURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("preview-single-\(UUID().uuidString).png")
+        let singlePreviewID = singleQueue.enqueueAndRun(
+            kind: .blobPreview,
+            title: "single-preview.png"
+        ) { _ in
+            singlePreviewURL
+        }
+        let singleFinishedRecord = await singleQueue.waitForJob(id: singlePreviewID)
+        let singleFinished = try #require(singleFinishedRecord)
+        #expect(singleFinished.state == .completed)
+        #expect(singleFinished.destinationURL == singlePreviewURL)
+        #expect(singleQueue.job(id: singlePreviewID) == nil)
+        #expect(singleQueue.job(id: singleFailedID)?.state == .failed)
+        #expect(singleQueue.canRetry(jobID: singleFailedID))
+    }
+
+    @Test("saturated failure limit preserves successful download feedback instead of reporting history cleared")
+    func saturatedFailureLimitPreservesDownloadFeedbackAndRetryableWork() async throws {
+        let queue = TransferQueue.inMemory(maxFinishedHistoryCount: 1)
+        let failedID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "existing-failed",
+            allowRetry: true
+        ) { _ in
+            throw TransferTestError.transientFailure
+        }
+        await queue.waitForJob(id: failedID)
+
+        let destinationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("verified-report.pdf")
+        let downloadID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "verified-report.pdf",
+            allowRetry: false
+        ) { _ in
+            destinationURL
+        }
+        let tracking = BlobDownloadFeedback.tracking(downloadID)
+        let finishedRecord = await queue.waitForJob(id: downloadID)
+        let finished = try #require(finishedRecord)
+
+        #expect(finished.state == .completed)
+        #expect(finished.destinationURL == destinationURL)
+        #expect(tracking.resolved(for: finished) == .saved("verified-report.pdf"))
+        #expect(tracking.resolved(in: queue) == .saved("verified-report.pdf"))
+        #expect(queue.job(id: downloadID) == nil)
+        #expect(queue.finishedCount == 1)
+        #expect(queue.job(id: failedID)?.state == .failed)
+        #expect(queue.canRetry(jobID: failedID))
+
+        // Explicit Clear Finished still clears terminal results so cleared feedback remains accurate.
+        queue.clearFinished()
+        #expect(queue.terminalResult(for: downloadID) == nil)
+        #expect(tracking.resolved(in: queue) == .cleared)
+    }
+
+    @Test("200 and 201 pending jobs survive relaunch normalization and a second restore without pruning")
+    func pendingJobsSurviveRelaunchAndSecondRestoreAcrossHistoryCap() async throws {
+        for pendingCount in [200, 201] {
+            let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-pending-\(pendingCount)")
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+            let pendingRecords: [TransferJobRecord] = (0..<pendingCount).map { index in
+                TransferJobRecord(
+                    kind: .backupExport,
+                    title: "local-export-\(index).atdlock",
+                    state: index.isMultiple(of: 2) ? .running : .queued,
+                    destinationPath: "/tmp/local-export-\(index).atdlock",
+                    createdAt: baseDate.addingTimeInterval(TimeInterval(index)),
+                    updatedAt: baseDate.addingTimeInterval(TimeInterval(index))
+                )
+            }
+            let expectedIDs = Set(pendingRecords.map(\.id))
+
+            let store = TransferStore(fileURL: fileURL)
+            try store.save(pendingRecords)
+
+            // First relaunch restore: all pending jobs normalize to .interrupted and none are pruned.
+            let firstQueue = TransferQueue(store: store, restoreOnInit: false)
+            await firstQueue.restore()
+            await firstQueue.flushPersistence()
+
+            #expect(firstQueue.lastPersistenceError == nil)
+            #expect(firstQueue.jobs.count == pendingCount)
+            #expect(Set(firstQueue.jobs.map(\.id)) == expectedIDs)
+            #expect(firstQueue.jobs.allSatisfy { $0.state == .interrupted && $0.isRelaunchInterrupted })
+
+            let persistedAfterFirst = try store.load(normalizeInFlight: false)
+            #expect(persistedAfterFirst.count == pendingCount)
+            #expect(Set(persistedAfterFirst.map(\.id)) == expectedIDs)
+            #expect(persistedAfterFirst.allSatisfy { $0.state == .interrupted })
+
+            // Second relaunch restore: all interrupted jobs remain intact with no spurious rewrite.
+            let secondProbe = TransferStoreIOProbe()
+            let secondStore = TransferStore(
+                fileURL: fileURL,
+                readData: { url in
+                    secondProbe.recordRead(onMainThread: Thread.isMainThread)
+                    return try TransferStore.defaultReadData(from: url)
+                },
+                writeData: { data, url in
+                    secondProbe.recordWrite(onMainThread: Thread.isMainThread)
+                    try TransferStore.defaultWriteData(data, to: url)
+                }
+            )
+            let secondQueue = TransferQueue(store: secondStore, restoreOnInit: false)
+            await secondQueue.restore()
+            await secondQueue.flushPersistence()
+
+            let secondSnapshot = secondProbe.snapshot
+            #expect(secondSnapshot.readCount == 1)
+            #expect(secondSnapshot.writeCount == 0)
+            #expect(secondQueue.lastPersistenceError == nil)
+            #expect(secondQueue.jobs.count == pendingCount)
+            #expect(Set(secondQueue.jobs.map(\.id)) == expectedIDs)
+            #expect(secondQueue.jobs.allSatisfy { $0.state == .interrupted && $0.isRelaunchInterrupted })
+        }
+    }
+
+    @Test("mixed completed and cancelled history is pruned while preserving all 201 recoverable jobs across restores")
+    func mixedCompletedAndCancelledHistoryPrunedWithoutDroppingRecoverableWork() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-mixed-history")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let pendingRecords: [TransferJobRecord] = (0..<201).map { index in
+            TransferJobRecord(
+                kind: .backupExport,
+                title: "export-\(index).atdlock",
+                state: .running,
+                createdAt: baseDate.addingTimeInterval(TimeInterval(index)),
+                updatedAt: baseDate.addingTimeInterval(TimeInterval(index))
+            )
+        }
+        let disposableRecords: [TransferJobRecord] = (0..<12).map { index in
+            TransferJobRecord(
+                kind: .blobDownload,
+                title: "disposable-\(index).bin",
+                state: index.isMultiple(of: 2) ? .completed : .cancelled,
+                createdAt: baseDate.addingTimeInterval(TimeInterval(500 + index)),
+                updatedAt: baseDate.addingTimeInterval(TimeInterval(500 + index))
+            )
+        }
+
+        let store = TransferStore(fileURL: fileURL)
+        try store.save(pendingRecords + disposableRecords)
+
+        let queue = TransferQueue(store: store, restoreOnInit: false)
+        await queue.restore()
+        await queue.flushPersistence()
+
+        let expectedRecoverableIDs = Set(pendingRecords.map(\.id))
+        let disposableIDs = Set(disposableRecords.map(\.id))
+
+        #expect(queue.lastPersistenceError == nil)
+        #expect(queue.jobs.count == 201)
+        #expect(Set(queue.jobs.map(\.id)) == expectedRecoverableIDs)
+        #expect(queue.jobs.allSatisfy { $0.state == .interrupted })
+        #expect(disposableIDs.isDisjoint(with: Set(queue.jobs.map(\.id))))
+
+        // Second restore preserves all 201 interrupted jobs from disk.
+        let secondQueue = TransferQueue(store: store, restoreOnInit: false)
+        await secondQueue.restore()
+        await secondQueue.flushPersistence()
+        #expect(secondQueue.jobs.count == 201)
+        #expect(Set(secondQueue.jobs.map(\.id)) == expectedRecoverableIDs)
+
+        // When recoverable count is below maxFinishedHistoryCount, newest mixed completed/cancelled entries fill remaining slots.
+        let partialInterrupted = [
+            TransferJobRecord(
+                kind: .backupExport,
+                title: "interrupted-a",
+                state: .interrupted,
+                createdAt: baseDate,
+                updatedAt: baseDate
+            ),
+            TransferJobRecord(
+                kind: .backupExport,
+                title: "interrupted-b",
+                state: .interrupted,
+                createdAt: baseDate.addingTimeInterval(1),
+                updatedAt: baseDate.addingTimeInterval(1)
+            )
+        ]
+        let oldestCompleted = TransferJobRecord(
+            kind: .blobDownload,
+            title: "completed-old",
+            state: .completed,
+            createdAt: baseDate.addingTimeInterval(2),
+            updatedAt: baseDate.addingTimeInterval(2)
+        )
+        let oldestCancelled = TransferJobRecord(
+            kind: .blobDownload,
+            title: "cancelled-old",
+            state: .cancelled,
+            createdAt: baseDate.addingTimeInterval(3),
+            updatedAt: baseDate.addingTimeInterval(3)
+        )
+        let newestCancelled = TransferJobRecord(
+            kind: .blobDownload,
+            title: "cancelled-new",
+            state: .cancelled,
+            createdAt: baseDate.addingTimeInterval(4),
+            updatedAt: baseDate.addingTimeInterval(4)
+        )
+        let newestCompleted = TransferJobRecord(
+            kind: .blobDownload,
+            title: "completed-new",
+            state: .completed,
+            createdAt: baseDate.addingTimeInterval(5),
+            updatedAt: baseDate.addingTimeInterval(5)
+        )
+
+        let pruned = TransferStore.pruneFinishedHistory(
+            partialInterrupted + [oldestCompleted, oldestCancelled, newestCancelled, newestCompleted],
+            maxFinishedCount: 4
+        )
+        let keptIDs = Set(pruned.records.map(\.id))
+        #expect(keptIDs == Set(partialInterrupted.map(\.id) + [newestCancelled.id, newestCompleted.id]))
+        #expect(pruned.prunedIDs == Set([oldestCompleted.id, oldestCancelled.id]))
+    }
+
+    @Test("TransferStore and TransferQueue enforce bounded persistence and surface capacity errors without losing pending work")
+    func boundedPersistenceSurfacesCapacityErrorsBeforeLosingPendingWork() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-store-capacity")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let initialRecords: [TransferJobRecord] = (0..<2).map { index in
+            TransferJobRecord(
+                kind: .backupExport,
+                title: "job-\(index).atdlock",
+                state: .interrupted,
+                createdAt: baseDate.addingTimeInterval(TimeInterval(index)),
+                updatedAt: baseDate.addingTimeInterval(TimeInterval(index))
+            )
+        }
+        let tightRecordStore = TransferStore(fileURL: fileURL, maxPersistedRecordCount: 2)
+        try tightRecordStore.save(initialRecords)
+        let originalData = try Data(contentsOf: fileURL)
+
+        // Exceeding record limit throws TransferStoreError.recordLimitExceeded without overwriting disk.
+        let thirdRecord = TransferJobRecord(
+            kind: .backupExport,
+            title: "job-2.atdlock",
+            state: .queued,
+            createdAt: baseDate.addingTimeInterval(2),
+            updatedAt: baseDate.addingTimeInterval(2)
+        )
+        #expect(throws: TransferStoreError.recordLimitExceeded(count: 3, limit: 2)) {
+            try tightRecordStore.save(initialRecords + [thirdRecord])
+        }
+        #expect(try Data(contentsOf: fileURL) == originalData)
+
+        // Exceeding byte limit throws TransferStoreError.payloadSizeLimitExceeded without overwriting disk.
+        let tightBytesStore = TransferStore(fileURL: fileURL, maxPersistedBytes: 32)
+        do {
+            try tightBytesStore.save(initialRecords)
+            Issue.record("Expected payloadSizeLimitExceeded when encoded JSON exceeds maxPersistedBytes")
+        } catch let error as TransferStoreError {
+            guard case let .payloadSizeLimitExceeded(byteCount, limit) = error else {
+                Issue.record("Unexpected TransferStoreError case: \(error)")
+                return
+            }
+            #expect(byteCount > 32)
+            #expect(limit == 32)
+        }
+        #expect(try Data(contentsOf: fileURL) == originalData)
+
+        // TransferQueue surfaces capacity error before dropping a pending operation, and recovers once user clears space.
+        let queue = TransferQueue(store: tightRecordStore, restoreOnInit: false)
+        await queue.restore()
+        #expect(queue.jobs.count == 2)
+        #expect(queue.lastPersistenceError == nil)
+
+        let started = AsyncSignal()
+        let release = AsyncSignal()
+        let pendingID = queue.enqueueAndRun(kind: .backupExport, title: "pending-over-capacity.atdlock") { _ in
+            await started.signal()
+            await release.wait()
+            return nil
+        }
+        await started.wait()
+        await queue.flushPersistence()
+
+        // All 3 jobs remain in memory (none disposed), disk keeps the prior 2 records, and lastPersistenceError is surfaced.
+        #expect(queue.jobs.count == 3)
+        #expect(queue.job(id: pendingID)?.state.isActive == true)
+        #expect(queue.lastPersistenceError?.contains("capacity exceeded") == true)
+        #expect(try tightRecordStore.load(normalizeInFlight: false).count == 2)
+
+        // Dismissing one interrupted job brings the queue back within capacity and clears the error.
+        queue.dismiss(jobID: initialRecords[0].id)
+        await queue.flushPersistence()
+        #expect(queue.lastPersistenceError == nil)
+        #expect(queue.jobs.count == 2)
+        #expect(Set(try tightRecordStore.load(normalizeInFlight: false).map(\.id)) == Set([initialRecords[1].id, pendingID]))
+
+        await release.signal()
+        await queue.waitForJob(id: pendingID)
+
+        // Disposable completed history is pruned first so a new pending job persists cleanly within maxPersistedRecordCount.
+        let (root2, fileURL2) = try Self.makeTempStoreURL(prefix: "transfer-store-disposable-room")
+        defer { try? FileManager.default.removeItem(at: root2) }
+        let disposableOnly = (0..<2).map { index in
+            TransferJobRecord(
+                kind: .blobDownload,
+                title: "done-\(index).bin",
+                state: .completed,
+                createdAt: baseDate.addingTimeInterval(TimeInterval(index)),
+                updatedAt: baseDate.addingTimeInterval(TimeInterval(index))
+            )
+        }
+        let roomStore = TransferStore(fileURL: fileURL2, maxPersistedRecordCount: 2)
+        try roomStore.save(disposableOnly)
+        let roomQueue = TransferQueue(store: roomStore, restoreOnInit: false, maxFinishedHistoryCount: 200)
+        await roomQueue.restore()
+
+        let roomStarted = AsyncSignal()
+        let roomRelease = AsyncSignal()
+        let newActiveID = roomQueue.enqueueAndRun(kind: .backupExport, title: "needs-room.atdlock") { _ in
+            await roomStarted.signal()
+            await roomRelease.wait()
+            return nil
+        }
+        await roomStarted.wait()
+        await roomQueue.flushPersistence()
+
+        #expect(roomQueue.lastPersistenceError == nil)
+        #expect(roomQueue.jobs.count == 2)
+        #expect(roomQueue.job(id: newActiveID)?.state.isActive == true)
+        #expect(roomQueue.job(id: disposableOnly[1].id) != nil)
+        #expect(roomQueue.job(id: disposableOnly[0].id) == nil)
+
+        await roomRelease.signal()
+        await roomQueue.waitForJob(id: newActiveID)
+    }
+
+    @Test("account removal across the 200-entry cap parks all matching jobs without pruning them")
+    func accountRemovalPreservesAllParkedJobsAcrossHistoryCap() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-account-removal-201")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let disposableCompleted = TransferJobRecord(
+            kind: .blobDownload,
+            title: "old-completed.bin",
+            state: .completed,
+            createdAt: baseDate,
+            updatedAt: baseDate
+        )
+        let store = TransferStore(fileURL: fileURL)
+        try store.save([disposableCompleted])
+
+        let queue = TransferQueue(store: store, restoreOnInit: false)
+        await queue.restore()
+
+        var activeIDs: [UUID] = []
+        activeIDs.reserveCapacity(201)
+        for index in 0..<201 {
+            let jobID = queue.enqueueAndRun(
+                kind: .backupExport,
+                title: "account-export-\(index).atdlock",
+                requiredAccountDIDs: ["did:plc:removed"],
+                allowRetry: true
+            ) { _ in
+                try await Task.sleep(for: .seconds(60))
+                return nil
+            }
+            activeIDs.append(jobID)
+        }
+
+        let receipt = await queue.markAccountsUnavailable(["did:plc:removed"])
+        #expect(receipt.parkedJobIDs.count == 201)
+        #expect(Set(receipt.parkedJobIDs) == Set(activeIDs))
+        #expect(queue.lastPersistenceError == nil)
+        #expect(queue.jobs.count == 201)
+        #expect(queue.job(id: disposableCompleted.id) == nil)
+        #expect(queue.jobs.allSatisfy { $0.isAccountRemovalInterrupted })
+        #expect(activeIDs.allSatisfy { !queue.canRetry(jobID: $0) && !queue.canResume(jobID: $0) })
+
+        let persisted = try store.load(normalizeInFlight: false)
+        #expect(persisted.count == 201)
+        #expect(Set(persisted.map(\.id)) == Set(activeIDs))
+        #expect(persisted.allSatisfy { $0.isAccountRemovalInterrupted })
+    }
+
     @Test("out-of-order immediate write flushes newer pending debounced snapshot immediately without waiting for timer")
     func immediateWriteNotDelayedByNewerDebouncedRevision() async throws {
         let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-actor-hop-race")
@@ -1314,7 +1887,12 @@ struct TransferQueueTests {
                 try TransferStore.defaultWriteData(data, to: url)
             }
         )
-        #expect(throws: PrivateFileStorage.ReadError.tooLarge(maximumBytes: TransferStore.maximumFileBytes)) {
+        #expect(
+            throws: TransferStoreError.payloadSizeLimitExceeded(
+                byteCount: TransferStore.maximumFileBytes + 1,
+                limit: TransferStore.maximumFileBytes
+            )
+        ) {
             try probedStore.save([oversizedRecord])
         }
         #expect(probe.snapshot.writeCount == 0)
@@ -1581,6 +2159,358 @@ struct TransferQueueTests {
         #expect(parked.state == .interrupted)
         #expect(parked.phaseDescription == nil)
         #expect(parked.effectivePhaseLabel == "Interrupted")
+    }
+
+    @Test("Scoped clearCompleted removes only matching completed jobs across Local Only, single-account, multi-account, and All Accounts")
+    func scopedClearCompletedPreservesOtherAccounts() async throws {
+        let queue = TransferQueue.inMemory()
+        let aliceScope = ActivityAccountScope.account("did:plc:alice")
+        let bobScope = ActivityAccountScope.account("did:plc:bob")
+
+        let localCompletedID = queue.enqueueAndRun(kind: .backupExport, title: "local-done.atdlock") { _ in nil }
+        await queue.waitForJob(id: localCompletedID)
+
+        let aliceCompletedID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "alice-done.jpg",
+            requiredAccountDIDs: ["did:plc:alice"]
+        ) { _ in nil }
+        await queue.waitForJob(id: aliceCompletedID)
+
+        let bobCompletedID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "bob-done.jpg",
+            requiredAccountDIDs: ["did:plc:bob"]
+        ) { _ in nil }
+        await queue.waitForJob(id: bobCompletedID)
+
+        let sharedCompletedID = queue.enqueueAndRun(
+            kind: .backupExport,
+            title: "shared-done.atdlock",
+            requiredAccountDIDs: ["did:plc:alice", "did:plc:bob"]
+        ) { _ in nil }
+        await queue.waitForJob(id: sharedCompletedID)
+
+        let aliceFailedID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "alice-failed.jpg",
+            requiredAccountDIDs: ["did:plc:alice"]
+        ) { _ in
+            throw TransferTestError.transientFailure
+        }
+        await queue.waitForJob(id: aliceFailedID)
+
+        #expect(queue.completedCount == 4)
+        #expect(queue.completedCount(matching: ActivityAccountScope.allAccounts.matches) == 4)
+        #expect(queue.completedCount(matching: ActivityAccountScope.localOnly.matches) == 1)
+        #expect(queue.completedCount(matching: aliceScope.matches) == 2)
+        #expect(queue.completedCount(matching: bobScope.matches) == 2)
+
+        queue.clearCompleted(matching: ActivityAccountScope.localOnly.matches)
+        #expect(queue.job(id: localCompletedID) == nil)
+        #expect(queue.job(id: aliceCompletedID) != nil)
+        #expect(queue.job(id: bobCompletedID) != nil)
+        #expect(queue.job(id: sharedCompletedID) != nil)
+        #expect(queue.job(id: aliceFailedID) != nil)
+        #expect(queue.completedCount(matching: ActivityAccountScope.localOnly.matches) == 0)
+        #expect(queue.completedCount == 3)
+
+        queue.clearCompleted(matching: aliceScope.matches)
+        #expect(queue.job(id: aliceCompletedID) == nil)
+        #expect(queue.job(id: sharedCompletedID) == nil)
+        #expect(queue.job(id: bobCompletedID)?.state == .completed)
+        #expect(queue.job(id: aliceFailedID)?.state == .failed)
+        #expect(queue.canRetry(jobID: aliceFailedID))
+        #expect(queue.completedCount(matching: aliceScope.matches) == 0)
+        #expect(queue.completedCount(matching: bobScope.matches) == 1)
+
+        queue.clearCompleted(matching: ActivityAccountScope.allAccounts.matches)
+        #expect(queue.job(id: bobCompletedID) == nil)
+        #expect(queue.job(id: aliceFailedID)?.state == .failed)
+        #expect(queue.completedCount == 0)
+    }
+
+    @Test("Scoped clearFinished deletes only matching finished jobs and preserves hidden accounts' retry state")
+    func scopedClearFinishedPreservesHiddenAccountsAndRetryState() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-scoped-clear-finished")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let aliceStarted = AsyncSignal()
+        let aliceRelease = AsyncSignal()
+        let queue = TransferQueue(store: TransferStore(fileURL: fileURL))
+        let aliceScope = ActivityAccountScope.account("did:plc:alice")
+        let bobScope = ActivityAccountScope.account("did:plc:bob")
+
+        let localCompletedID = queue.enqueueAndRun(kind: .backupExport, title: "local-done.atdlock") { _ in nil }
+        await queue.waitForJob(id: localCompletedID)
+
+        let localFailedID = queue.enqueueAndRun(kind: .backupExport, title: "local-failed.atdlock") { _ in
+            throw TransferTestError.transientFailure
+        }
+        await queue.waitForJob(id: localFailedID)
+
+        let aliceCompletedID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "alice-done.png",
+            requiredAccountDIDs: ["did:plc:alice"]
+        ) { _ in nil }
+        await queue.waitForJob(id: aliceCompletedID)
+
+        let aliceFailedID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "alice-failed.png",
+            requiredAccountDIDs: ["did:plc:alice"]
+        ) { _ in
+            throw TransferTestError.transientFailure
+        }
+        await queue.waitForJob(id: aliceFailedID)
+
+        let aliceActiveID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "alice-active.png",
+            requiredAccountDIDs: ["did:plc:alice"]
+        ) { _ in
+            await aliceStarted.signal()
+            await aliceRelease.wait()
+            return nil
+        }
+        await aliceStarted.wait()
+
+        let bobCompletedID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "bob-done.png",
+            requiredAccountDIDs: ["did:plc:bob"]
+        ) { _ in nil }
+        await queue.waitForJob(id: bobCompletedID)
+
+        let bobFailedID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "bob-failed.png",
+            requiredAccountDIDs: ["did:plc:bob"]
+        ) { _ in
+            throw TransferTestError.transientFailure
+        }
+        await queue.waitForJob(id: bobFailedID)
+
+        #expect(queue.finishedCount == 6)
+        #expect(queue.finishedCount(matching: ActivityAccountScope.localOnly.matches) == 2)
+        #expect(queue.finishedCount(matching: aliceScope.matches) == 2)
+        #expect(queue.finishedCount(matching: bobScope.matches) == 2)
+        #expect(queue.retryableCount == 3)
+        #expect(queue.retryableCount(matching: ActivityAccountScope.localOnly.matches) == 1)
+        #expect(queue.retryableCount(matching: aliceScope.matches) == 1)
+        #expect(queue.retryableCount(matching: bobScope.matches) == 1)
+
+        // Clearing Alice's finished jobs removes only Alice's finished records and retry closures.
+        queue.clearFinished(matching: aliceScope.matches)
+        #expect(queue.job(id: aliceCompletedID) == nil)
+        #expect(queue.job(id: aliceFailedID) == nil)
+        #expect(!queue.canRetry(jobID: aliceFailedID))
+        #expect(queue.job(id: aliceActiveID)?.state.isActive == true)
+        #expect(queue.job(id: localCompletedID) != nil)
+        #expect(queue.job(id: localFailedID) != nil)
+        #expect(queue.canRetry(jobID: localFailedID))
+        #expect(queue.job(id: bobCompletedID) != nil)
+        #expect(queue.job(id: bobFailedID) != nil)
+        #expect(queue.canRetry(jobID: bobFailedID))
+
+        // Clearing Local Only removes local finished records while preserving Bob's records and retry state.
+        queue.clearFinished(matching: ActivityAccountScope.localOnly.matches)
+        #expect(queue.job(id: localCompletedID) == nil)
+        #expect(queue.job(id: localFailedID) == nil)
+        #expect(!queue.canRetry(jobID: localFailedID))
+        #expect(queue.job(id: bobCompletedID) != nil)
+        #expect(queue.job(id: bobFailedID) != nil)
+        #expect(queue.canRetry(jobID: bobFailedID))
+
+        await queue.flushPersistence()
+        let persisted = try TransferStore(fileURL: fileURL).load(normalizeInFlight: false)
+        #expect(Set(persisted.map(\.id)) == Set([aliceActiveID, bobCompletedID, bobFailedID]))
+
+        // Clearing All Accounts removes Bob's remaining finished jobs while keeping Alice's active job.
+        queue.clearFinished(matching: ActivityAccountScope.allAccounts.matches)
+        #expect(queue.jobs.map(\.id) == [aliceActiveID])
+        #expect(!queue.canRetry(jobID: bobFailedID))
+
+        await aliceRelease.signal()
+        await queue.waitForJob(id: aliceActiveID)
+    }
+
+    @Test("Scoped retryAllRetryable restarts only retryable jobs matching the active account scope")
+    func scopedRetryAllRetryableOnlyRestartsMatchingScope() async throws {
+        let queue = TransferQueue.inMemory()
+        let localAttempts = AttemptCounter()
+        let aliceAttempts = AttemptCounter()
+        let bobAttempts = AttemptCounter()
+        let aliceScope = ActivityAccountScope.account("did:plc:alice")
+        let bobScope = ActivityAccountScope.account("did:plc:bob")
+
+        let localID = queue.enqueueAndRun(kind: .backupExport, title: "local.atdlock") { _ in
+            if await localAttempts.increment() == 1 {
+                throw TransferTestError.transientFailure
+            }
+            return nil
+        }
+        await queue.waitForJob(id: localID)
+
+        let aliceID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "alice.bin",
+            requiredAccountDIDs: ["did:plc:alice"]
+        ) { _ in
+            if await aliceAttempts.increment() == 1 {
+                throw TransferTestError.transientFailure
+            }
+            return nil
+        }
+        await queue.waitForJob(id: aliceID)
+
+        let bobID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "bob.bin",
+            requiredAccountDIDs: ["did:plc:bob"]
+        ) { _ in
+            if await bobAttempts.increment() == 1 {
+                throw TransferTestError.transientFailure
+            }
+            return nil
+        }
+        await queue.waitForJob(id: bobID)
+
+        #expect(queue.retryableCount == 3)
+        #expect(queue.retryableCount(matching: ActivityAccountScope.localOnly.matches) == 1)
+        #expect(queue.retryableCount(matching: aliceScope.matches) == 1)
+        #expect(queue.retryableCount(matching: bobScope.matches) == 1)
+
+        // Retry Alice only: Local and Bob remain failed and retryable.
+        queue.retryAllRetryable(matching: aliceScope.matches)
+        await queue.waitForJob(id: aliceID)
+        #expect(queue.job(id: aliceID)?.state == .completed)
+        #expect(await aliceAttempts.current() == 2)
+        #expect(queue.job(id: localID)?.state == .failed)
+        #expect(await localAttempts.current() == 1)
+        #expect(queue.canRetry(jobID: localID))
+        #expect(queue.job(id: bobID)?.state == .failed)
+        #expect(await bobAttempts.current() == 1)
+        #expect(queue.canRetry(jobID: bobID))
+
+        // Retry Local Only: Bob still remains failed and retryable.
+        queue.retryAllRetryable(matching: ActivityAccountScope.localOnly.matches)
+        await queue.waitForJob(id: localID)
+        #expect(queue.job(id: localID)?.state == .completed)
+        #expect(await localAttempts.current() == 2)
+        #expect(queue.job(id: bobID)?.state == .failed)
+        #expect(await bobAttempts.current() == 1)
+        #expect(queue.canRetry(jobID: bobID))
+
+        // Retry All Accounts: restarts Bob's remaining failed job.
+        queue.retryAllRetryable(matching: ActivityAccountScope.allAccounts.matches)
+        await queue.waitForJob(id: bobID)
+        #expect(queue.job(id: bobID)?.state == .completed)
+        #expect(await bobAttempts.current() == 2)
+    }
+
+    @Test("Scoped aggregateBytesPerSecond isolates throughput to the selected account scope")
+    func scopedAggregateBytesPerSecondIsolatesActiveAccountThroughput() async throws {
+        let clock = MutableTestClock(Date(timeIntervalSince1970: 1_760_000_000))
+        let queue = TransferQueue.inMemory(now: { clock.now() })
+        let aliceScope = ActivityAccountScope.account("did:plc:alice")
+        let bobScope = ActivityAccountScope.account("did:plc:bob")
+        let charlieScope = ActivityAccountScope.account("did:plc:charlie")
+
+        let bobSample1Sent = AsyncSignal()
+        let bobSample2Gate = AsyncSignal()
+        let bobSample2Sent = AsyncSignal()
+        let bobRelease = AsyncSignal()
+
+        let aliceSample1Sent = AsyncSignal()
+        let aliceSample2Gate = AsyncSignal()
+        let aliceSample2Sent = AsyncSignal()
+        let aliceRelease = AsyncSignal()
+
+        let bobID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "bob-archive.bin",
+            requiredAccountDIDs: ["did:plc:bob"]
+        ) { report in
+            report(.running, 0, 10_000)
+            await bobSample1Sent.signal()
+            await bobSample2Gate.wait()
+            report(.running, 1_000, 10_000)
+            await bobSample2Sent.signal()
+            await bobRelease.wait()
+            return nil
+        }
+
+        await bobSample1Sent.wait()
+        try await Self.waitUntil { queue.job(id: bobID)?.state == .running }
+        clock.advance(by: 1.0)
+        await bobSample2Gate.signal()
+        await bobSample2Sent.wait()
+        try await Self.waitUntil { queue.telemetry(for: bobID) != nil }
+
+        let aliceID = queue.enqueueAndRun(
+            kind: .backupExport,
+            title: "alice-backup.atdlock",
+            requiredAccountDIDs: ["did:plc:alice"]
+        ) { report in
+            report(.verifying, 0, 10_000)
+            await aliceSample1Sent.signal()
+            await aliceSample2Gate.wait()
+            report(.verifying, 2_500, 10_000)
+            await aliceSample2Sent.signal()
+            await aliceRelease.wait()
+            return nil
+        }
+
+        await aliceSample1Sent.wait()
+        try await Self.waitUntil { queue.job(id: aliceID)?.state == .verifying }
+        clock.advance(by: 1.0)
+        await aliceSample2Gate.signal()
+        await aliceSample2Sent.wait()
+        try await Self.waitUntil { queue.telemetry(for: aliceID) != nil }
+
+        #expect(queue.aggregateBytesPerSecond(matching: ActivityAccountScope.localOnly.matches) == 0)
+        #expect(queue.aggregateBytesPerSecond(matching: charlieScope.matches) == 0)
+        #expect(queue.aggregateBytesPerSecond(matching: bobScope.matches) == 1_000)
+        #expect(queue.aggregateBytesPerSecond(matching: aliceScope.matches) == 2_500)
+        #expect(queue.aggregateBytesPerSecond(matching: ActivityAccountScope.allAccounts.matches) == 3_500)
+        #expect(queue.aggregateBytesPerSecond == 3_500)
+
+        await bobRelease.signal()
+        await aliceRelease.signal()
+        await queue.waitForJob(id: bobID)
+        await queue.waitForJob(id: aliceID)
+    }
+
+    private static func waitUntil(
+        timeout: Duration = .seconds(5),
+        condition: @MainActor () -> Bool
+    ) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while !condition() {
+            guard ContinuousClock.now < deadline else {
+                Issue.record("Timed out waiting for TransferQueue condition")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+}
+
+private final class MutableTestClock: Sendable {
+    private let state: Mutex<Date>
+
+    init(_ initialDate: Date) {
+        self.state = Mutex(initialDate)
+    }
+
+    func now() -> Date {
+        state.withLock { $0 }
+    }
+
+    func advance(by seconds: TimeInterval) {
+        state.withLock { $0 = $0.addingTimeInterval(seconds) }
     }
 }
 
