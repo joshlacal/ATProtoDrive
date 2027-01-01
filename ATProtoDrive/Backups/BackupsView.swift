@@ -47,6 +47,7 @@ public struct BackupsView: View {
     @Environment(AccountStore.self) private var accountStore: AccountStore?
     @Environment(DriveLibrary.self) private var environmentDriveLibrary: DriveLibrary?
     @Environment(TransferQueue.self) private var environmentTransferQueue: TransferQueue?
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let explicitDriveLibrary: DriveLibrary?
     private let explicitTransferQueue: TransferQueue?
@@ -323,7 +324,7 @@ public struct BackupsView: View {
                 }
                 .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
                 .padding(.vertical, 8)
-                .background(DriveTheme.destructiveRed.opacity(0.08))
+                .driveBannerSurface(tint: DriveTheme.destructiveRed, cornerRadius: 0)
                 Divider()
             }
 
@@ -387,7 +388,7 @@ public struct BackupsView: View {
             .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
             .overlay(
                 RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                    .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                    .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
             )
             .clipShape(RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
         }
@@ -417,7 +418,7 @@ public struct BackupsView: View {
         }
         .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
         .padding(.vertical, 8)
-        .background(DriveTheme.conflictAmber.opacity(0.08))
+        .driveBannerSurface(tint: DriveTheme.conflictAmber, cornerRadius: 0)
     }
 
     private var workspaceHeader: some View {
@@ -548,7 +549,7 @@ public struct BackupsView: View {
         }
         .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
         .padding(.vertical, 12)
-        .background(.bar)
+        .driveChromeBackground(.header)
         .focusedSceneValue(\.browserFocusSearchAction, canFocusSearch ? find.action : nil)
         .onChange(of: find.request) { _, _ in
             guard canFocusSearch else { return }
@@ -632,7 +633,7 @@ public struct BackupsView: View {
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
-                            .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 4))
+                            .driveRecessedSurface(cornerRadius: 4, bordered: false)
 
                         verificationStatus(for: package, report: report, isVerifying: isVerifying)
                     }

@@ -54,6 +54,9 @@ struct DriveRecoveryView: View {
     @Environment(AccountStore.self) private var accountStore: AccountStore?
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var localTab: RecoveryHubTab
     @State private var localAccountDID: String?
     @State private var creating: BackupRequest?
@@ -218,19 +221,15 @@ struct DriveRecoveryView: View {
 
             Spacer(minLength: 8)
 
-            Label(
+            DriveStatusPill(
                 isEncrypted ? "Encrypted (.atdlock)" : "Unencrypted (.atprotodrivebackup)",
-                systemImage: isEncrypted ? "lock.fill" : "lock.open"
+                systemImage: isEncrypted ? "lock.fill" : "lock.open",
+                tint: badgeTint
             )
-            .font(.caption.weight(.medium))
-            .foregroundStyle(badgeTint)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background(badgeTint.opacity(0.11), in: Capsule())
         }
         .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
         .padding(.vertical, 10)
-        .background(.bar)
+        .driveChromeBackground(.header)
     }
 
     private var encryptedArchivesContent: some View {
@@ -256,7 +255,7 @@ struct DriveRecoveryView: View {
                     .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
                     .overlay(
                         RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                            .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                            .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
                     )
                 }
 
@@ -284,11 +283,11 @@ struct DriveRecoveryView: View {
         HStack(spacing: 16) {
             ZStack {
                 RoundedRectangle(cornerRadius: 12)
-                    .fill(Color.indigo.opacity(0.14))
+                    .fill(DriveTheme.badgeFill(for: .indigo, colorScheme: colorScheme, contrast: contrast))
                     .frame(width: 52, height: 52)
                     .overlay(
                         RoundedRectangle(cornerRadius: 12)
-                            .strokeBorder(Color.indigo.opacity(0.32), lineWidth: 1)
+                            .strokeBorder(Color.indigo.opacity(contrast == .increased ? 0.55 : 0.32), lineWidth: 1)
                     )
                 Image(systemName: "lock.shield.fill")
                     .font(.system(size: 28, weight: .semibold))
@@ -518,11 +517,7 @@ struct DriveRecoveryView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(DriveTheme.destructiveRed.opacity(0.09), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-        .overlay(
-            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                .strokeBorder(DriveTheme.destructiveRed.opacity(0.32), lineWidth: 1)
-        )
+        .driveBannerSurface(tint: DriveTheme.destructiveRed)
     }
 
     // MARK: - Drop Verify Stage
@@ -549,13 +544,15 @@ struct DriveRecoveryView: View {
         .padding(.vertical, 14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            isDropTargeted ? Color.indigo.opacity(0.14) : DriveTheme.subtleSurfaceFill,
+            isDropTargeted
+                ? DriveTheme.badgeFill(for: .indigo, colorScheme: colorScheme, contrast: contrast)
+                : DriveTheme.recessedFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency),
             in: RoundedRectangle(cornerRadius: DriveTheme.Radius.tile)
         )
         .overlay {
             RoundedRectangle(cornerRadius: DriveTheme.Radius.tile)
                 .strokeBorder(
-                    isDropTargeted ? Color.indigo : Color.indigo.opacity(0.36),
+                    isDropTargeted ? Color.indigo : Color.indigo.opacity(contrast == .increased ? 0.6 : 0.36),
                     style: StrokeStyle(lineWidth: isDropTargeted ? 2 : 1, dash: [6])
                 )
         }
@@ -638,7 +635,7 @@ struct DriveRecoveryView: View {
                 .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
                 .overlay(
                     RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                        .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                        .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
                 )
             } else if !backups.isEmpty {
                 VStack(spacing: 0) {
@@ -653,7 +650,7 @@ struct DriveRecoveryView: View {
                 .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
                 .overlay(
                     RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                        .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                        .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
                 )
                 .clipShape(RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
             }

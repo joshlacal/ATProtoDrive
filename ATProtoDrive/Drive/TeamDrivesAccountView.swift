@@ -80,6 +80,9 @@ enum TeamDriveFinderReadiness: Equatable, Sendable {
 struct TeamDriveRoleBadge: View {
     let grant: SpaceGroupRoleGrant
 
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
     private enum RoleTier {
         case ownerOrAdmin
         case editor
@@ -137,7 +140,11 @@ struct TeamDriveRoleBadge: View {
         .foregroundStyle(tint)
         .padding(.horizontal, 7)
         .padding(.vertical, 2)
-        .background(tint.opacity(0.13), in: Capsule())
+        .background(DriveTheme.badgeFill(for: tint, colorScheme: colorScheme, contrast: contrast), in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(tint.opacity(contrast == .increased ? 0.55 : 0.22), lineWidth: 1)
+        )
     }
 }
 
@@ -150,6 +157,7 @@ struct TeamDrivesAccountView: View {
 
     @Environment(AccountStore.self) private var accounts
     @Environment(DriveFinderController.self) private var finderController: DriveFinderController?
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var model = TeamDrivesModel()
     @State private var customAddress = ""
     @State private var customError: String?
@@ -255,27 +263,12 @@ struct TeamDrivesAccountView: View {
                     Text(drive.displayTitle)
                         .font(.headline)
                         .lineLimit(1)
-                    Label("Labyrinth E2EE", systemImage: "lock.shield.fill")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(DriveTheme.encryptedGreen)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(DriveTheme.encryptedGreen.opacity(0.12), in: Capsule())
+                    DriveStatusPill("Labyrinth E2EE", systemImage: "lock.shield.fill", tint: DriveTheme.encryptedGreen)
                     if !drive.canWrite {
-                        Label("Read-only", systemImage: "eye")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(.secondary.opacity(0.12), in: Capsule())
+                        DriveStatusPill("Read-only", systemImage: "eye", tint: .secondary)
                     }
                     if finderState != .unavailable && finderState != .notMounted {
-                        Label(finderState.label, systemImage: finderState.systemImage)
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(readinessTint(finderState))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(readinessTint(finderState).opacity(0.12), in: Capsule())
+                        DriveStatusPill(finderState.label, systemImage: finderState.systemImage, tint: readinessTint(finderState))
                     }
                 }
                 HStack(spacing: 6) {
@@ -395,8 +388,7 @@ struct TeamDrivesAccountView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
-                .background(DriveTheme.conflictAmber.opacity(0.09), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-                .overlay(RoundedRectangle(cornerRadius: DriveTheme.Radius.card).strokeBorder(DriveTheme.conflictAmber.opacity(0.3), lineWidth: 1))
+                .driveBannerSurface(tint: DriveTheme.conflictAmber)
             }
 
             Divider()
@@ -423,7 +415,7 @@ struct TeamDrivesAccountView: View {
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-                .overlay(RoundedRectangle(cornerRadius: DriveTheme.Radius.card).strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: DriveTheme.Radius.card).strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1))
             }
 
             if model.drives.isEmpty && !model.isLoading {
@@ -527,7 +519,7 @@ struct TeamDrivesAccountView: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
                         .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-                        .overlay(RoundedRectangle(cornerRadius: DriveTheme.Radius.card).strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1))
+                        .overlay(RoundedRectangle(cornerRadius: DriveTheme.Radius.card).strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1))
                     }
                 }
                 .frame(maxWidth: 520)
@@ -561,44 +553,19 @@ struct TeamDrivesAccountView: View {
                             Text(drive.driveName)
                                 .fontWeight(.semibold)
                                 .lineLimit(1)
-                            Label("Labyrinth E2EE", systemImage: "lock.shield.fill")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(DriveTheme.encryptedGreen)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(DriveTheme.encryptedGreen.opacity(0.12), in: Capsule())
+                            DriveStatusPill("Labyrinth E2EE", systemImage: "lock.shield.fill", tint: DriveTheme.encryptedGreen)
                             switch drive.inspectionStatus {
                             case .valid:
                                 if !drive.canWrite {
-                                    Label("Read-only", systemImage: "eye")
-                                        .font(.caption2.weight(.medium))
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1)
-                                        .background(.secondary.opacity(0.12), in: Capsule())
+                                    DriveStatusPill("Read-only", systemImage: "eye", tint: .secondary)
                                 }
                                 if finderState != .unavailable && finderState != .notMounted {
-                                    Label(finderState.label, systemImage: finderState.systemImage)
-                                        .font(.caption2.weight(.medium))
-                                        .foregroundStyle(readinessTint(finderState))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1)
-                                        .background(readinessTint(finderState).opacity(0.12), in: Capsule())
+                                    DriveStatusPill(finderState.label, systemImage: finderState.systemImage, tint: readinessTint(finderState))
                                 }
                             case .policyInvalid:
-                                Label("Policy Invalid", systemImage: "exclamationmark.triangle.fill")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(DriveTheme.conflictAmber)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1)
-                                    .background(DriveTheme.conflictAmber.opacity(0.14), in: Capsule())
+                                DriveStatusPill("Policy Invalid", systemImage: "exclamationmark.triangle.fill", tint: DriveTheme.conflictAmber)
                             case .fetchFailed:
-                                Label("Unavailable", systemImage: "exclamationmark.icloud.fill")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(DriveTheme.destructiveRed)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1)
-                                    .background(DriveTheme.destructiveRed.opacity(0.14), in: Capsule())
+                                DriveStatusPill("Unavailable", systemImage: "exclamationmark.icloud.fill", tint: DriveTheme.destructiveRed)
                             }
                         }
                         Text("\(drive.groupDisplayName) · \(drive.groupDID)")

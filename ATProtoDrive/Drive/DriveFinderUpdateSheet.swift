@@ -162,6 +162,9 @@ struct DriveFinderUpdateSheet: View {
     let plan: DriveFinderUpdate
     @Bindable var model: DriveBrowser
 
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var selected: Set<UUID> = []
     @State private var activeRowID: UUID?
     @State private var filterCategory: DriveFinderUpdateReviewModel.FilterCategory = .all
@@ -218,7 +221,7 @@ struct DriveFinderUpdateSheet: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 8)
-                .background(.quaternary.opacity(0.4))
+                .driveRecessedSurface(cornerRadius: 0, bordered: false)
                 Divider()
             }
 
@@ -289,7 +292,7 @@ struct DriveFinderUpdateSheet: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 2)
                         .background(DriveTheme.subtleSurfaceFill, in: Capsule())
-                        .overlay(Capsule().strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1))
+                        .overlay(Capsule().strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1))
                 }
                 Text(headerSubtitle)
                     .font(.caption)
@@ -353,7 +356,10 @@ struct DriveFinderUpdateSheet: View {
                 .background(DriveTheme.elevatedControlFill, in: Capsule())
                 .overlay(
                     Capsule()
-                        .strokeBorder(searchFocused ? DriveTheme.systemAccent : DriveTheme.hairlineDivider, lineWidth: searchFocused ? 2 : 1)
+                        .strokeBorder(
+                            searchFocused ? DriveTheme.focusRingColor(contrast: contrast) : DriveTheme.hairlineColor(contrast: contrast),
+                            lineWidth: searchFocused ? 2 : 1
+                        )
                 )
 
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -478,11 +484,18 @@ struct DriveFinderUpdateSheet: View {
             .padding(.vertical, 4)
             .background(
                 Capsule()
-                    .fill(isSelected ? tint.opacity(0.14) : DriveTheme.inputSurface.opacity(0.7))
+                    .fill(
+                        isSelected
+                            ? DriveTheme.badgeFill(for: tint, colorScheme: colorScheme, contrast: contrast)
+                            : DriveTheme.recessedFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency)
+                    )
             )
             .overlay(
                 Capsule()
-                    .strokeBorder(isSelected ? tint.opacity(0.6) : DriveTheme.hairlineDivider, lineWidth: 1)
+                    .strokeBorder(
+                        isSelected ? tint.opacity(contrast == .increased ? 0.75 : 0.6) : DriveTheme.hairlineColor(contrast: contrast),
+                        lineWidth: 1
+                    )
             )
         }
         .buttonStyle(.plain)
@@ -591,13 +604,7 @@ struct DriveFinderUpdateSheet: View {
     }
 
     private func statusPill(for category: DriveFinderUpdateReviewModel.FilterCategory) -> some View {
-        let tint = categoryTint(category)
-        return Text(category.rawValue)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(tint.opacity(0.14), in: Capsule())
+        DriveStatusPill(category.rawValue, tint: categoryTint(category))
     }
 
     // MARK: - Right Detail & Diff Preview
@@ -704,11 +711,7 @@ struct DriveFinderUpdateSheet: View {
             Spacer(minLength: 0)
         }
         .padding(11)
-        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-        .overlay(
-            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                .strokeBorder(tint.opacity(0.25), lineWidth: 1)
-        )
+        .driveBannerSurface(tint: tint)
     }
 
     private func versionComparisonCard(
@@ -760,7 +763,7 @@ struct DriveFinderUpdateSheet: View {
         .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
         .overlay(
             RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
         )
     }
 
@@ -793,8 +796,7 @@ struct DriveFinderUpdateSheet: View {
                 }
                 .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(DriveTheme.inputSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-                .overlay(RoundedRectangle(cornerRadius: DriveTheme.Radius.card).strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1))
+                .driveRecessedSurface()
 
             case .textDiff(let diff):
                 VStack(alignment: .leading, spacing: 0) {
@@ -810,8 +812,7 @@ struct DriveFinderUpdateSheet: View {
                     }
                 }
                 .padding(.vertical, 4)
-                .background(DriveTheme.inputSurface.opacity(0.85), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-                .overlay(RoundedRectangle(cornerRadius: DriveTheme.Radius.card).strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1))
+                .driveRecessedSurface()
 
             case .textNew(let text):
                 Text(text)
@@ -819,8 +820,7 @@ struct DriveFinderUpdateSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
                     .textSelection(.enabled)
-                    .background(DriveTheme.inputSurface.opacity(0.85), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-                    .overlay(RoundedRectangle(cornerRadius: DriveTheme.Radius.card).strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1))
+                    .driveRecessedSurface()
 
             case .binaryOrTooLarge(let note):
                 Text(note)
@@ -829,7 +829,7 @@ struct DriveFinderUpdateSheet: View {
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-                    .overlay(RoundedRectangle(cornerRadius: DriveTheme.Radius.card).strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1))
+                    .overlay(RoundedRectangle(cornerRadius: DriveTheme.Radius.card).strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1))
 
             case .failed(let message):
                 Text(message)
@@ -837,20 +837,22 @@ struct DriveFinderUpdateSheet: View {
                     .foregroundStyle(DriveTheme.destructiveRed)
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(DriveTheme.destructiveRed.opacity(0.08), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+                    .driveBannerSurface(tint: DriveTheme.destructiveRed)
             }
         }
     }
 
     @ViewBuilder
     private func diffPreviewLineRow(_ diffRow: DriveSideBySideDiff.Row) -> some View {
+        let addedFill = DriveTheme.Diff.addedFill(colorScheme: colorScheme, contrast: contrast)
+        let removedFill = DriveTheme.Diff.removedFill(colorScheme: colorScheme, contrast: contrast)
         if diffRow.leftRemoved && diffRow.rightAdded {
             diffSingleLine(
                 leftNumber: diffRow.leftLine.map(String.init) ?? "",
                 rightNumber: "",
                 marker: "−",
                 markerColor: DriveTheme.destructiveRed,
-                rowFill: DriveTheme.destructiveRed.opacity(0.11),
+                rowFill: removedFill,
                 lineText: diffRow.leftText ?? ""
             )
             diffSingleLine(
@@ -858,7 +860,7 @@ struct DriveFinderUpdateSheet: View {
                 rightNumber: diffRow.rightLine.map(String.init) ?? "",
                 marker: "+",
                 markerColor: DriveTheme.encryptedGreen,
-                rowFill: DriveTheme.encryptedGreen.opacity(0.11),
+                rowFill: addedFill,
                 lineText: diffRow.rightText ?? ""
             )
         } else {
@@ -867,8 +869,8 @@ struct DriveFinderUpdateSheet: View {
                 ? DriveTheme.encryptedGreen
                 : (diffRow.leftRemoved ? DriveTheme.destructiveRed : Color.secondary.opacity(0.6))
             let rowFill: Color = diffRow.rightAdded
-                ? DriveTheme.encryptedGreen.opacity(0.11)
-                : (diffRow.leftRemoved ? DriveTheme.destructiveRed.opacity(0.11) : Color.clear)
+                ? addedFill
+                : (diffRow.leftRemoved ? removedFill : Color.clear)
             diffSingleLine(
                 leftNumber: diffRow.leftLine.map(String.init) ?? "",
                 rightNumber: diffRow.rightLine.map(String.init) ?? "",

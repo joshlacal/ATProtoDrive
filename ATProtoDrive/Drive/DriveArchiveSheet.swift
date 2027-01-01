@@ -988,6 +988,9 @@ struct DriveArchiveSheet: View {
     @Environment(AccountStore.self) private var accountStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var scratch: URL?
     @State private var generatedCode: LabyrinthRecoveryCode?
     @State private var creationChallenge: LabyrinthRecoveryVerificationChallenge?
@@ -1191,7 +1194,7 @@ struct DriveArchiveSheet: View {
                     }
                 }
                 .padding(10)
-                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                .driveRecessedSurface(cornerRadius: 8)
             }
 
             if let problem {
@@ -1209,11 +1212,7 @@ struct DriveArchiveSheet: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
-                .background(DriveTheme.destructiveRed.opacity(0.09), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-                .overlay(
-                    RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                        .strokeBorder(DriveTheme.destructiveRed.opacity(0.32), lineWidth: 1)
-                )
+                .driveBannerSurface(tint: DriveTheme.destructiveRed)
             }
 
             if busy {
@@ -1287,14 +1286,15 @@ struct DriveArchiveSheet: View {
     // MARK: - Header & Stepper
 
     private var sheetHeader: some View {
-        HStack(alignment: .center, spacing: 12) {
+        let headerTint: Color = success == nil ? .indigo : DriveTheme.encryptedGreen
+        return HStack(alignment: .center, spacing: 12) {
             ZStack {
                 RoundedRectangle(cornerRadius: 10)
-                    .fill((success == nil ? Color.indigo : DriveTheme.encryptedGreen).opacity(0.14))
+                    .fill(DriveTheme.badgeFill(for: headerTint, colorScheme: colorScheme, contrast: contrast))
                     .frame(width: 44, height: 44)
                     .overlay(
                         RoundedRectangle(cornerRadius: 10)
-                            .strokeBorder((success == nil ? Color.indigo : DriveTheme.encryptedGreen).opacity(0.32), lineWidth: 1)
+                            .strokeBorder(headerTint.opacity(contrast == .increased ? 0.55 : 0.32), lineWidth: 1)
                     )
                 Image(systemName: success == nil ? "lock.shield.fill" : "checkmark.seal.fill")
                     .font(.title2.weight(.semibold))
@@ -1343,7 +1343,10 @@ struct DriveArchiveSheet: View {
                 )
                 .overlay(
                     Capsule()
-                        .strokeBorder(isCurrent ? DriveTheme.systemAccent.opacity(0.45) : DriveTheme.hairlineDivider, lineWidth: 1)
+                        .strokeBorder(
+                            isCurrent ? DriveTheme.systemAccent.opacity(contrast == .increased ? 0.75 : 0.45) : DriveTheme.hairlineColor(contrast: contrast),
+                            lineWidth: 1
+                        )
                 )
             }
         }
@@ -1434,7 +1437,7 @@ struct DriveArchiveSheet: View {
         .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
         .overlay(
             RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
         )
     }
 
@@ -1632,7 +1635,7 @@ struct DriveArchiveSheet: View {
         .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
         .overlay(
             RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
         )
 
         if let generatedCode, let creationChallenge {
@@ -1681,11 +1684,16 @@ struct DriveArchiveSheet: View {
                 }
                 .frame(maxWidth: .infinity)
                 .frame(height: 146)
-                .background(hovering ? Color.indigo.opacity(0.14) : DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.tile))
+                .background(
+                    hovering
+                        ? DriveTheme.badgeFill(for: .indigo, colorScheme: colorScheme, contrast: contrast)
+                        : DriveTheme.recessedFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency),
+                    in: RoundedRectangle(cornerRadius: DriveTheme.Radius.tile)
+                )
                 .overlay {
                     RoundedRectangle(cornerRadius: DriveTheme.Radius.tile)
                         .strokeBorder(
-                            hovering ? Color.indigo : Color.indigo.opacity(0.36),
+                            hovering ? Color.indigo : Color.indigo.opacity(contrast == .increased ? 0.6 : 0.36),
                             style: StrokeStyle(lineWidth: hovering ? 2 : 1, dash: [6])
                         )
                 }
@@ -1770,11 +1778,7 @@ struct DriveArchiveSheet: View {
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(DriveTheme.selectionFill.opacity(0.65), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-                .overlay(
-                    RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                        .strokeBorder(DriveTheme.systemAccent.opacity(0.32), lineWidth: 1)
-                )
+                .driveBannerSurface(tint: DriveTheme.systemAccent)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Enter the recovery code you saved when creating this backup. Drive cryptographically checks every block before you choose what to restore.")
@@ -1810,7 +1814,7 @@ struct DriveArchiveSheet: View {
         .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
         .overlay(
             RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
         )
     }
 
@@ -1839,12 +1843,19 @@ struct DriveArchiveSheet: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(
-                        explorer.conflictsOnly ? DriveTheme.conflictAmber.opacity(0.22) : DriveTheme.conflictAmber.opacity(0.10),
+                        DriveTheme.badgeFill(
+                            for: DriveTheme.conflictAmber,
+                            colorScheme: colorScheme,
+                            contrast: explorer.conflictsOnly ? .increased : contrast
+                        ),
                         in: Capsule()
                     )
                     .overlay(
                         Capsule()
-                            .strokeBorder(explorer.conflictsOnly ? DriveTheme.conflictAmber : DriveTheme.conflictAmber.opacity(0.35), lineWidth: 1)
+                            .strokeBorder(
+                                explorer.conflictsOnly ? DriveTheme.conflictAmber : DriveTheme.conflictAmber.opacity(contrast == .increased ? 0.55 : 0.35),
+                                lineWidth: 1
+                            )
                     )
                 }
                 .buttonStyle(.plain)
@@ -1949,8 +1960,8 @@ struct DriveArchiveSheet: View {
             RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
                 .strokeBorder(
                     selectedRestoreReadiness.isReady || selectedRestoreReadiness == .checking
-                        ? DriveTheme.hairlineDivider
-                        : DriveTheme.conflictAmber.opacity(0.45),
+                        ? DriveTheme.hairlineColor(contrast: contrast)
+                        : DriveTheme.conflictAmber.opacity(contrast == .increased ? 0.75 : 0.45),
                     lineWidth: 1
                 )
         )
@@ -2150,7 +2161,7 @@ struct DriveArchiveSheet: View {
             .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
             .overlay {
                 RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                    .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                    .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
             }
             .clipShape(RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
             .overlay {
@@ -2219,7 +2230,7 @@ struct DriveArchiveSheet: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(.quaternary.opacity(0.45))
+        .driveRecessedSurface(cornerRadius: 0, bordered: false)
     }
 
     private func archiveTreeRow(_ row: DriveArchiveTreeRow) -> some View {
