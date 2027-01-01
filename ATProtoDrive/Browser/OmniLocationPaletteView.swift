@@ -12,27 +12,12 @@ struct OmniLocationPaletteOverlay: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let connected = accountStore.accounts.map {
-            SidebarAccountSummary(did: $0.id, handle: $0.handle)
-        }
-        let connectedIDs = Set(connected.map(\.did))
-        let disconnected = accountStore.disconnectedAccounts
-            .filter { !connectedIDs.contains($0.id) }
-            .map {
-                SidebarAccountSummary(
-                    did: $0.id,
-                    handle: $0.handle,
-                    isDisconnected: true,
-                    disconnectSummary: $0.reason.summaryTitle,
-                    needsReconnect: true,
-                    hasOfflineReplica: driveLibrary?.hasOfflineReplica(for: $0.id) ?? false
-                )
-            }
-        let accounts = connected + disconnected
+        let accounts = DriveSidebarProjection.accountSummaries(from: accountStore, driveLibrary: driveLibrary)
+        let effectiveShowDeveloperTools = showDeveloperTools || session.forceDeveloperTools
         let locations = DriveSidebarProjection.rows(
             accounts: accounts,
             openedRepositories: session.openedPublicRepositories + recentRepositoryStore.entries,
-            showDeveloperTools: showDeveloperTools || session.forceDeveloperTools
+            showDeveloperTools: effectiveShowDeveloperTools
         )
 
         ZStack(alignment: .top) {
@@ -47,6 +32,7 @@ struct OmniLocationPaletteOverlay: View {
                 rows: locations,
                 current: session.selectedSource,
                 intent: session.omniPaletteIntent,
+                showDeveloperTools: effectiveShowDeveloperTools,
                 resolver: ATProtoIdentifierResolver(repositoryService: publicRepositoryStore.repositoryService),
                 accounts: accountStore.accounts,
                 defaultAccountDID: defaultSpaceAccountDID,
@@ -61,7 +47,15 @@ struct OmniLocationPaletteOverlay: View {
                     try await signInAccount(handle)
                 },
                 onOpenSpace: { uriString, account in
-                    try await openSpace(uriString: uriString, account: account)
+                    try await openSpace(
+                        uriString: uriString,
+                        account: account,
+                        intent: session.omniPaletteIntent,
+                        showDeveloperTools: effectiveShowDeveloperTools
+                    )
+                },
+                onIntentChange: { nextIntent in
+                    session.omniPaletteIntent = nextIntent
                 },
                 onDismiss: {
                     session.dismissOmniPalette()
@@ -136,13 +130,28 @@ struct OmniLocationPaletteOverlay: View {
         }
     }
 
-    private func openSpace(uriString: String, account: AccountStore.Account) async throws -> OmniPaletteActionCompletion? {
+    private func openSpace(
+        uriString: String,
+        account: AccountStore.Account,
+        intent: OmniPaletteIntent,
+        showDeveloperTools: Bool
+    ) async throws -> OmniPaletteActionCompletion? {
         let model = accountStore.spaceModel(for: account.id)
         let opened = try await model.openSpace(uriString: uriString, account: account)
+        let destination = OmniSpaceDestination.resolve(
+            spaceType: opened.ref.spaceType,
+            authorityDID: opened.ref.spaceDID,
+            canonicalURI: opened.ref.uriString(),
+            accountDID: account.id,
+            intent: intent,
+            showDeveloperTools: showDeveloperTools
+        )
         return {
-            session.pendingOpenSpaceURI = opened.ref.uriString()
-            session.dismissOmniPalette()
-            session.selectSource(.account(did: account.id, destination: .spaces))
+            OmniSpaceDestination.apply(
+                destination,
+                accountDID: account.id,
+                session: session
+            )
         }
     }
 }
@@ -150,11 +159,13 @@ struct OmniLocationPaletteOverlay: View {
 public struct OmniLocationPaletteView: View {
     let rows: [DriveSidebarRow]
     let current: BrowserSource?
+    let showDeveloperTools: Bool
     let accounts: [AccountStore.Account]
     let onSelectLocation: (BrowserSource) -> Void
     let onOpenPublicRepository: @MainActor (String) async throws -> OmniPaletteActionCompletion?
     let onSignInAccount: @MainActor (String) async throws -> OmniPaletteActionCompletion?
     let onOpenSpace: @MainActor (String, AccountStore.Account) async throws -> OmniPaletteActionCompletion?
+    let onIntentChange: ((OmniPaletteIntent) -> Void)?
     let onDismiss: () -> Void
 
     @State private var model: OmniPaletteModel
@@ -168,6 +179,7 @@ public struct OmniLocationPaletteView: View {
         rows: [DriveSidebarRow],
         current: BrowserSource?,
         intent: OmniPaletteIntent = .general,
+        showDeveloperTools: Bool = false,
         resolver: any ATProtoIdentifierResolving = ATProtoIdentifierResolver(),
         accounts: [AccountStore.Account] = [],
         defaultAccountDID: String = "",
@@ -175,18 +187,26 @@ public struct OmniLocationPaletteView: View {
         onOpenPublicRepository: @escaping @MainActor (String) async throws -> OmniPaletteActionCompletion? = { _ in nil },
         onSignInAccount: @escaping @MainActor (String) async throws -> OmniPaletteActionCompletion? = { _ in nil },
         onOpenSpace: @escaping @MainActor (String, AccountStore.Account) async throws -> OmniPaletteActionCompletion? = { _, _ in nil },
+        onIntentChange: ((OmniPaletteIntent) -> Void)? = nil,
         onDismiss: @escaping () -> Void = {}
     ) {
         self.rows = rows
         self.current = current
+        self.showDeveloperTools = showDeveloperTools
         self.accounts = accounts
         self.onSelectLocation = onSelectLocation
         self.onOpenPublicRepository = onOpenPublicRepository
         self.onSignInAccount = onSignInAccount
         self.onOpenSpace = onOpenSpace
+        self.onIntentChange = onIntentChange
         self.onDismiss = onDismiss
 
-        let initialModel = OmniPaletteModel(rows: rows, intent: intent, resolver: resolver)
+        let initialModel = OmniPaletteModel(
+            rows: rows,
+            intent: intent,
+            showDeveloperTools: showDeveloperTools,
+            resolver: resolver
+        )
         initialModel.selectedSpaceAccountDID = defaultAccountDID.isEmpty
             ? (accounts.first?.id ?? "")
             : defaultAccountDID
@@ -280,6 +300,9 @@ public struct OmniLocationPaletteView: View {
         .onChange(of: rows) { _, newRows in
             model.updateRows(newRows)
         }
+        .onChange(of: showDeveloperTools) { _, newValue in
+            model.updateShowDeveloperTools(newValue)
+        }
         .onAppear {
             isInputFocused = true
         }
@@ -298,7 +321,7 @@ public struct OmniLocationPaletteView: View {
                     .frame(width: 20)
 
                 TextField(
-                    model.activeIntent.placeholder,
+                    model.activeIntent.placeholder(showDeveloperTools: showDeveloperTools),
                     text: Binding(
                         get: { model.query },
                         set: { model.handleQueryChange($0) }
@@ -313,7 +336,11 @@ public struct OmniLocationPaletteView: View {
                     commitHighlightedRow()
                 }
                 .accessibilityLabel("Omni-Palette Search")
-                .accessibilityHint("Type a location, ATProto handle, DID, Bluesky URL, or Space URI. Use arrow keys to navigate and Return to open.")
+                .accessibilityHint(
+                    showDeveloperTools
+                        ? "Type a location, ATProto handle, DID, Bluesky URL, or Space URI. Use arrow keys to navigate and Return to open."
+                        : "Type a Drive location, ATProto handle, or paste a share link. Use arrow keys to navigate and Return to open."
+                )
 
                 if let note = model.extractedIdentifierNote {
                     Text(note)
@@ -358,10 +385,18 @@ public struct OmniLocationPaletteView: View {
 
     private var quickIntentStrip: some View {
         HStack(spacing: 6) {
-            intentChip("All Locations", intent: .general, symbol: "magnifyingglass")
-            intentChip("Public Repo", intent: .openPublicRepository, symbol: "globe")
-            intentChip("Open Space", intent: .openSpace, symbol: "square.stack.3d.up")
-            intentChip("Sign In", intent: .addAccount, symbol: "person.badge.key")
+            ForEach(model.visibleIntents, id: \.self) { intent in
+                switch intent {
+                case .general:
+                    intentChip("All Locations", intent: .general, symbol: "magnifyingglass")
+                case .openPublicRepository:
+                    intentChip("Public Repo", intent: .openPublicRepository, symbol: "globe")
+                case .openSpace:
+                    intentChip("Open Space", intent: .openSpace, symbol: "square.stack.3d.up")
+                case .addAccount:
+                    intentChip("Sign In", intent: .addAccount, symbol: "person.badge.key")
+                }
+            }
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 14)
@@ -374,6 +409,7 @@ public struct OmniLocationPaletteView: View {
         let chipShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         return Button {
             model.selectIntent(intent)
+            onIntentChange?(intent)
             isInputFocused = true
         } label: {
             HStack(spacing: 5) {
@@ -496,7 +532,7 @@ public struct OmniLocationPaletteView: View {
         actions: [OmniResolutionAction],
         highlighted: OmniPaletteRowID?
     ) -> some View {
-        sectionHeader("Live ATProto Resolution", count: actions.count)
+        sectionHeader(showDeveloperTools ? "Live ATProto Resolution" : "Direct Action", count: actions.count)
         VStack(spacing: 2) {
             ForEach(actions) { action in
                 resolutionActionRow(action, selected: highlighted == action.id, hovered: hoveredRowID == action.id)
@@ -722,18 +758,34 @@ public struct OmniLocationPaletteView: View {
             .accessibilityAddTraits(selected ? .isSelected : [])
 
         case .openSpace(let reference):
+            let destination = OmniSpaceDestination.resolve(
+                spaceType: reference.spaceType,
+                authorityDID: reference.authorityDID,
+                canonicalURI: reference.canonicalURI,
+                accountDID: activeSpaceAccount?.id ?? model.selectedSpaceAccountDID,
+                intent: model.activeIntent,
+                showDeveloperTools: showDeveloperTools
+            )
+            let presentation = spaceRowPresentation(for: destination, reference: reference)
             Button {
                 startOpenSpace(reference: reference)
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: "square.stack.3d.up.fill")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(DriveTheme.vaultIndigoGradient)
-                        .frame(width: 20)
+                    if presentation.usesVaultGradient {
+                        Image(systemName: presentation.symbolName)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(DriveTheme.vaultIndigoGradient)
+                            .frame(width: 20)
+                    } else {
+                        Image(systemName: presentation.symbolName)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(selected ? DriveTheme.systemAccent : .secondary)
+                            .frame(width: 20)
+                    }
 
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
-                            Text("Open Space \(reference.skey)")
+                            Text(presentation.title)
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
@@ -748,7 +800,7 @@ public struct OmniLocationPaletteView: View {
                             }
                         }
 
-                        Text("\(reference.spaceType) · \(reference.authorityDID)")
+                        Text(presentation.subtitle)
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -770,12 +822,53 @@ public struct OmniLocationPaletteView: View {
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous)
-                        .strokeBorder(selected ? Color.indigo.opacity(0.45) : .clear, lineWidth: 1)
+                        .strokeBorder(
+                            selected
+                                ? (presentation.usesVaultGradient ? Color.indigo.opacity(0.45) : DriveTheme.systemAccent.opacity(0.35))
+                                : .clear,
+                            lineWidth: 1
+                        )
                 )
             }
             .buttonStyle(.plain)
             .disabled(model.isBusy || activeSpaceAccount == nil)
             .accessibilityAddTraits(selected ? .isSelected : [])
+        }
+    }
+
+    private func spaceRowPresentation(
+        for destination: OmniSpaceDestination,
+        reference: SpaceURIReference
+    ) -> (symbolName: String, title: String, subtitle: String, usesVaultGradient: Bool) {
+        switch destination {
+        case .sharedDrive:
+            return (
+                symbolName: "folder.badge.person.crop",
+                title: "Open in Shared with Me",
+                subtitle: "Shared copy · \(reference.authorityDID)",
+                usesVaultGradient: false
+            )
+        case .teamDrives:
+            return (
+                symbolName: "person.3.fill",
+                title: "Open in Team Drives",
+                subtitle: "Team Drive · \(reference.authorityDID)",
+                usesVaultGradient: false
+            )
+        case .personalDrive:
+            return (
+                symbolName: "folder.fill",
+                title: "Open in My Drive",
+                subtitle: "My Drive · \(reference.authorityDID)",
+                usesVaultGradient: false
+            )
+        case .rawSpacesInspector:
+            return (
+                symbolName: "square.stack.3d.up.fill",
+                title: "Open Space \(reference.skey)",
+                subtitle: "\(reference.spaceType) · \(reference.authorityDID)",
+                usesVaultGradient: true
+            )
         }
     }
 
@@ -786,7 +879,11 @@ public struct OmniLocationPaletteView: View {
                 Image(systemName: "person.badge.key")
                     .font(.system(size: 12))
                     .foregroundStyle(DriveTheme.conflictAmber)
-                Text("Sign in to an ATProto account first to open a permissioned Space.")
+                Text(
+                    showDeveloperTools
+                        ? "Sign in to an ATProto account first to open a permissioned Space."
+                        : "Sign in to an ATProto account first to open this Drive link."
+                )
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -796,7 +893,7 @@ public struct OmniLocationPaletteView: View {
         } else if accounts.count > 1 {
             @Bindable var bindableModel = model
             HStack(spacing: 8) {
-                Text("Open Space as")
+                Text(showDeveloperTools ? "Open Space as" : "Open with account")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                 Picker("Account", selection: $bindableModel.selectedSpaceAccountDID) {
@@ -822,38 +919,72 @@ public struct OmniLocationPaletteView: View {
                 .foregroundStyle(.tertiary)
 
             VStack(spacing: 4) {
-                Text(model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                     ? "Jump Anywhere in ATProtoDrive"
-                     : "No Matching Locations")
+                Text(emptyResultsTitle)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.primary)
 
                 if case .invalidSpaceURI = model.detectedIdentifier {
-                    Text("Expected format:")
+                    if showDeveloperTools {
+                        Text("Expected format:")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("at:space/{authorityDID}/{spaceType}/{skey}")
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    } else {
+                        Text("Check that the pasted ATProtoDrive share link or Team Drive address is complete.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                } else if let notice = model.developerToolsRequiredMessage {
+                    Text(notice)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text("at:space/{authorityDID}/{spaceType}/{skey}")
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                } else {
+                        .multilineTextAlignment(.center)
+                } else if showDeveloperTools {
                     Text("Type a sidebar destination, handle, DID, Bluesky URL, or at:space/ URI.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                } else {
+                    Text("Type a Drive location like My Drive, Shared with Me, or Team Drives, or paste an ATProtoDrive share link.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                 }
             }
 
-            HStack(spacing: 8) {
-                exampleChip("bsky.app")
-                exampleChip("at:space/")
+            if model.developerToolsRequiredMessage == nil {
+                if showDeveloperTools {
+                    HStack(spacing: 8) {
+                        exampleChip("bsky.app")
+                        exampleChip("at:space/")
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        exampleChip("Shared with Me")
+                        exampleChip("Team Drives")
+                    }
+                }
             }
         }
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 24)
         .padding(.vertical, 28)
+    }
+
+    private var emptyResultsTitle: String {
+        if model.developerToolsRequiredMessage != nil {
+            return "Developer Tools Required"
+        }
+        if model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "Jump Anywhere in ATProtoDrive"
+        }
+        return "No Matching Locations"
     }
 
     private func exampleChip(_ sample: String) -> some View {
@@ -896,7 +1027,7 @@ public struct OmniLocationPaletteView: View {
             } else if model.isOpeningRepository || model.isOpeningSpace {
                 ProgressView()
                     .controlSize(.small)
-                Text(model.isOpeningSpace ? "Opening Space…" : "Opening Public Repository…")
+                Text(model.isOpeningSpace ? (showDeveloperTools ? "Opening Space…" : "Opening in Drive…") : "Opening Public Repository…")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 8)

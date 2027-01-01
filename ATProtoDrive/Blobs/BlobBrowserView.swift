@@ -977,8 +977,7 @@ public struct BlobBrowserView: View {
                     }
                     return result.fileURL
                 }
-                await queue.waitForJob(id: jobID)
-                let job = queue.job(id: jobID)
+                let job = await queue.waitForJob(id: jobID)
                 let file = job?.state == .completed ? job?.destinationURL : nil
                 if preview.finish(request, file: file, in: session, store: store), job?.state == .failed {
                     actionError = job?.errorMessage ?? "Preview failed."
@@ -1113,8 +1112,7 @@ public struct BlobBrowserView: View {
     }
 
     private func copyCID(_ cid: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(cid, forType: .string)
+        PasteboardHelper.copyString(cid)
         copiedCID = cid
         Task {
             try? await Task.sleep(for: .seconds(1.5))

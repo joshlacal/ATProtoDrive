@@ -710,6 +710,112 @@ struct DriveReplicaTests {
             _ = try await replica.get(missingKey)
         }
     }
+
+    @Test func catalogLevelConflictPersistsAcrossInstancesBlocksRemovalAndClearsOnSync() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let account = "did:plc:catconflict-\(UUID().uuidString.lowercased())"
+        let server = DriveTestSpace().drive()
+        let initial = try await DriveFiles.text("one", named: "Note.txt", parent: nil, catalog: DriveCatalog(), storage: server)
+
+        let writer = DriveReplica(root: folder.root, account: account)
+        _ = try await writer.sync(with: server, owner: account, enable: true)
+
+        // Persist catalog-level conflict flag and verify it survives across a fresh DriveReplica instance.
+        let flagged = try #require(try await writer.setCatalogLevelConflict(true))
+        #expect(flagged.status.catalogLevelConflict == true)
+        #expect(flagged.status.hasConflicts == true)
+
+        let reader = DriveReplica(root: folder.root, account: account)
+        let persisted = try #require(try await reader.snapshot())
+        #expect(persisted.status.catalogLevelConflict == true)
+        #expect(persisted.status.hasConflicts == true)
+
+        // moveToTrash and non-discarding purgePermanently refuse removal while catalogLevelConflict is active.
+        await #expect(throws: DriveError.pendingChanges) {
+            try await reader.moveToTrash()
+        }
+        await #expect(throws: DriveError.pendingChanges) {
+            try await reader.purgePermanently(discardingPendingEdits: false)
+        }
+
+        // Local edits preserve the catalogLevelConflict flag until reconciled.
+        let edited = try await DriveFiles.text("two", named: "Note.txt", parent: nil, catalog: persisted.catalog, storage: writer, replacing: try #require(initial.selection.first))
+        #expect(edited.catalog.items.count == 1)
+        let afterEdit = try #require(try await reader.snapshot())
+        #expect(afterEdit.status.catalogLevelConflict == true)
+
+        // Successful sync clears catalogLevelConflict.
+        let synced = try await writer.sync(with: server, owner: account)
+        #expect(synced.status.catalogLevelConflict == false)
+        #expect(synced.status.hasConflicts == false)
+
+        // preserveAndRefresh also clears catalogLevelConflict.
+        _ = try await writer.setCatalogLevelConflict(true)
+        let refreshed = try await writer.preserveAndRefresh(with: server, owner: account, library: folder.disk)
+        #expect(refreshed.status.catalogLevelConflict == false)
+        #expect(refreshed.status.hasConflicts == false)
+    }
+
+    @Test func legacyStateJSONWithoutCatalogLevelConflictDecodesCleanly() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let account = "did:plc:legacyjson-\(UUID().uuidString.lowercased())"
+        let server = DriveTestSpace().drive()
+        _ = try await DriveFiles.text("legacy", named: "Legacy.txt", parent: nil, catalog: DriveCatalog(), storage: server)
+
+        let replica = DriveReplica(root: folder.root, account: account)
+        _ = try await replica.sync(with: server, owner: account, enable: true)
+        _ = try await replica.setCatalogLevelConflict(true)
+
+        // Strip catalogLevelConflict from state.json to simulate a pre-change on-disk state file.
+        let key = DriveFormat.digest(Data(account.utf8))
+        let stateURL = folder.root.appendingPathComponent(key, isDirectory: true).appendingPathComponent("state.json")
+        let raw = try Data(contentsOf: stateURL)
+        var json = try #require(JSONSerialization.jsonObject(with: raw) as? [String: Any])
+        #expect(json.removeValue(forKey: "catalogLevelConflict") != nil)
+        try JSONSerialization.data(withJSONObject: json).write(to: stateURL, options: .atomic)
+
+        let fresh = DriveReplica(root: folder.root, account: account)
+        let snapshot = try #require(try await fresh.snapshot())
+        #expect(snapshot.status.catalogLevelConflict == false)
+        #expect(snapshot.status.hasConflicts == false)
+    }
+
+    @Test func guardedSetCatalogLevelConflictDoesNotClobberNewerSync() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let account = "did:plc:guardedretry-\(UUID().uuidString.lowercased())"
+        let server = DriveTestSpace().drive()
+        _ = try await DriveFiles.text("initial", named: "Guarded.txt", parent: nil, catalog: DriveCatalog(), storage: server)
+
+        let replica = DriveReplica(root: folder.root, account: account)
+        _ = try await replica.sync(with: server, owner: account, enable: true)
+        let beforeState = try #require(try await replica.readState())
+
+        // A newer sync completes before a delayed retry runs.
+        try await Task.sleep(for: .milliseconds(5))
+        let newer = try await replica.sync(with: server, owner: account)
+        #expect(newer.status.catalogLevelConflict == false)
+
+        let skipped = try #require(try await replica.setCatalogLevelConflict(
+            true,
+            onlyIfLastSyncEquals: beforeState.snapshot.status.lastSync,
+            onlyIfBaseRevisionEquals: beforeState.baseRevision
+        ))
+        #expect(skipped.status.catalogLevelConflict == false)
+        #expect(try await replica.snapshot()?.status.catalogLevelConflict == false)
+
+        // When the baseline still matches, the guarded write persists normally.
+        let currentState = try #require(try await replica.readState())
+        let applied = try #require(try await replica.setCatalogLevelConflict(
+            true,
+            onlyIfLastSyncEquals: currentState.snapshot.status.lastSync,
+            onlyIfBaseRevisionEquals: currentState.baseRevision
+        ))
+        #expect(applied.status.catalogLevelConflict == true)
+        #expect(try await replica.snapshot()?.status.catalogLevelConflict == true)
+    }
 }
 
 private actor AsyncSignal {

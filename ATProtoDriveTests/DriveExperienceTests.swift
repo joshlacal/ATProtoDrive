@@ -4,6 +4,7 @@ import FileProvider
 import Foundation
 import Petrel
 import Testing
+import UniformTypeIdentifiers
 @testable import ATProtoDrive
 
 @Suite("Drive navigation, search and transfers")
@@ -1838,6 +1839,40 @@ extension DriveExperienceTests {
         #expect(stacked.height == 315)
     }
 
+    @MainActor
+    @Test func fileDragProviderKeepsItsPromiseDelegateAndInternalPayload() throws {
+        let payload = Data("internal drag".utf8)
+        weak var releasedDelegate: BackupExportFilePromiseDelegate?
+        let provider: DriveFilePromiseProvider
+        do {
+            let delegate = BackupExportFilePromiseDelegate(records: [], suggestedName: nil)
+            releasedDelegate = delegate
+            provider = DriveFilePromiseProvider(
+                fileType: UTType.plainText.identifier,
+                delegate: delegate,
+                dragPayloadData: payload
+            )
+        }
+        #expect(provider.fileType == UTType.plainText.identifier)
+        #expect(releasedDelegate != nil)
+        #expect(provider.delegate === releasedDelegate)
+
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let types = provider.writableTypes(for: pasteboard)
+        #expect(types.contains(DriveDrag.pasteboardType))
+        #expect(types.count > 1)
+        #expect(provider.pasteboardPropertyList(forType: DriveDrag.pasteboardType) as? Data == payload)
+
+        let external = DriveFilePromiseProvider(
+            fileType: UTType.folder.identifier,
+            delegate: BackupExportFilePromiseDelegate(records: [], suggestedName: nil),
+            dragPayloadData: nil
+        )
+        #expect(!external.writableTypes(for: pasteboard).contains(DriveDrag.pasteboardType))
+        #expect(external.delegate != nil)
+    }
+
     @Test func marqueeSelectionNormalizesRectAndSupportsCommandAndShiftModifiers() {
         let normalized = DriveMarqueeSelection.rect(from: CGPoint(x: 120, y: 90), to: CGPoint(x: 40, y: 20))
         #expect(normalized == CGRect(x: 40, y: 20, width: 80, height: 70))
@@ -2969,6 +3004,142 @@ extension DriveExperienceTests {
         #expect(browser.catalog.items[copied.id] == nil)
     }
 
+    @MainActor @Test func crossLibraryClipboardPasteCopiesViaTransferQueueAndHandlesExpiredSessions() async throws {
+        let sourceDir = try DriveTestDirectory()
+        let destDir = try DriveTestDirectory()
+        defer {
+            sourceDir.cleanUp()
+            destDir.cleanUp()
+        }
+
+        let sourceLibrary = DriveLibrary(root: sourceDir.root)
+        let destLibrary = DriveLibrary(root: destDir.root)
+        try await DriveSample.seed(sourceLibrary.disk)
+        try await DriveSample.seed(destLibrary.disk)
+
+        let sourceInitial = try await sourceLibrary.disk.load()
+        let brief = try #require(sourceInitial.items.values.first { $0.name == "Project brief.txt" })
+        let expectedVersionCount = brief.versions.count + 1
+        let updatedText = "Cross-drive clipboard version two"
+        _ = try await DriveFiles.text(
+            updatedText,
+            named: brief.name,
+            parent: brief.parent,
+            catalog: sourceInitial,
+            storage: sourceLibrary.disk,
+            replacing: brief.id
+        )
+
+        let sourceBrowser = DriveBrowser(storage: sourceLibrary.disk, library: sourceLibrary, queue: .inMemory())
+        let destQueue = TransferQueue.inMemory()
+        let destBrowser = DriveBrowser(storage: destLibrary.disk, library: destLibrary, queue: destQueue)
+        await sourceBrowser.load(synchronize: false)
+        await destBrowser.load(synchronize: false)
+
+        let destDesign = try #require(destBrowser.visible.first { $0.name == "Design" })
+        destBrowser.navigate(to: destDesign.id, section: .files)
+
+        let clock = ControlledDragClock()
+        let coordinator = DriveClipboardCoordinator(maxSessionCount: 2, clock: clock, now: { clock.date })
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("ATProtoDriveCrossClipboardTest-\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+
+        sourceBrowser.selection = [brief.id]
+        #expect(sourceBrowser.copySelectionToPasteboard(pasteboard: pasteboard, coordinator: coordinator))
+        #expect(sourceBrowser.driveIdentity != destBrowser.driveIdentity)
+        #expect(destBrowser.canPasteFromPasteboard(pasteboard: pasteboard, coordinator: coordinator))
+
+        #expect(destBrowser.pasteFromPasteboard(pasteboard: pasteboard, coordinator: coordinator))
+        let deadline = ContinuousClock.now + .seconds(5)
+        while destBrowser.busy != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        let copied = try #require(destBrowser.catalog.items.values.first {
+            $0.parent == destDesign.id && $0.name == "Project brief.txt"
+        })
+        #expect(copied.versions.count == expectedVersionCount)
+        let copiedData = try await DriveFiles.read(try #require(copied.current), from: destLibrary.disk, maximum: 1024 * 1024)
+        #expect(String(data: copiedData, encoding: .utf8) == updatedText)
+        #expect(!destQueue.jobs.isEmpty)
+        #expect(destBrowser.notice == "Copied 1 item")
+
+        // Clipboard session remains reusable for repeated pastes until it expires.
+        #expect(destBrowser.canPasteFromPasteboard(pasteboard: pasteboard, coordinator: coordinator))
+
+        // Expiring the clipboard session disables paste and surfaces a clear notice on paste attempt.
+        clock.advance(by: .seconds(DriveClipboardCoordinator.defaultSessionTTL))
+        #expect(!destBrowser.canPasteFromPasteboard(pasteboard: pasteboard, coordinator: coordinator))
+        destBrowser.notice = nil
+        #expect(!destBrowser.pasteFromPasteboard(pasteboard: pasteboard, coordinator: coordinator))
+        #expect(destBrowser.notice?.contains("no longer available") == true)
+    }
+
+    @MainActor @Test func clipboardCoordinatorBoundsCapacityAndReleasesExpiredStorage() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+        let catalog = try await library.disk.load()
+        let brief = try #require(catalog.items.values.first { $0.name == "Project brief.txt" })
+
+        let clock = ControlledDragClock()
+        let coordinator = DriveClipboardCoordinator(maxSessionCount: 2, clock: clock, now: { clock.date })
+
+        weak var weakFirstStorage: ProbeReadableStorage?
+        let firstPayload: DriveClipboardPayload = {
+            let storage = ProbeReadableStorage(library.disk)
+            weakFirstStorage = storage
+            return coordinator.register(
+                windowID: UUID(),
+                libraryKey: "did:plc:first",
+                driveIdentity: "did:plc:first",
+                ids: [brief.id],
+                snapshot: catalog,
+                storage: storage
+            )
+        }()
+        clock.advance(by: .seconds(10))
+
+        let secondPayload = coordinator.register(
+            windowID: UUID(),
+            libraryKey: "did:plc:second",
+            driveIdentity: "did:plc:second",
+            ids: [brief.id],
+            snapshot: catalog,
+            storage: library.disk
+        )
+        clock.advance(by: .seconds(10))
+
+        weak var weakThirdStorage: ProbeReadableStorage?
+        let thirdPayload: DriveClipboardPayload = {
+            let storage = ProbeReadableStorage(library.disk)
+            weakThirdStorage = storage
+            return coordinator.register(
+                windowID: UUID(),
+                libraryKey: "did:plc:third",
+                driveIdentity: "did:plc:third",
+                ids: [brief.id],
+                snapshot: catalog,
+                storage: storage
+            )
+        }()
+
+        #expect(coordinator.activeSessionCount == 2)
+        #expect(coordinator.session(for: try #require(firstPayload.token)) == nil)
+        #expect(weakFirstStorage == nil)
+        #expect(coordinator.session(for: try #require(secondPayload.token)) != nil)
+        #expect(coordinator.session(for: try #require(thirdPayload.token)) != nil)
+
+        clock.advance(by: .seconds(DriveClipboardCoordinator.defaultSessionTTL))
+        let deadline = ContinuousClock.now + .seconds(2)
+        while coordinator.activeSessionCount > 0 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(coordinator.activeSessionCount == 0)
+        #expect(weakThirdStorage == nil)
+    }
+
     @MainActor @Test func exportPromiseStreamsVerifiedFileAndFolderToDestination() async throws {
         let directory = try DriveTestDirectory()
         defer { directory.cleanUp() }
@@ -3176,6 +3347,107 @@ extension DriveExperienceTests {
         #expect(!readOnlyArchive.canMoveToTrash)
         #expect(!readOnlyArchive.canDuplicate)
         #expect(readOnlyArchive.canRevealInFinder)
+    }
+
+    @Test func commandEligibilityCanSelectAllTracksLoadedVisibleAndModalState() {
+        let populated = DriveCommandEligibility.evaluate(
+            loaded: true, readOnly: false, inTrash: false, canAdd: true, canDelete: true,
+            hasModalOperation: false, selectionCount: 0, singleItemIsFolder: false,
+            singleItemIsArchive: false, canInlineRenameSingle: false, isMountedInFinder: false,
+            canPasteFromPasteboard: false, visibleCount: 3
+        )
+        #expect(populated.canSelectAll)
+        #expect(!populated.canCopy)
+        #expect(!populated.canPaste)
+
+        let emptyFolder = DriveCommandEligibility.evaluate(
+            loaded: true, readOnly: false, inTrash: false, canAdd: true, canDelete: true,
+            hasModalOperation: false, selectionCount: 0, singleItemIsFolder: false,
+            singleItemIsArchive: false, canInlineRenameSingle: false, isMountedInFinder: false,
+            canPasteFromPasteboard: false, visibleCount: 0
+        )
+        #expect(!emptyFolder.canSelectAll)
+
+        let unloaded = DriveCommandEligibility.evaluate(
+            loaded: false, readOnly: false, inTrash: false, canAdd: false, canDelete: false,
+            hasModalOperation: false, selectionCount: 0, singleItemIsFolder: false,
+            singleItemIsArchive: false, canInlineRenameSingle: false, isMountedInFinder: false,
+            canPasteFromPasteboard: false, visibleCount: 3
+        )
+        #expect(!unloaded.canSelectAll)
+
+        let modalBusy = DriveCommandEligibility.evaluate(
+            loaded: true, readOnly: false, inTrash: false, canAdd: false, canDelete: false,
+            hasModalOperation: true, selectionCount: 1, singleItemIsFolder: false,
+            singleItemIsArchive: false, canInlineRenameSingle: false, isMountedInFinder: false,
+            canPasteFromPasteboard: false, visibleCount: 3
+        )
+        #expect(!modalBusy.canSelectAll)
+
+        let readOnlyVisible = DriveCommandEligibility.evaluate(
+            loaded: true, readOnly: true, inTrash: false, canAdd: false, canDelete: false,
+            hasModalOperation: false, selectionCount: 0, singleItemIsFolder: false,
+            singleItemIsArchive: false, canInlineRenameSingle: false, isMountedInFinder: false,
+            canPasteFromPasteboard: false, visibleCount: 2
+        )
+        #expect(readOnlyVisible.canSelectAll)
+    }
+
+    @Test func sidebarProjectionAccountSummariesAndSectionGroupingMatchLiveDestinations() throws {
+        let summaries = DriveSidebarProjection.accountSummaries(
+            connected: [
+                (id: "did:plc:alice", handle: "alice.bsky.social")
+            ],
+            disconnected: [
+                AccountStore.DisconnectedAccount(
+                    id: "did:plc:alice",
+                    handle: "alice.bsky.social",
+                    authMode: .cab,
+                    reason: .missingSession
+                ),
+                AccountStore.DisconnectedAccount(
+                    id: "did:plc:bob",
+                    handle: "bob.bsky.social",
+                    authMode: .publicOAuth,
+                    reason: .missingSession
+                )
+            ]
+        )
+
+        #expect(summaries.count == 2)
+        #expect(summaries[0] == SidebarAccountSummary(did: "did:plc:alice", handle: "alice.bsky.social"))
+        #expect(summaries[1].did == "did:plc:bob")
+        #expect(summaries[1].isDisconnected)
+        #expect(summaries[1].needsReconnect)
+        #expect(summaries[1].disconnectSummary == AccountStore.RestoreFailureReason.missingSession.summaryTitle)
+
+        let pdsURL = try #require(URL(string: "https://pds.example"))
+        let opened = [
+            OpenedRepositorySummary(did: "did:plc:public", handle: "public.example", pdsURL: pdsURL)
+        ]
+        let rows = DriveSidebarProjection.rows(
+            accounts: summaries,
+            openedRepositories: opened,
+            showDeveloperTools: true
+        )
+        let groups = DriveSidebarProjection.groupedRows(from: rows)
+
+        #expect(groups.map(\.section) == [
+            .library,
+            .account("did:plc:alice"),
+            .account("did:plc:bob"),
+            .openedAndRecent
+        ])
+        #expect(groups.map(\.title) == [
+            "On My Mac",
+            "alice.bsky.social",
+            "bob.bsky.social",
+            "Public Repository"
+        ])
+        #expect(groups[1].rows.contains { $0.source == .account(did: "did:plc:alice", destination: .drive) })
+        #expect(groups[1].rows.contains { $0.source == .account(did: "did:plc:alice", destination: .teamDrives) })
+        #expect(groups[2].rows.map(\.source) == [.account(did: "did:plc:bob", destination: .serverAndAccount)])
+        #expect(groups[3].rows.map(\.source) == [.openedPublicRepository(did: "did:plc:public")])
     }
 
     @Test func dropValidationRejectsSelfDescendantCyclesTrashedAndNoOpMoves() throws {
@@ -3901,7 +4173,9 @@ extension DriveExperienceTests {
             library: library,
             queue: .inMemory(),
             readOnly: true,
-            disconnectedAccount: disconnected
+            disconnectedAccount: disconnected,
+            locksRoot: folder.root.appendingPathComponent("locks"),
+            syncStateRoot: folder.root.appendingPathComponent("sync-state")
         )
         await browser.load(synchronize: false)
 
@@ -3914,9 +4188,9 @@ extension DriveExperienceTests {
         let cloudOnlyItem = try #require(browser.catalog.items[cloudOnlyID])
         let docsFolder = try #require(browser.catalog.items[docsFolderID])
 
-        #expect(browser.offlineAvailability(for: cachedItem) == .cached)
-        #expect(browser.offlineAvailability(for: cloudOnlyItem) == .cloudOnly)
-        #expect(browser.offlineAvailability(for: docsFolder) == .partiallyCached)
+        #expect(browser.disconnectedOfflineAvailability(for: cachedItem) == .cached)
+        #expect(browser.disconnectedOfflineAvailability(for: cloudOnlyItem) == .cloudOnly)
+        #expect(browser.disconnectedOfflineAvailability(for: docsFolder) == .partiallyCached)
         #expect(browser.isItemLocallyAvailable(cachedItem))
         #expect(!browser.isItemLocallyAvailable(cloudOnlyItem))
         #expect(!browser.selectionContainsUncachedItems([cachedID]))

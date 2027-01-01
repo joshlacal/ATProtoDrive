@@ -75,6 +75,8 @@ struct DriveDragSession: Sendable {
     let snapshot: DriveCatalog
     let storage: any DriveReadable
     let sourceAccounts: Set<String>
+    let trustOrigin: DriveTrustOrigin
+    let applyQuarantine: DriveQuarantine.Applier
     let createdAt: Date
     let expiresAt: Date
     let onError: (@Sendable (any Error) -> Void)?
@@ -148,6 +150,8 @@ final class DriveDragCoordinator: @unchecked Sendable {
         snapshot: DriveCatalog,
         storage: any DriveReadable,
         sourceAccounts: Set<String> = [],
+        trustOrigin: DriveTrustOrigin = .localPersonal,
+        applyQuarantine: @escaping DriveQuarantine.Applier = DriveQuarantine.applyAttribute(to:),
         now: Date? = nil,
         onError: (@Sendable (any Error) -> Void)? = nil
     ) -> DriveDrag {
@@ -161,6 +165,8 @@ final class DriveDragCoordinator: @unchecked Sendable {
             snapshot: snapshot,
             storage: storage,
             sourceAccounts: sourceAccounts,
+            trustOrigin: trustOrigin,
+            applyQuarantine: applyQuarantine,
             createdAt: currentTime,
             expiresAt: currentTime.addingTimeInterval(sessionTTL),
             onError: onError
@@ -196,6 +202,8 @@ final class DriveDragCoordinator: @unchecked Sendable {
             snapshot: model.catalog,
             storage: model.storage,
             sourceAccounts: model.accounts,
+            trustOrigin: model.trustOrigin,
+            applyQuarantine: model.quarantineApplier,
             onError: { [weak model] error in
                 Task { @MainActor in
                     model?.recordError(DriveBrowser.describe(error), in: .workspace)
@@ -330,7 +338,8 @@ enum DriveDragExporter {
         drag: DriveDrag,
         coordinator: DriveDragCoordinator = .shared,
         rootDirectory: URL = defaultExportRootDirectory,
-        cleanupDelay: Duration? = .seconds(60)
+        cleanupDelay: Duration? = .seconds(60),
+        applyQuarantine: DriveQuarantine.Applier? = nil
     ) async throws -> URL {
         guard let session = coordinator.session(for: drag.token) else {
             throw DriveError.missing
@@ -343,7 +352,9 @@ enum DriveDragExporter {
                 drag.ids,
                 from: session.snapshot,
                 storage: session.storage,
-                rootDirectory: rootDirectory
+                rootDirectory: rootDirectory,
+                trustOrigin: session.trustOrigin,
+                applyQuarantine: applyQuarantine ?? session.applyQuarantine
             )
             if let cleanupDelay {
                 scheduleCleanup(of: exportDirectory, after: cleanupDelay)
@@ -360,6 +371,8 @@ enum DriveDragExporter {
         from snapshot: DriveCatalog,
         storage: any DriveReadable,
         rootDirectory: URL = defaultExportRootDirectory,
+        trustOrigin: DriveTrustOrigin = .localPersonal,
+        applyQuarantine: DriveQuarantine.Applier = DriveQuarantine.applyAttribute(to:),
         maximumExpandedBytes: Int64 = DriveFormat.maximumExpandedBytes,
         expansionBaselineBytes: Int64 = DriveFormat.expansionBaselineBytes,
         maximumExpansionFactor: Int64 = DriveFormat.maximumExpansionFactor,
@@ -386,6 +399,8 @@ enum DriveDragExporter {
                 subset,
                 from: storage,
                 to: exportDirectory,
+                trustOrigin: trustOrigin,
+                applyQuarantine: applyQuarantine,
                 maximumExpandedBytes: maximumExpandedBytes,
                 expansionBaselineBytes: expansionBaselineBytes,
                 maximumExpansionFactor: maximumExpansionFactor,
@@ -491,6 +506,7 @@ private final class DriveFilePromiseDelegate: NSObject, NSFilePromiseProviderDel
     let item: DriveItem
     let subset: DriveCatalog
     let storage: any DriveReadable
+    let trustOrigin: DriveTrustOrigin
     let queue: TransferQueue
     let accountIDs: Set<String>
     weak var browser: DriveBrowser?
@@ -499,6 +515,7 @@ private final class DriveFilePromiseDelegate: NSObject, NSFilePromiseProviderDel
         item: DriveItem,
         subset: DriveCatalog,
         storage: any DriveReadable,
+        trustOrigin: DriveTrustOrigin,
         queue: TransferQueue,
         accountIDs: Set<String>,
         browser: DriveBrowser?
@@ -506,6 +523,7 @@ private final class DriveFilePromiseDelegate: NSObject, NSFilePromiseProviderDel
         self.item = item
         self.subset = subset
         self.storage = storage
+        self.trustOrigin = trustOrigin
         self.queue = queue
         self.accountIDs = accountIDs
         self.browser = browser
@@ -530,6 +548,7 @@ private final class DriveFilePromiseDelegate: NSObject, NSFilePromiseProviderDel
         let title = "Exporting \(item.name)"
         let subset = self.subset
         let storage = self.storage
+        let trustOrigin = self.trustOrigin
         let queue = self.queue
         let accountIDs = self.accountIDs
         let browser = self.browser
@@ -553,6 +572,7 @@ private final class DriveFilePromiseDelegate: NSObject, NSFilePromiseProviderDel
                             subset,
                             from: storage,
                             to: url,
+                            trustOrigin: trustOrigin,
                             progress: progress
                         )
                     }
@@ -566,15 +586,19 @@ private final class DriveFilePromiseDelegate: NSObject, NSFilePromiseProviderDel
     }
 }
 
-private final class DriveFilePromiseProvider: NSFilePromiseProvider {
+final class DriveFilePromiseProvider: NSFilePromiseProvider {
     private let dragPayloadData: Data?
     // Retain the delegate for the lifetime of the provider (NSFilePromiseProvider holds delegate weakly).
-    private let retainedDelegate: DriveFilePromiseDelegate
+    private let retainedDelegate: any NSFilePromiseProviderDelegate
 
-    init(fileType: String, delegate: DriveFilePromiseDelegate, dragPayloadData: Data?) {
+    init(fileType: String, delegate: any NSFilePromiseProviderDelegate, dragPayloadData: Data?) {
         self.retainedDelegate = delegate
         self.dragPayloadData = dragPayloadData
-        super.init(fileType: fileType, delegate: delegate)
+        // AppKit's init(fileType:delegate:) calls back into self.init(), which traps in a Swift subclass
+        // that has its own designated initializer.
+        super.init()
+        self.fileType = fileType
+        self.delegate = delegate
     }
 
     override func writableTypes(for pasteboard: NSPasteboard) -> [NSPasteboard.PasteboardType] {
@@ -749,6 +773,8 @@ private final class DriveFilePromiseDragHostView: NSView, NSDraggingSource {
             snapshot: model.catalog,
             storage: model.storage,
             sourceAccounts: model.accounts,
+            trustOrigin: model.trustOrigin,
+            applyQuarantine: model.quarantineApplier,
             onError: { [weak model] error in
                 Task { @MainActor in
                     model?.recordError(DriveBrowser.describe(error), in: .workspace)
@@ -766,6 +792,7 @@ private final class DriveFilePromiseDragHostView: NSView, NSDraggingSource {
                 item: dragItem,
                 subset: subset,
                 storage: model.storage,
+                trustOrigin: model.trustOrigin,
                 queue: model.queue,
                 accountIDs: accountIDs,
                 browser: model
@@ -1104,8 +1131,16 @@ extension DriveWorkspace {
         return window
     }
 
+    func refreshPasteboardChangeCount() {
+        let current = NSPasteboard.general.changeCount
+        if pasteboardChangeCount != current {
+            pasteboardChangeCount = current
+        }
+    }
+
     var itemsArea: some View {
         let items = model.visible
+        _ = pasteboardChangeCount
         let openSelection = searching ? nil : DriveOpenAction(model: model, session: session, open: open)
         let isInteractiveCanvas = !(searching || model.inlineRename != nil || model.dialog != nil || model.comparison != nil
             || model.activeLens != nil || model.preview != nil || session.isLocationPickerPresented)
@@ -1131,7 +1166,8 @@ extension DriveWorkspace {
                 singleItemIsArchive: selected?.fileExtension == DriveArchive.fileExtension,
                 canInlineRenameSingle: selected.map { model.canInlineRename($0) } ?? false,
                 isMountedInFinder: mounted,
-                canPasteFromPasteboard: model.canPasteFromPasteboard()
+                canPasteFromPasteboard: model.canPasteFromPasteboard(),
+                visibleCount: items.count
             )
 
             fileCommands = DriveFileCommands(
@@ -1181,9 +1217,17 @@ extension DriveWorkspace {
                 moveToTrashTitle: eligibility.moveToTrashTitle,
                 copy: eligibility.canCopy ? { @MainActor @Sendable in
                     _ = model.copySelectionToPasteboard()
+                    refreshPasteboardChangeCount()
                 } : nil,
                 paste: eligibility.canPaste ? { @MainActor @Sendable in
                     _ = model.pasteFromPasteboard()
+                    refreshPasteboardChangeCount()
+                } : nil,
+                selectAll: eligibility.canSelectAll ? { @MainActor @Sendable in
+                    let visibleItems = model.visible
+                    model.selection = Set(visibleItems.map(\.id))
+                    selectionAnchor = visibleItems.first?.id
+                    lastSelection = visibleItems.last?.id
                 } : nil
             )
             viewCommands = DriveViewCommands(
@@ -1229,6 +1273,15 @@ extension DriveWorkspace {
         .focusedValue(\.driveOpen, openSelection)
         .focusedValue(\.driveFileCommands, fileCommands)
         .focusedValue(\.driveViewCommands, viewCommands)
+        .onAppear {
+            refreshPasteboardChangeCount()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshPasteboardChangeCount()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            refreshPasteboardChangeCount()
+        }
         .onDeleteCommand {
             guard !searching, model.inlineRename == nil, !model.readOnly, !model.selection.isEmpty else { return }
             guard model.query.section != .trash else {
@@ -1278,7 +1331,7 @@ extension DriveWorkspace {
                             item: item,
                             locationPath: model.query.showsLocation ? path(for: item) : nil
                         )
-                        .opacity(model.offlineAvailability(for: item) == .cloudOnly ? 0.65 : 1)
+                        .opacity(model.disconnectedOfflineAvailability(for: item) == .cloudOnly ? 0.65 : 1)
                     }.width(min: 145, ideal: 210)
                     TableColumn(model.query.section == .trash ? "Date deleted" : "Date modified", sortUsing: DriveOrder(field: .date)) { item in
                         let date = item.trashedAt ?? item.modified
@@ -1289,7 +1342,7 @@ extension DriveWorkspace {
                         }
                         .monospacedDigit()
                         .lineLimit(1).foregroundStyle(.secondary)
-                        .opacity(model.offlineAvailability(for: item) == .cloudOnly ? 0.65 : 1)
+                        .opacity(model.disconnectedOfflineAvailability(for: item) == .cloudOnly ? 0.65 : 1)
                         .help(date.formatted(date: .complete, time: .standard))
                     }.width(min: 100, ideal: 135, max: 220)
                     TableColumn("Size", sortUsing: DriveOrder(field: .size)) { item in
@@ -1299,13 +1352,13 @@ extension DriveWorkspace {
                             Text(verbatim: item.compactSizeLabel()).minimumScaleFactor(0.85)
                         }
                         .monospacedDigit().lineLimit(1).foregroundStyle(.secondary)
-                        .opacity(model.offlineAvailability(for: item) == .cloudOnly ? 0.65 : 1)
+                        .opacity(model.disconnectedOfflineAvailability(for: item) == .cloudOnly ? 0.65 : 1)
                         .frame(maxWidth: .infinity, alignment: .trailing)
                         .help(label)
                         .accessibilityLabel(Text(verbatim: label))
                     }.width(min: 60, ideal: 84, max: 124)
                     TableColumn("Availability") { item in
-                        let availability = model.offlineAvailability(for: item)
+                        let availability = model.disconnectedOfflineAvailability(for: item)
                         Text(availability.tableLabel)
                             .lineLimit(1)
                             .foregroundStyle(.secondary)
@@ -1558,9 +1611,9 @@ extension DriveWorkspace {
                 if model.account != nil && !model.readOnly {
                     Button {
                         if model.activeLens == .vault {
-                            model.closeLens()
+                            closeWorkspaceLens()
                         } else {
-                            model.openLens(.vault)
+                            openWorkspaceLens(.vault)
                         }
                     } label: {
                         if model.isEncrypted {
@@ -1588,9 +1641,9 @@ extension DriveWorkspace {
                     } else if let status = model.offlineStatus {
                         Button {
                             if model.activeLens == .offlineSync {
-                                model.closeLens()
+                                closeWorkspaceLens()
                             } else {
-                                model.openLens(.offlineSync)
+                                openWorkspaceLens(.offlineSync)
                             }
                         } label: {
                             Label(status.pending ? "Changes pending" : "Available offline",
@@ -1605,9 +1658,9 @@ extension DriveWorkspace {
                     } else {
                         Button {
                             if model.activeLens == .offlineSync {
-                                model.closeLens()
+                                closeWorkspaceLens()
                             } else {
-                                model.openLens(.offlineSync)
+                                openWorkspaceLens(.offlineSync)
                             }
                         } label: {
                             Label("Keep Offline…", systemImage: "icloud.and.arrow.down")
@@ -1624,7 +1677,7 @@ extension DriveWorkspace {
                 }
                 Button {
                     if model.isShowingStorageLens {
-                        model.closeStorageLens()
+                        closeWorkspaceLens()
                     } else {
                         model.showUsage()
                     }
@@ -2264,13 +2317,6 @@ private struct DriveGridCanvasView<ContextMenuContent: View>: View {
                     let next = current.map { min(max(0, $0 + delta), items.count - 1) } ?? 0
                     selectItem(items[next], items, press.modifiers.contains(.shift), false)
                     scroll.scrollTo(items[next].id)
-                    return .handled
-                }
-                .onKeyPress(keys: ["a"]) { press in
-                    guard press.modifiers.contains(.command), !searching, model.inlineRename == nil else { return .ignored }
-                    model.selection = Set(items.map(\.id))
-                    selectionAnchor = items.first?.id
-                    lastSelection = items.last?.id
                     return .handled
                 }
                 .onExitCommand {
