@@ -55,7 +55,7 @@ enum DriveV3Batches {
         var builder = Builder()
 
         // Folders come before what they hold, and an item in the same batch as its contents or after it.
-        let ordered = try edits.put.map { ($0, $0.kind == .folder ? try depth(of: $0.id, parents) : Int.max) }
+        let ordered = try edits.put.map { ($0, ($0.kind == .folder || $0.kind == .shared) ? try depth(of: $0.id, parents) : Int.max) }
             .sorted { $0.1 < $1.1 }
         for (item, _) in ordered {
             var needed: [(DriveV3Sealed, Int)] = []

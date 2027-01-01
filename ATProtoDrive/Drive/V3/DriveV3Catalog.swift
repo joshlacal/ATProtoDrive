@@ -167,7 +167,10 @@ struct DriveV3Changes: Sendable {
                 if case .item(let kept) = state.entries[item.id] { kept.versions.forEach(keep) }
                 continue
             }
-            guard before == nil || before?.kind == item.kind else { throw DriveError.invalidData }
+            let allowsKindTransition = before == nil
+                || before?.kind == item.kind
+                || (before?.kind == .folder && item.kind == .shared)
+            guard allowsKindTransition else { throw DriveError.invalidData }
             if item.isFolder {
                 folders.append((item, draft.ancestors(of: item).count))
                 continue

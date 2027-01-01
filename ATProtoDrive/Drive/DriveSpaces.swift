@@ -40,6 +40,10 @@ struct DriveSpaces: Sendable {
         return try storage(for: ref, access: .reader)
     }
 
+    static func isEncryptedSharedFolder(_ ref: SpaceRef) -> Bool {
+        ref.spaceType == DriveSharedFolder.spaceType
+    }
+
     func resolveReaders(_ input: String) async throws -> DriveReaders {
         try await checkAccount()
         return try await DriveReaders.resolve(input, owner: account.id) { handle in
@@ -863,11 +867,17 @@ extension DriveReaders {
 public enum DriveShareLink: Sendable {
     public static let scheme = DriveOAuthConfiguration.callbackScheme
     public static let host = "share"
+    public static let folderHost = "folder"
     public static let uriQueryName = "uri"
 
-    /// Returns a clickable deep link URL for an ATProtoDrive shared copy (`blue.catbird.drive.share`).
+    private static func isSupportedSpaceType(_ spaceType: String) -> Bool {
+        spaceType == SpaceDriveStorage.shareType || spaceType == DriveSharedFolder.spaceType
+    }
+
+    /// Returns a clickable deep link URL for an ATProtoDrive shared copy (`blue.catbird.drive.share`)
+    /// or Mode 1 encrypted shared folder (`blue.catbird.drive.folder`).
     public static func url(for ref: SpaceRef) -> URL? {
-        guard ref.spaceType == SpaceDriveStorage.shareType else { return nil }
+        guard isSupportedSpaceType(ref.spaceType) else { return nil }
         var components = URLComponents()
         components.scheme = scheme
         components.host = host
@@ -876,7 +886,8 @@ public enum DriveShareLink: Sendable {
     }
 
     /// Parses a `blue.catbird.atprotodrive` or `atprotodrive` share deep link into a validated
-    /// share `SpaceRef`. Rejects OAuth callback URLs, wrong schemes, and non-share Space types.
+    /// share or encrypted shared folder `SpaceRef`. Rejects OAuth callback URLs, wrong schemes,
+    /// and unsupported Space types.
     public static func parse(_ url: URL) -> SpaceRef? {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let urlScheme = components.scheme,
@@ -894,26 +905,29 @@ public enum DriveShareLink: Sendable {
         }
 
         let isShareRoute = (lowerHost == host) || (lowerHost.isEmpty && path.lowercased() == "/\(host)")
-        guard isShareRoute else { return nil }
+        let isFolderRoute = (lowerHost == folderHost) || (lowerHost.isEmpty && path.lowercased() == "/\(folderHost)")
+        guard isShareRoute || isFolderRoute else { return nil }
 
         if let rawURI = components.queryItems?.first(where: { $0.name == uriQueryName })?.value {
             let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty,
                   let ref = try? SpaceRef(uriString: LegacySpaceURI.normalized(trimmed)),
-                  ref.spaceType == SpaceDriveStorage.shareType
+                  isSupportedSpaceType(ref.spaceType)
             else {
                 return nil
             }
             return ref
         }
 
-        // Support clean path form `blue.catbird.atprotodrive://share/<spaceDID>/<skey>`.
-        if lowerHost == host {
+        // Support clean path form `blue.catbird.atprotodrive://share/<spaceDID>/<skey>`
+        // and `blue.catbird.atprotodrive://folder/<spaceDID>/<skey>`.
+        if lowerHost == host || lowerHost == folderHost {
             let segments = path.split(separator: "/").map(String.init)
+            let spaceType = lowerHost == folderHost ? DriveSharedFolder.spaceType : SpaceDriveStorage.shareType
             if segments.count == 2,
                DID.isValidDID(segments[0]),
                !segments[1].isEmpty,
-               let ref = try? SpaceRef(spaceDID: segments[0], spaceType: SpaceDriveStorage.shareType, skey: segments[1]) {
+               let ref = try? SpaceRef(spaceDID: segments[0], spaceType: spaceType, skey: segments[1]) {
                 return ref
             }
         }
@@ -921,8 +935,9 @@ public enum DriveShareLink: Sendable {
         return nil
     }
 
-    /// Accepts either a share deep link (`blue.catbird.atprotodrive://share?...` / `atprotodrive://share?...`)
-    /// or a raw `at:space/...` (or legacy `at://.../space/...`) share Space URI.
+    /// Accepts either a share deep link (`blue.catbird.atprotodrive://share?...` / `atprotodrive://share?...`
+    /// or `blue.catbird.atprotodrive://folder/...`) or a raw `at:space/...` (or legacy `at://.../space/...`)
+    /// share copy or encrypted shared folder Space URI.
     public static func parseAddressOrLink(_ input: String) -> SpaceRef? {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -930,7 +945,7 @@ public enum DriveShareLink: Sendable {
             return fromLink
         }
         guard let ref = try? SpaceRef(uriString: LegacySpaceURI.normalized(trimmed)),
-              ref.spaceType == SpaceDriveStorage.shareType
+              isSupportedSpaceType(ref.spaceType)
         else {
             return nil
         }

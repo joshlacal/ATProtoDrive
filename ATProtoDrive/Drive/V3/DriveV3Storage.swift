@@ -387,6 +387,43 @@ actor DriveV3Storage: DriveCloudStorage, SpaceVaultLockParticipant {
         return bytes
     }
 
+    func loadPinStore() async throws -> DrivePinStore {
+        try await store.loadPinStore()
+    }
+
+    func persistPinRecords(_ sealedPins: [DriveV3Sealed]) async throws {
+        try await store.persistPins(sealedPins)
+    }
+
+    /// Collects all `DriveV3Content` records (with their per-version index) for active descendant files
+    /// inside `folderID`, enabling zero-reupload content reuse when promoting a folder to a shared Space.
+    func contentRecordsForFolder(_ folderID: UUID) async throws -> [(content: DriveV3Content, index: Int)] {
+        let currentState = try await latest()
+        let catalog = try currentState.catalog()
+        guard let folder = catalog.items[folderID], folder.isFolder, !catalog.isTrashed(folder) else {
+            return []
+        }
+        let descendantIDs = Set(
+            catalog.items.values.compactMap { item -> UUID? in
+                guard !item.isFolder, !catalog.isTrashed(item) else { return nil }
+                return catalog.ancestors(of: item).contains(where: { $0.id == folderID }) ? item.id : nil
+            }
+        )
+        var collected: [(content: DriveV3Content, index: Int)] = []
+        var seenVersionIDs: Set<UUID> = []
+        for id in descendantIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
+            guard case .item(let v3Item) = currentState.entries[id] else { continue }
+            for version in v3Item.versions where version.size > 0 && seenVersionIDs.insert(version.id).inserted {
+                try Task.checkCancellation()
+                let contentRecords = try await records(of: version)
+                for (index, content) in contentRecords.enumerated() {
+                    collected.append((content: content, index: index))
+                }
+            }
+        }
+        return collected
+    }
+
     private static func item(_ item: DriveItem, _ stored: [UUID: DriveV3Version]) throws -> DriveV3Item {
         DriveV3Item(id: item.id, parent: item.parent, name: item.name, kind: item.kind, created: item.created,
                     modified: item.modified, starred: item.starred, trashedAt: item.trashedAt,
@@ -396,6 +433,6 @@ actor DriveV3Storage: DriveCloudStorage, SpaceVaultLockParticipant {
                 throw DriveError.invalidData
             }
             return .init(id: version.id, date: version.date, size: version.size, content: same.content)
-        })
+        }, sharedMount: item.sharedMount)
     }
 }
