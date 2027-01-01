@@ -490,39 +490,7 @@ public final class SpaceDetailModel {
         return accumulated
     }
 
-    /// Pure pagination helper for `com.atproto.memberspace.listMembers`.
-    nonisolated public static func fetchAllMembers(
-        fetchPage: @Sendable (_ cursor: String?) async throws -> (responseCode: Int, output: ComAtprotoMemberspaceListMembers.Output?)
-    ) async throws -> [String] {
-        try await fetchAllMemberEntries(fetchPage: fetchPage).map(\.did)
-    }
-
     // MARK: - Loading Pipeline
-
-    /// Pipeline helper that executes repos and conditional members fetching with injected closures,
-    /// allowing full deterministic testing of the loading flow and members gating.
-    nonisolated public static func loadSpaceDetails(
-        space: SpaceItem,
-        fetchRepos: @Sendable () async throws -> [RepoEntry],
-        fetchMembers: @Sendable () async throws -> [String]
-    ) async throws -> (repos: [RepoEntry], members: [String]?) {
-        let repos = try await fetchRepos()
-        let members: [String]?
-        if shouldFetchMembers(space: space) {
-            do {
-                members = try await fetchMembers()
-            } catch {
-                if isMemberListNotReadableError(error) {
-                    members = nil
-                } else {
-                    throw error
-                }
-            }
-        } else {
-            members = nil
-        }
-        return (repos, members)
-    }
 
     nonisolated private static func policyAllowsMembers(_ policy: SpacePolicySummary?) -> Bool {
         switch policy {

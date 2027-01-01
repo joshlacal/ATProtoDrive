@@ -2015,6 +2015,377 @@ struct DriveBackgroundSyncTests {
         #expect(backoffAfter == backoffBefore)
     }
 
+    @MainActor
+    @Test func browserHydratesAndClearsPersistedCatalogLevelConflictAcrossProcesses() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let accountDID = "did:plc:browserconflict-\(UUID().uuidString.lowercased())"
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: accountDID)
+        let library = DriveLibrary(root: dir.root, isSample: true)
+        let syncStateRoot = dir.root.appendingPathComponent("SyncState", isDirectory: true)
+        let locksRoot = dir.root.appendingPathComponent("Locks", isDirectory: true)
+        let configStore = DriveSharedConfigStore(root: syncStateRoot)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: syncStateRoot)
+
+        let client = await ATProtoClient(baseURL: try #require(URL(string: "https://example.invalid")))
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client))
+        let credentials = SpaceCredentialManager(client: client, resolver: resolver)
+        let account = AccountStore.Account(
+            id: accountDID,
+            handle: "conflict.test",
+            client: client,
+            credentials: credentials,
+            authMode: .publicOAuth
+        )
+
+        let remote = DriveTestSpace().drive()
+        _ = try await DriveFiles.text("hello", named: "Report.txt", parent: nil, catalog: DriveCatalog(), storage: remote)
+        let replica = library.replica(for: accountDID)
+        _ = try await replica.sync(with: remote, owner: accountDID, enable: true)
+
+        // Simulate FileProvider / SyncAgent persisting a catalog-level conflict before the app launches.
+        _ = try await replica.setCatalogLevelConflict(true)
+        _ = try await stateStore.setConflicts(itemIDs: [], catalogLevel: true)
+        try configStore.saveStatus(DriveDomainSyncStatus(
+            domainID: domainID,
+            accountDID: accountDID,
+            displayName: "My Drive - conflict.test",
+            state: .conflict,
+            lastError: DriveError.offlineConflict.localizedDescription
+        ))
+
+        let browser = DriveBrowser(
+            storage: remote,
+            library: library,
+            account: account,
+            queue: .inMemory(),
+            locksRoot: locksRoot,
+            syncStateRoot: syncStateRoot
+        )
+        await browser.load(synchronize: false)
+        #expect(browser.catalogLevelOfflineConflict == true)
+        #expect(browser.offlineStatus?.catalogLevelConflict == true)
+        #expect(browser.hasOfflineConflicts == true)
+
+        // showOfflineCopy also re-hydrates persisted catalogLevelConflict on a fresh browser instance.
+        let freshBrowser = DriveBrowser(
+            storage: remote,
+            library: library,
+            account: account,
+            queue: .inMemory(),
+            locksRoot: locksRoot,
+            syncStateRoot: syncStateRoot
+        )
+        #expect(freshBrowser.catalogLevelOfflineConflict == false)
+        await freshBrowser.showOfflineCopy()
+        #expect(freshBrowser.catalogLevelOfflineConflict == true)
+        #expect(freshBrowser.offlineStatus?.catalogLevelConflict == true)
+
+        // Resolving via sync(preserve: true) clears replica, browser, stateStore, and shared config status.
+        browser.sync(preserve: true)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while browser.busy != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(browser.problem == nil)
+        #expect(browser.catalogLevelOfflineConflict == false)
+        #expect(browser.offlineStatus?.catalogLevelConflict == false)
+        #expect(browser.hasOfflineConflicts == false)
+        #expect(await stateStore.hasCatalogLevelConflict() == false)
+        #expect(await stateStore.hasConflict() == false)
+        #expect(configStore.loadStatus(for: domainID)?.state == .upToDate)
+
+        // updateExistingStatus does not fabricate a status file for unmounted domains.
+        let unmountedDomainID = DriveDomainDescriptor.domainRawID(
+            forAccountDID: "did:plc:unmounted-\(UUID().uuidString.lowercased())"
+        )
+        let missing = try configStore.updateExistingStatus(for: unmountedDomainID) { $0 }
+        #expect(missing == nil)
+        #expect(configStore.loadStatus(for: unmountedDomainID) == nil)
+    }
+
+    private actor CompetingMetadataLockHolder {
+        private var fd: Int32 = -1
+
+        func acquire(at url: URL) throws {
+            guard fd < 0 else { return }
+            try DiskDriveStorage.makePrivateDirectory(url.deletingLastPathComponent())
+            let opened = open(url.path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
+            guard opened >= 0 else { throw DriveError.cannotWrite }
+            guard flock(opened, LOCK_EX | LOCK_NB) == 0 else {
+                close(opened)
+                throw DriveError.syncInProgress
+            }
+            fd = opened
+        }
+
+        func release() {
+            guard fd >= 0 else { return }
+            close(fd)
+            fd = -1
+        }
+
+        deinit {
+            if fd >= 0 {
+                close(fd)
+            }
+        }
+    }
+
+    private actor LockAcquiringMismatchStorage: DriveStorage {
+        private let backing: any DriveStorage
+        private let onLoad: @Sendable () async -> Void
+
+        init(backing: any DriveStorage, onLoad: @escaping @Sendable () async -> Void) {
+            self.backing = backing
+            self.onLoad = onLoad
+        }
+
+        func load() async throws -> DriveCatalog {
+            await onLoad()
+            return try await backing.load()
+        }
+
+        func get(_ block: DriveBlock) async throws -> Data {
+            try await backing.get(block)
+        }
+
+        func commit(
+            _ catalog: DriveCatalog,
+            replacing before: DriveCatalog,
+            from source: any DriveReadable,
+            progress: @escaping DriveProgress
+        ) async throws -> DriveCatalog {
+            try await backing.commit(catalog, replacing: before, from: source, progress: progress)
+        }
+    }
+
+    @MainActor
+    @Test func browserOfflineConflictPreservesFinderConflictOnLockTimeoutAndConvergesAfterRelease() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let accountDID = "did:plc:lockconflict-\(UUID().uuidString.lowercased())"
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: accountDID)
+        let library = DriveLibrary(root: dir.root, isSample: true)
+        let offlineRoot = dir.root.appendingPathComponent("Offline", isDirectory: true)
+        let syncStateRoot = dir.root.appendingPathComponent("SyncState", isDirectory: true)
+        let locksRoot = dir.root.appendingPathComponent("Locks", isDirectory: true)
+        let configStore = DriveSharedConfigStore(root: syncStateRoot)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: syncStateRoot)
+
+        let client = await ATProtoClient(baseURL: try #require(URL(string: "https://example.invalid")))
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client))
+        let credentials = SpaceCredentialManager(client: client, resolver: resolver)
+        let account = AccountStore.Account(
+            id: accountDID,
+            handle: "lockconflict.test",
+            client: client,
+            credentials: credentials,
+            authMode: .publicOAuth
+        )
+
+        // Start with a clear replica synced to serverA, and Finder already showing 1 conflict with pending details.
+        let serverA = DriveTestSpace().drive()
+        let seeded = try await DriveFiles.text("hello", named: "Shared.txt", parent: nil, catalog: DriveCatalog(), storage: serverA)
+        let replica = library.replica(for: accountDID)
+        _ = try await replica.sync(with: serverA, owner: accountDID, enable: true)
+        #expect(try await replica.snapshot()?.status.catalogLevelConflict == false)
+
+        let conflictRow = DriveDomainTransferItem(
+            itemID: seeded.selection.first,
+            filename: "Shared.txt",
+            relativePath: "Shared.txt",
+            direction: .upload,
+            byteSize: 5,
+            state: .conflict,
+            errorMessage: DriveError.offlineConflict.localizedDescription
+        )
+        _ = try await stateStore.setConflicts(itemIDs: [], catalogLevel: true)
+        try configStore.saveStatus(DriveDomainSyncStatus(
+            domainID: domainID,
+            accountDID: accountDID,
+            displayName: "My Drive - lockconflict.test",
+            state: .conflict,
+            pendingChangesCount: 1,
+            lastError: DriveError.offlineConflict.localizedDescription,
+            transferItems: [conflictRow]
+        ))
+
+        // Diverged remote triggers DriveError.offlineConflict while acquiring the replica metadata lock.
+        let divergedServerB = DriveTestSpace().drive()
+        let replicaKey = DriveFormat.digest(Data(accountDID.utf8))
+        let replicaLockURL = offlineRoot.appendingPathComponent("\(replicaKey).lock")
+        let lockHolder = CompetingMetadataLockHolder()
+        let mismatchRemote = LockAcquiringMismatchStorage(backing: divergedServerB) {
+            try? await lockHolder.acquire(at: replicaLockURL)
+        }
+
+        let browser = DriveBrowser(
+            storage: mismatchRemote,
+            library: library,
+            account: account,
+            queue: .inMemory(),
+            locksRoot: locksRoot,
+            syncStateRoot: syncStateRoot
+        )
+        browser.conflictPersistenceLockTimeout = .milliseconds(150)
+        await browser.load(synchronize: false)
+
+        browser.sync()
+        let syncDeadline = ContinuousClock.now + .seconds(5)
+        while browser.isSyncing && ContinuousClock.now < syncDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        // While the competing writer still holds the replica metadata lock:
+        // Finder must NOT clear the conflict or announce upToDate, and pending details must remain intact.
+        #expect(browser.catalogLevelOfflineConflict == true)
+        #expect(browser.problem?.contains("Could not save offline conflict state") == true)
+        #expect(await stateStore.hasCatalogLevelConflict() == true)
+        #expect(await stateStore.hasConflict() == true)
+        let lockedStatus = try #require(configStore.loadStatus(for: domainID))
+        #expect(lockedStatus.state == .conflict)
+        #expect(lockedStatus.pendingChangesCount == 1)
+        #expect(lockedStatus.transferItems == [conflictRow])
+
+        // Release the competing metadata lock and verify safe retry convergence across reopened stores.
+        await lockHolder.release()
+
+        let convergeDeadline = ContinuousClock.now + .seconds(5)
+        var converged = false
+        while ContinuousClock.now < convergeDeadline {
+            let probe = DriveReplica(root: offlineRoot, account: accountDID)
+            if (try? await probe.snapshot()?.status.catalogLevelConflict) == true {
+                converged = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(converged == true)
+
+        let reopenedReplica = DriveReplica(root: offlineRoot, account: accountDID)
+        let reopenedStateStore = DriveDomainStateStore(domainID: domainID, root: syncStateRoot)
+        let reopenedConfigStore = DriveSharedConfigStore(root: syncStateRoot)
+
+        let convergedSnapshot = try #require(try await reopenedReplica.snapshot())
+        #expect(convergedSnapshot.status.catalogLevelConflict == true)
+        #expect(convergedSnapshot.status.hasConflicts == true)
+        #expect(await reopenedStateStore.hasCatalogLevelConflict() == true)
+        #expect(await reopenedStateStore.hasConflict() == true)
+        let convergedStatus = try #require(reopenedConfigStore.loadStatus(for: domainID))
+        #expect(convergedStatus.state == .conflict)
+        #expect(convergedStatus.pendingChangesCount == 1)
+        #expect(convergedStatus.transferItems == [conflictRow])
+    }
+
+    @Test func nonBrowserOfflineSyncReconcilesConflictFailureAndNoChangeSuccess() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let accountDID = "did:plc:nonbrowser-\(UUID().uuidString.lowercased())"
+        let domainID = DriveConflictStateReconciler.domainID(owner: accountDID)
+        let offlineRoot = dir.root.appendingPathComponent("Offline", isDirectory: true)
+        let syncStateRoot = dir.root.appendingPathComponent("SyncState", isDirectory: true)
+        let configStore = DriveSharedConfigStore(root: syncStateRoot)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: syncStateRoot)
+
+        let serverA = DriveTestSpace().drive()
+        let seeded = try await DriveFiles.text("baseline", named: "Notes.txt", parent: nil, catalog: DriveCatalog(), storage: serverA)
+        let divergedServerB = DriveTestSpace().drive()
+
+        let replica = DriveReplica(root: offlineRoot, account: accountDID)
+        _ = try await replica.sync(with: serverA, owner: accountDID, enable: true)
+        try configStore.saveStatus(DriveDomainSyncStatus(
+            domainID: domainID,
+            accountDID: accountDID,
+            displayName: "My Drive - nonbrowser.test",
+            state: .upToDate
+        ))
+
+        actor NotifyCounter {
+            var count = 0
+            func bump() { count += 1 }
+        }
+        let notifications = NotifyCounter()
+
+        // 1. Failed non-browser sync on a real mismatch persists conflict in BOTH replica and Finder stores.
+        await #expect(throws: DriveError.offlineConflict) {
+            _ = try await DriveConflictStateReconciler.performOfflineSync(
+                replica: replica,
+                remote: divergedServerB,
+                owner: accountDID,
+                syncStateRoot: syncStateRoot,
+                onNotifyChange: { _ in await notifications.bump() }
+            )
+        }
+        #expect(try await replica.snapshot()?.status.catalogLevelConflict == true)
+        #expect(await stateStore.hasCatalogLevelConflict() == true)
+        #expect(await stateStore.hasConflict() == true)
+        #expect(configStore.loadStatus(for: domainID)?.state == .conflict)
+        #expect(await notifications.count == 1)
+
+        // Seed pending details in Finder status to verify a successful no-change sync clears them too.
+        let conflictRow = DriveDomainTransferItem(
+            itemID: seeded.selection.first,
+            filename: "Notes.txt",
+            relativePath: "Notes.txt",
+            direction: .upload,
+            byteSize: 8,
+            state: .conflict,
+            errorMessage: DriveError.offlineConflict.localizedDescription
+        )
+        _ = try configStore.updateExistingStatus(for: domainID) { existing in
+            var updated = existing
+            updated.pendingChangesCount = 1
+            updated.transferItems = [conflictRow]
+            return updated
+        }
+
+        // 2. Successful no-change non-browser sync clears BOTH replica and Finder stores with no browser open.
+        let synced = try await DriveConflictStateReconciler.performOfflineSync(
+            replica: replica,
+            remote: serverA,
+            owner: accountDID,
+            syncStateRoot: syncStateRoot,
+            onNotifyChange: { _ in await notifications.bump() }
+        )
+        #expect(synced.status.catalogLevelConflict == false)
+        #expect(synced.status.hasConflicts == false)
+        #expect(try await replica.snapshot()?.status.catalogLevelConflict == false)
+        #expect(await stateStore.hasCatalogLevelConflict() == false)
+        #expect(await stateStore.hasConflict() == false)
+        let clearedStatus = try #require(configStore.loadStatus(for: domainID))
+        #expect(clearedStatus.state == .upToDate)
+        #expect(clearedStatus.pendingChangesCount == 0)
+        #expect(clearedStatus.lastError == nil)
+        #expect(clearedStatus.transferItems.isEmpty)
+        #expect(await notifications.count == 2)
+
+        // 3. Unmounted domain never fabricates a shared config status file on conflict or success.
+        let unmountedDID = "did:plc:unmounted-reconciler-\(UUID().uuidString.lowercased())"
+        let unmountedDomainID = DriveConflictStateReconciler.domainID(owner: unmountedDID)
+        let unmountedReplica = DriveReplica(root: offlineRoot, account: unmountedDID)
+        _ = try await unmountedReplica.sync(with: serverA, owner: unmountedDID, enable: true)
+        await #expect(throws: DriveError.offlineConflict) {
+            _ = try await DriveConflictStateReconciler.performOfflineSync(
+                replica: unmountedReplica,
+                remote: divergedServerB,
+                owner: unmountedDID,
+                syncStateRoot: syncStateRoot
+            )
+        }
+        #expect(configStore.loadStatus(for: unmountedDomainID) == nil)
+        _ = try await DriveConflictStateReconciler.performOfflineSync(
+            replica: unmountedReplica,
+            remote: serverA,
+            owner: unmountedDID,
+            syncStateRoot: syncStateRoot
+        )
+        #expect(configStore.loadStatus(for: unmountedDomainID) == nil)
+    }
+
     // MARK: - Controller State Machines, Activation Polling, Network & Backoff Tests
 
     @Test func agentStatusSubtitleDistinguishesUnregisteredAndUnavailableStates() {
@@ -2058,6 +2429,7 @@ struct DriveBackgroundSyncTests {
         var evictedItems: [(rawID: String, itemID: UUID)] = []
         var visibleURLs: [String: URL] = [:]
         var canOpenScheme = false
+        var openURLSucceeds = true
         var openedURLs: [URL] = []
         var activatedFinderURLs: [[URL]] = []
 
@@ -2145,7 +2517,7 @@ struct DriveBackgroundSyncTests {
                 openURL: { [self] url in
                     self.withLock { state in
                         state.openedURLs.append(url)
-                        return true
+                        return state.openURLSucceeds
                     }
                 },
                 activateFinderSelecting: { [self] urls in
@@ -2240,6 +2612,34 @@ struct DriveBackgroundSyncTests {
         await controller.retryRegisterBackgroundAgent()
         #expect(controller.agentStatus == .enabled)
         #expect(controller.lastError == nil)
+    }
+
+    @Test @MainActor func openInFinderReportsWhenFinderRefusesTheFolder() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+        let folder = dir.root.appendingPathComponent("CloudStorage/ATProtoDrive-owner", isDirectory: true)
+        let mock = MockBridgeState()
+        mock.withLock { state in
+            state.visibleURLs[domainID] = folder
+            state.openURLSucceeds = false
+        }
+        let stateRoot = dir.root.appendingPathComponent("SyncState", isDirectory: true)
+        let controller = DriveFinderController(
+            library: DriveLibrary(root: dir.root.appendingPathComponent("Library", isDirectory: true)),
+            configStore: DriveSharedConfigStore(root: stateRoot),
+            signalLedger: DriveSignalLedger(root: stateRoot, useDarwinWakeup: false),
+            isDisabled: false,
+            bridge: mock.makeBridge()
+        )
+
+        await controller.openInFinder(domainID: domainID)
+        #expect(controller.lastError == "Could not open this drive in Finder.")
+
+        mock.withLock { $0.openURLSucceeds = true }
+        await controller.openInFinder(domainID: domainID)
+        #expect(controller.lastError == nil)
+        #expect(mock.withLock { $0.openedURLs } == [folder, folder])
     }
 
     @Test @MainActor func finderControllerPauseResumeUpdatesPersonalAndTeamDrivesAndMenuBarBadgeStates() async throws {
@@ -2520,6 +2920,88 @@ struct DriveBackgroundSyncTests {
         let evictedIDs = mock.withLock { $0.evictedItems.map(\.itemID) }
         #expect(evictedIDs == [syncedID])
         #expect(!evictedIDs.contains(pendingID))
+    }
+
+    @MainActor @Test func evictDownloadedCopiesSkipsExplicitlyPinnedFilesAndPinnedFolderDescendants() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let stateRoot = dir.root.appendingPathComponent("SyncState", isDirectory: true)
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        let ledger = DriveSignalLedger(root: stateRoot, useDarwinWakeup: false)
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+
+        let v3Host = DriveV3FakeHost()
+        let v3Storage = try DriveV3Desk(v3Host, in: dir.root).storage()
+        _ = try await v3Storage.create(recoveryCode: DriveSpaceCipher.generateRecoveryCode())
+
+        let initialCatalog = try await v3Storage.load()
+        var draft = initialCatalog
+        let pinnedFolderID = try draft.createFolder(named: "PinnedFolder", parent: nil)
+        _ = try await v3Storage.save(draft, replacing: initialCatalog)
+
+        let pinnedFileImport = try await DriveFiles.text(
+            "explicitly pinned file",
+            named: "PinnedDoc.txt",
+            parent: nil,
+            catalog: try await v3Storage.load(),
+            storage: v3Storage
+        )
+        let pinnedFileID = try #require(pinnedFileImport.selection.first)
+
+        let folderChildImport = try await DriveFiles.text(
+            "file inside pinned folder",
+            named: "ChildInPinnedFolder.txt",
+            parent: pinnedFolderID,
+            catalog: try await v3Storage.load(),
+            storage: v3Storage
+        )
+        let folderChildID = try #require(folderChildImport.selection.first)
+
+        let unpinnedFileImport = try await DriveFiles.text(
+            "unpinned cached file",
+            named: "TempCache.txt",
+            parent: nil,
+            catalog: try await v3Storage.load(),
+            storage: v3Storage
+        )
+        let unpinnedFileID = try #require(unpinnedFileImport.selection.first)
+
+        let library = DriveLibrary(root: dir.root.appendingPathComponent("Library", isDirectory: true))
+        let replica = library.replica(for: owner)
+        _ = try await replica.sync(with: v3Storage, owner: owner, enable: true, downloadAllBlocks: true)
+
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: stateRoot)
+        _ = try await stateStore.setPinned([pinnedFileID, pinnedFolderID], pinned: true)
+
+        let mock = MockBridgeState()
+        mock.withLock { state in
+            state.domains = [
+                DriveFinderDomainInfo(rawID: domainID, displayName: "My Drive - owner.test", userEnabled: true)
+            ]
+        }
+        let controller = DriveFinderController(
+            library: library,
+            configStore: configStore,
+            signalLedger: ledger,
+            isDisabled: false,
+            bridge: mock.makeBridge()
+        )
+        await controller.refresh()
+
+        let result = await controller.evictDownloadedCopies(accountID: owner)
+        #expect(result.evictedItemCount == 1)
+        #expect(result.skippedPendingCount == 0)
+        #expect(result.skippedPinnedCount == 2)
+
+        let evictedIDs = mock.withLock { $0.evictedItems.map(\.itemID) }
+        #expect(evictedIDs == [unpinnedFileID])
+        #expect(!evictedIDs.contains(pinnedFileID))
+        #expect(!evictedIDs.contains(folderChildID))
+
+        // Pin records remain intact after bulk eviction.
+        let remainingPins = await stateStore.pinnedItemIDs()
+        #expect(remainingPins == [pinnedFileID, pinnedFolderID])
     }
 
     @Test func backgroundSyncRunnerNetworkGatingLowPowerModeWakeAndMissingAccountAuth() async throws {

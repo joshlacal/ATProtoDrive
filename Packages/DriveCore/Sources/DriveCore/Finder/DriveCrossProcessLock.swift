@@ -1,14 +1,13 @@
 import Darwin
 import Foundation
-import DriveCore
 
 /// Advisory cross-process file lock built on `flock(2)` with async backoff.
 /// Serializes per-account OAuth token refresh and session-critical auth operations
 /// across the main app, the File Provider extension, and the background sync agent
 /// so two processes never race single-use OAuth refresh tokens, without blocking
 /// concurrent bulk block transfers.
-enum DriveCrossProcessLock {
-    static func withLock<T: Sendable>(
+public enum DriveCrossProcessLock {
+    public static func withLock<T: Sendable>(
         isolation: isolated (any Actor)? = #isolation,
         at url: URL,
         timeout: Duration = .seconds(15),
@@ -45,7 +44,7 @@ enum DriveCrossProcessLock {
 
     /// Synchronous advisory cross-process lock built on `flock(2)` with bounded backoff.
     /// Used for fast, bounded App Group metadata writes such as the cross-process signal ledger.
-    static func withSyncLock<T>(
+    public static func withSyncLock<T>(
         at url: URL,
         timeout: Duration = .seconds(5),
         body: () throws -> T
@@ -78,7 +77,7 @@ enum DriveCrossProcessLock {
 
     /// Acquires the per-account cross-process lock specifically for OAuth token
     /// refresh and session-critical auth operations.
-    static func withAuthLock<T: Sendable>(
+    public static func withAuthLock<T: Sendable>(
         isolation: isolated (any Actor)? = #isolation,
         at url: URL,
         timeout: Duration = .seconds(15),
@@ -87,27 +86,32 @@ enum DriveCrossProcessLock {
         try await withLock(isolation: isolation, at: url, timeout: timeout, body: body)
     }
 
-    static func authLockURL(forAccountDID did: String, locksRoot: URL = DriveSharedContainer.locksRootURL()) -> URL {
+    public static func authLockURL(forAccountDID did: String, locksRoot: URL = DriveSharedContainer.locksRootURL()) -> URL {
         remoteLockURL(forAccountDID: did, locksRoot: locksRoot)
     }
 
-    static func remoteLockURL(forAccountDID did: String, locksRoot: URL = DriveSharedContainer.locksRootURL()) -> URL {
+    public static func remoteLockURL(forAccountDID did: String, locksRoot: URL = DriveSharedContainer.locksRootURL()) -> URL {
         let key = DriveFormat.digest(Data(did.utf8))
         return locksRoot.appendingPathComponent("\(key).remote.lock")
     }
 
-    static func remoteLockURL(forTeamSpaceURI spaceURI: String, locksRoot: URL = DriveSharedContainer.locksRootURL()) -> URL {
+    public static func remoteLockURL(forTeamSpaceURI spaceURI: String, locksRoot: URL = DriveSharedContainer.locksRootURL()) -> URL {
         let key = DriveFormat.digest(Data(TeamDriveMetadata.replicaKey(for: spaceURI).utf8))
         return locksRoot.appendingPathComponent("\(key).remote.lock")
     }
 
-    static func domainStateLockURL(forDomainID domainID: String, root: URL = DriveSharedContainer.syncStateRootURL()) -> URL {
+    public static func vaultRotationLockURL(forSpaceURI spaceURI: String, locksRoot: URL = DriveSharedContainer.locksRootURL()) -> URL {
+        let key = DriveFormat.digest(Data(spaceURI.utf8))
+        return locksRoot.appendingPathComponent("\(key).vault-rotation.lock")
+    }
+
+    public static func domainStateLockURL(forDomainID domainID: String, root: URL = DriveSharedContainer.syncStateRootURL()) -> URL {
         let safe = DriveFormat.digest(Data(domainID.utf8))
         return root.appending(path: "domain-state", directoryHint: .isDirectory)
             .appendingPathComponent("\(safe).lock")
     }
 
-    static func domainStatusLockURL(forDomainID domainID: String, root: URL = DriveSharedContainer.syncStateRootURL()) -> URL {
+    public static func domainStatusLockURL(forDomainID domainID: String, root: URL = DriveSharedContainer.syncStateRootURL()) -> URL {
         let safe = DriveFormat.digest(Data(domainID.utf8))
         return root.appending(path: "domain-status", directoryHint: .isDirectory)
             .appendingPathComponent("\(safe).lock")

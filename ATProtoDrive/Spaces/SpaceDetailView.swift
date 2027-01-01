@@ -19,6 +19,9 @@ public struct SpaceDetailView: View {
     }
 
     @Environment(AccountStore.self) private var accountStore
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     let space: SpaceItem
     let account: AccountStore.Account?
@@ -28,14 +31,31 @@ public struct SpaceDetailView: View {
 
     @State private var model = SpaceDetailModel()
     @State private var recordListModel = RecordListModel()
-    @State private var showingAddMemberSheet = false
     @State private var createStudioSession: RecordStudioSession?
-    @State private var showingEditPolicySheet = false
     @State private var pendingPolicyOverride: SpacePolicySummary?
     @State private var updatingPolicyControl: InlinePolicyControl?
     @State private var confirmingSwitchToPersonal = false
-    @State private var allowedAppDraft: String = ""
+    @State private var isOverridingManagedPolicy = false
+    @State private var stagedPolicyKind: SpacePolicyEditorSheet.PolicyKind = .memberList
+    @State private var stagedPublicRead = false
+    @State private var stagedPublicWrite = false
+    @State private var stagedPublishPolicy = false
+    @State private var stagedPublishMembers = false
+    @State private var stagedAllowedApps: [String] = []
+    @State private var isApplyingStagedPolicy = false
+    @State private var stagedPolicyError: String?
+    @State private var allowedAppDraft = ""
     @State private var allowedAppValidationError: String?
+    @State private var isAddingMember = false
+    @State private var newMemberIdentifier = ""
+    @State private var newMemberRead = true
+    @State private var newMemberWrite = true
+    @State private var resolvedNewMemberDID: String?
+    @State private var isResolvingNewMember = false
+    @State private var newMemberResolutionError: String?
+    @State private var isSubmittingNewMember = false
+    @State private var newMemberError: String?
+    @FocusState private var isNewMemberFieldFocused: Bool
     @State private var pendingMemberOverrides: [String: SpaceMemberEntry] = [:]
     @State private var updatingMemberDIDs: Set<String> = []
     @State private var memberToRemove: String?
@@ -169,25 +189,6 @@ public struct SpaceDetailView: View {
         .refreshable {
             if let account {
                 await model.load(space: space, account: account)
-            }
-        }
-        .sheet(isPresented: $showingAddMemberSheet) {
-            if let account {
-                MemberEditor(
-                    space: space,
-                    account: account,
-                    model: model
-                )
-            }
-        }
-        .sheet(isPresented: $showingEditPolicySheet) {
-            if let account {
-                SpacePolicyEditorSheet(
-                    space: space,
-                    currentPolicy: model.policySummary,
-                    account: account,
-                    model: model
-                )
             }
         }
         .confirmationDialog(
@@ -341,7 +342,7 @@ public struct SpaceDetailView: View {
                 Menu {
                     if space.isOwnAuthority && account != nil && isManagedSpace {
                         Button {
-                            showingEditPolicySheet = true
+                            beginManagedPolicyOverride()
                         } label: {
                             Label("Replace Managed Policy…", systemImage: "slider.horizontal.3")
                         }
@@ -451,6 +452,13 @@ public struct SpaceDetailView: View {
 
     // MARK: - Inline Policy Section
 
+    private var managedSpaceApp: String? {
+        if case let .managed(managingApp, _) = model.policySummary {
+            return managingApp
+        }
+        return nil
+    }
+
     @ViewBuilder
     private var policySection: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -458,14 +466,23 @@ public struct SpaceDetailView: View {
                 Text("Policy")
                     .font(.headline)
 
-                if updatingPolicyControl != nil {
+                if updatingPolicyControl != nil || isApplyingStagedPolicy {
                     ProgressView()
                         .controlSize(.mini)
                 }
 
                 Spacer()
 
-                if canEditPolicyInline, let account {
+                if isOverridingManagedPolicy, managedSpaceApp != nil, space.isOwnAuthority, account != nil {
+                    Picker("Policy Type", selection: $stagedPolicyKind) {
+                        Text("Personal Space").tag(SpacePolicyEditorSheet.PolicyKind.personal)
+                        Text("Member List Policy").tag(SpacePolicyEditorSheet.PolicyKind.memberList)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(maxWidth: 280)
+                    .disabled(isApplyingStagedPolicy)
+                } else if canEditPolicyInline, let account {
                     Picker("Policy Type", selection: policyKindBinding(account: account)) {
                         Text("Personal Space").tag(SpacePolicyEditorSheet.PolicyKind.personal)
                         Text("Member List Policy").tag(SpacePolicyEditorSheet.PolicyKind.memberList)
@@ -522,7 +539,9 @@ public struct SpaceDetailView: View {
                 )
             }
 
-            if canEditPolicyInline, let account {
+            if isOverridingManagedPolicy, let managingApp = managedSpaceApp, space.isOwnAuthority, let account {
+                managedPolicyOverrideBody(managingApp: managingApp, account: account)
+            } else if canEditPolicyInline, let account {
                 editablePolicyBody(account: account)
                     .padding(14)
                     .background(
@@ -546,6 +565,218 @@ public struct SpaceDetailView: View {
                             .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
                     )
             }
+        }
+    }
+
+    @ViewBuilder
+    private func managedPolicyOverrideBody(
+        managingApp: String,
+        account: AccountStore.Account
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(DriveTheme.conflictAmber)
+                Text("Replacing managed policy (\(managingApp)) — review changes before applying")
+                    .font(.callout)
+                    .foregroundStyle(DriveTheme.conflictAmber)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(
+                DriveTheme.conflictAmber.opacity(0.10),
+                in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous)
+                    .strokeBorder(DriveTheme.conflictAmber.opacity(0.35), lineWidth: 1)
+            )
+
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 14) {
+                    if stagedPolicyKind == .personal {
+                        Text("Only your account and authorized apps can access records in this Space.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        LazyVGrid(
+                            columns: [
+                                GridItem(.flexible(minimum: 180), alignment: .leading),
+                                GridItem(.flexible(minimum: 180), alignment: .leading)
+                            ],
+                            alignment: .leading,
+                            spacing: 10
+                        ) {
+                            Toggle("Public Read", isOn: $stagedPublicRead)
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                                .font(.callout)
+                                .disabled(isApplyingStagedPolicy)
+
+                            Toggle("Public Write", isOn: $stagedPublicWrite)
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                                .font(.callout)
+                                .disabled(isApplyingStagedPolicy)
+
+                            Toggle("Publish Policy Record", isOn: $stagedPublishPolicy)
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                                .font(.callout)
+                                .disabled(isApplyingStagedPolicy)
+
+                            Toggle("Publish Member List", isOn: $stagedPublishMembers)
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                                .font(.callout)
+                                .disabled(isApplyingStagedPolicy)
+                        }
+
+                        allowedAppsTokenSection(
+                            allowedApps: stagedAllowedApps,
+                            isBusy: isApplyingStagedPolicy,
+                            isDisabled: isApplyingStagedPolicy
+                        ) { updated in
+                            stagedAllowedApps = updated
+                            stagedPolicyError = nil
+                        }
+                    }
+
+                    if let stagedPolicyError {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(DriveTheme.destructiveRed)
+                            Text(stagedPolicyError)
+                                .font(.caption)
+                                .foregroundStyle(DriveTheme.destructiveRed)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            DriveTheme.destructiveRed.opacity(0.10),
+                            in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous)
+                        )
+                    }
+                }
+                .padding(14)
+
+                DriveHairline()
+
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+
+                    if isApplyingStagedPolicy {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+
+                    Button("Cancel", role: .cancel) {
+                        cancelManagedPolicyOverride()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isApplyingStagedPolicy)
+                    .keyboardShortcut(.cancelAction)
+
+                    Button("Apply Policy") {
+                        Task {
+                            await applyStagedManagedPolicy(account: account)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(isApplyingStagedPolicy || allowedAppValidationError != nil)
+                    .keyboardShortcut(.defaultAction)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            }
+            .background(
+                DriveTheme.subtleSurfaceFill,
+                in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous)
+                    .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+            )
+        }
+        .onExitCommand {
+            cancelManagedPolicyOverride()
+        }
+    }
+
+    private func beginManagedPolicyOverride() {
+        stagedPolicyKind = .memberList
+        stagedPublicRead = false
+        stagedPublicWrite = false
+        stagedPublishPolicy = false
+        stagedPublishMembers = false
+        stagedAllowedApps = []
+        stagedPolicyError = nil
+        allowedAppDraft = ""
+        allowedAppValidationError = nil
+        withAnimation(DriveTheme.Motion.quick(reduceMotion: reduceMotion)) {
+            isOverridingManagedPolicy = true
+        }
+    }
+
+    private func cancelManagedPolicyOverride() {
+        guard !isApplyingStagedPolicy else { return }
+        stagedPolicyError = nil
+        allowedAppDraft = ""
+        allowedAppValidationError = nil
+        withAnimation(DriveTheme.Motion.quick(reduceMotion: reduceMotion)) {
+            isOverridingManagedPolicy = false
+        }
+    }
+
+    private func applyStagedManagedPolicy(account: AccountStore.Account) async {
+        stagedPolicyError = nil
+
+        if stagedPolicyKind == .memberList {
+            let trimmedDraft = allowedAppDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedDraft.isEmpty {
+                switch AllowedAppsTokenValidator.merge(input: trimmedDraft, into: stagedAllowedApps) {
+                case .invalidURI(let invalid):
+                    allowedAppValidationError = "Invalid URI: \(invalid)"
+                    return
+                case .valid(let merged):
+                    stagedAllowedApps = merged
+                    allowedAppDraft = ""
+                    allowedAppValidationError = nil
+                }
+            }
+        }
+
+        let policy: EditableSpacePolicy = switch stagedPolicyKind {
+        case .personal:
+            .personal
+        case .memberList:
+            .memberList(
+                publicRead: stagedPublicRead,
+                publicWrite: stagedPublicWrite,
+                allowedApps: stagedAllowedApps,
+                publishPolicy: stagedPublishPolicy,
+                publishMembers: stagedPublishMembers
+            )
+        }
+
+        isApplyingStagedPolicy = true
+        defer { isApplyingStagedPolicy = false }
+
+        do {
+            try await model.updateSpacePolicy(
+                space: space,
+                policy: policy,
+                account: account
+            )
+            withAnimation(DriveTheme.Motion.quick(reduceMotion: reduceMotion)) {
+                isOverridingManagedPolicy = false
+            }
+        } catch {
+            stagedPolicyError = formattedError(error)
         }
     }
 
@@ -685,12 +916,23 @@ public struct SpaceDetailView: View {
                 // Tokenized Allowed Apps URI field
                 allowedAppsTokenSection(
                     allowedApps: allowedApps,
-                    publicRead: publicRead,
-                    publicWrite: publicWrite,
-                    publishPolicy: publishPolicy,
-                    publishMembers: publishMembers,
-                    account: account
-                )
+                    isBusy: updatingPolicyControl == .allowedApps,
+                    isDisabled: updatingPolicyControl != nil
+                ) { updated in
+                    Task {
+                        await applyInlinePolicy(
+                            .memberList(
+                                publicRead: publicRead,
+                                publicWrite: publicWrite,
+                                allowedApps: updated,
+                                publishPolicy: publishPolicy,
+                                publishMembers: publishMembers
+                            ),
+                            control: .allowedApps,
+                            account: account
+                        )
+                    }
+                }
             }
 
         case .managed, .group, .other, nil:
@@ -731,18 +973,16 @@ public struct SpaceDetailView: View {
     @ViewBuilder
     private func allowedAppsTokenSection(
         allowedApps: [String],
-        publicRead: Bool,
-        publicWrite: Bool,
-        publishPolicy: Bool,
-        publishMembers: Bool,
-        account: AccountStore.Account
+        isBusy: Bool,
+        isDisabled: Bool,
+        onUpdateApps: @escaping ([String]) -> Void
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Text("Allowed Apps")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                if updatingPolicyControl == .allowedApps {
+                if isBusy {
                     ProgressView()
                         .controlSize(.mini)
                 }
@@ -766,26 +1006,14 @@ public struct SpaceDetailView: View {
 
                             Button {
                                 let updated = allowedApps.filter { $0 != appURI }
-                                Task {
-                                    await applyInlinePolicy(
-                                        .memberList(
-                                            publicRead: publicRead,
-                                            publicWrite: publicWrite,
-                                            allowedApps: updated,
-                                            publishPolicy: publishPolicy,
-                                            publishMembers: publishMembers
-                                        ),
-                                        control: .allowedApps,
-                                        account: account
-                                    )
-                                }
+                                onUpdateApps(updated)
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
-                            .disabled(updatingPolicyControl != nil)
+                            .disabled(isDisabled)
                             .help("Remove \(appURI)")
                             .accessibilityLabel("Remove \(appURI)")
                         }
@@ -798,12 +1026,12 @@ public struct SpaceDetailView: View {
 
             HStack(spacing: 6) {
                 TextField(
-                    "Add OAuth client URI (e.g. https://example.com/oauth-client-metadata.json) and press Return",
+                    "Add app URI…",
                     text: $allowedAppDraft
                 )
                 .textFieldStyle(.plain)
                 .font(.system(.caption, design: .monospaced))
-                .disabled(updatingPolicyControl != nil)
+                .disabled(isDisabled)
                 .onChange(of: allowedAppDraft) { _, _ in
                     if allowedAppValidationError != nil {
                         allowedAppValidationError = nil
@@ -812,11 +1040,7 @@ public struct SpaceDetailView: View {
                 .onSubmit {
                     commitAllowedAppDraft(
                         existing: allowedApps,
-                        publicRead: publicRead,
-                        publicWrite: publicWrite,
-                        publishPolicy: publishPolicy,
-                        publishMembers: publishMembers,
-                        account: account
+                        onUpdateApps: onUpdateApps
                     )
                 }
 
@@ -824,16 +1048,12 @@ public struct SpaceDetailView: View {
                     Button("Add") {
                         commitAllowedAppDraft(
                             existing: allowedApps,
-                            publicRead: publicRead,
-                            publicWrite: publicWrite,
-                            publishPolicy: publishPolicy,
-                            publishMembers: publishMembers,
-                            account: account
+                            onUpdateApps: onUpdateApps
                         )
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
-                    .disabled(updatingPolicyControl != nil)
+                    .disabled(isDisabled)
                 }
             }
             .padding(.horizontal, 9)
@@ -854,12 +1074,24 @@ public struct SpaceDetailView: View {
             }
 
             if AllowedAppsTokenValidator.omitsATProtoDriveClient(in: allowedApps) {
-                HStack(alignment: .top, spacing: 6) {
+                HStack(alignment: .center, spacing: 6) {
                     Image(systemName: "info.circle.fill")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(DriveTheme.conflictAmber)
                     Text("ATProtoDrive's OAuth client ID is not in Allowed Apps; reading writers via Space credentials from this app may be restricted.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Button("Add ATProtoDrive") {
+                        if case .valid(let merged) = AllowedAppsTokenValidator.merge(
+                            input: DriveOAuthConfiguration.cabClientId,
+                            into: allowedApps
+                        ), merged != allowedApps {
+                            onUpdateApps(merged)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(isDisabled)
                 }
             }
         }
@@ -867,11 +1099,7 @@ public struct SpaceDetailView: View {
 
     private func commitAllowedAppDraft(
         existing: [String],
-        publicRead: Bool,
-        publicWrite: Bool,
-        publishPolicy: Bool,
-        publishMembers: Bool,
-        account: AccountStore.Account
+        onUpdateApps: @escaping ([String]) -> Void
     ) {
         let trimmed = allowedAppDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -883,19 +1111,7 @@ public struct SpaceDetailView: View {
             allowedAppValidationError = nil
             allowedAppDraft = ""
             guard merged != existing else { return }
-            Task {
-                await applyInlinePolicy(
-                    .memberList(
-                        publicRead: publicRead,
-                        publicWrite: publicWrite,
-                        allowedApps: merged,
-                        publishPolicy: publishPolicy,
-                        publishMembers: publishMembers
-                    ),
-                    control: .allowedApps,
-                    account: account
-                )
-            }
+            onUpdateApps(merged)
         }
     }
 
@@ -950,7 +1166,7 @@ public struct SpaceDetailView: View {
                     Spacer(minLength: 8)
                     if space.isOwnAuthority, account != nil {
                         Button("Replace Policy…") {
-                            showingEditPolicySheet = true
+                            beginManagedPolicyOverride()
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -1175,23 +1391,19 @@ public struct SpaceDetailView: View {
 
                 if space.isOwnAuthority, account != nil {
                     Button {
-                        showingAddMemberSheet = true
+                        beginInlineAddMember()
                     } label: {
                         Label("Add Member", systemImage: "person.badge.plus")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(isAddingMember)
                 }
             }
 
-            if members.isEmpty {
+            if members.isEmpty && !isAddingMember {
                 Text("No members in this space.")
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 8)
-            } else if visibleMembers.isEmpty {
-                Text("No members match “\(memberFilterText)”.")
-                    .font(.callout)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 8)
             } else {
@@ -1199,120 +1411,409 @@ public struct SpaceDetailView: View {
                     uniqueKeysWithValues: (model.memberEntries ?? []).map { ($0.did, $0) }
                 )
                 VStack(spacing: 0) {
-                    ForEach(Array(visibleMembers.enumerated()), id: \.element) { index, memberDID in
-                        let storedEntry = entriesByDID[memberDID] ?? SpaceMemberEntry(did: memberDID, read: true, write: true)
-                        let effectiveEntry = pendingMemberOverrides[memberDID] ?? storedEntry
-                        let isUpdating = updatingMemberDIDs.contains(memberDID)
-                        let canToggle = space.isOwnAuthority && account != nil && !isUpdating
-                        let isHovered = hoveredMemberDID == memberDID
+                    if members.isEmpty {
+                        Text("No members in this space yet.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 10)
+                    } else if visibleMembers.isEmpty {
+                        Text("No members match “\(memberFilterText)”.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 10)
+                    } else {
+                        ForEach(Array(visibleMembers.enumerated()), id: \.element) { index, memberDID in
+                            let storedEntry = entriesByDID[memberDID] ?? SpaceMemberEntry(did: memberDID, read: true, write: true)
+                            let effectiveEntry = pendingMemberOverrides[memberDID] ?? storedEntry
+                            let isUpdating = updatingMemberDIDs.contains(memberDID)
+                            let canToggle = space.isOwnAuthority && account != nil && !isUpdating
+                            let isHovered = hoveredMemberDID == memberDID
 
-                        HStack(spacing: 10) {
-                            Text(memberDID)
-                                .font(.system(.body, design: .monospaced))
-                                .foregroundStyle(.primary)
-                                .textSelection(.enabled)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                            HStack(spacing: 10) {
+                                Text(memberDID)
+                                    .font(.system(.body, design: .monospaced))
+                                    .foregroundStyle(.primary)
+                                    .textSelection(.enabled)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
 
-                            if isHovered || copiedTarget == "member-\(memberDID)" {
-                                Button {
+                                if isHovered || copiedTarget == "member-\(memberDID)" {
+                                    Button {
+                                        copyValue(memberDID, target: "member-\(memberDID)")
+                                    } label: {
+                                        Image(systemName: copiedTarget == "member-\(memberDID)" ? "checkmark" : "doc.on.doc")
+                                            .font(.caption2)
+                                            .foregroundStyle(copiedTarget == "member-\(memberDID)" ? DriveTheme.encryptedGreen : .secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Copy member DID")
+                                    .accessibilityLabel(copiedTarget == "member-\(memberDID)" ? "Copied member DID" : "Copy member DID")
+                                }
+
+                                Spacer(minLength: 12)
+
+                                if isUpdating {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                }
+
+                                HStack(spacing: 6) {
+                                    memberPermissionButton(
+                                        title: "Read",
+                                        isActive: effectiveEntry.read,
+                                        isInteractive: canToggle
+                                    ) {
+                                        guard let account else { return }
+                                        Task {
+                                            await applyMemberPermissions(
+                                                did: memberDID,
+                                                read: !effectiveEntry.read,
+                                                write: effectiveEntry.write,
+                                                account: account
+                                            )
+                                        }
+                                    }
+
+                                    memberPermissionButton(
+                                        title: "Write",
+                                        isActive: effectiveEntry.write,
+                                        isInteractive: canToggle
+                                    ) {
+                                        guard let account else { return }
+                                        Task {
+                                            await applyMemberPermissions(
+                                                did: memberDID,
+                                                read: effectiveEntry.read,
+                                                write: !effectiveEntry.write,
+                                                account: account
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if space.isOwnAuthority, account != nil {
+                                    Button(role: .destructive) {
+                                        memberToRemove = memberDID
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(isUpdating)
+                                    .help("Remove Member")
+                                    .accessibilityLabel("Remove \(memberDID)")
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .frame(minHeight: 40)
+                            .padding(.vertical, 3)
+                            .background(
+                                isHovered ? DriveTheme.hoverFill : .clear,
+                                in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous)
+                            )
+                            .onHover { hovering in
+                                hoveredMemberDID = hovering ? memberDID : (hoveredMemberDID == memberDID ? nil : hoveredMemberDID)
+                            }
+                            .contextMenu {
+                                Button("Copy DID", systemImage: "doc.on.doc") {
                                     copyValue(memberDID, target: "member-\(memberDID)")
-                                } label: {
-                                    Image(systemName: copiedTarget == "member-\(memberDID)" ? "checkmark" : "doc.on.doc")
-                                        .font(.caption2)
-                                        .foregroundStyle(copiedTarget == "member-\(memberDID)" ? DriveTheme.encryptedGreen : .secondary)
                                 }
-                                .buttonStyle(.plain)
-                                .help("Copy member DID")
-                                .accessibilityLabel(copiedTarget == "member-\(memberDID)" ? "Copied member DID" : "Copy member DID")
-                            }
-
-                            Spacer(minLength: 12)
-
-                            if isUpdating {
-                                ProgressView()
-                                    .controlSize(.mini)
-                            }
-
-                            HStack(spacing: 6) {
-                                memberPermissionButton(
-                                    title: "Read",
-                                    isActive: effectiveEntry.read,
-                                    isInteractive: canToggle
-                                ) {
-                                    guard let account else { return }
-                                    Task {
-                                        await applyMemberPermissions(
-                                            did: memberDID,
-                                            read: !effectiveEntry.read,
-                                            write: effectiveEntry.write,
-                                            account: account
-                                        )
-                                    }
-                                }
-
-                                memberPermissionButton(
-                                    title: "Write",
-                                    isActive: effectiveEntry.write,
-                                    isInteractive: canToggle
-                                ) {
-                                    guard let account else { return }
-                                    Task {
-                                        await applyMemberPermissions(
-                                            did: memberDID,
-                                            read: effectiveEntry.read,
-                                            write: !effectiveEntry.write,
-                                            account: account
-                                        )
+                                if space.isOwnAuthority, account != nil {
+                                    Divider()
+                                    Button("Remove Member…", systemImage: "trash", role: .destructive) {
+                                        memberToRemove = memberDID
                                     }
                                 }
                             }
 
-                            if space.isOwnAuthority, account != nil {
-                                Button(role: .destructive) {
-                                    memberToRemove = memberDID
-                                } label: {
-                                    Image(systemName: "trash")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(isUpdating)
-                                .help("Remove Member")
-                                .accessibilityLabel("Remove \(memberDID)")
+                            if index < visibleMembers.count - 1 || isAddingMember {
+                                Rectangle()
+                                    .fill(DriveTheme.hairlineDivider)
+                                    .frame(height: 1)
+                                    .accessibilityHidden(true)
                             }
                         }
-                        .padding(.horizontal, 8)
-                        .frame(minHeight: 40)
-                        .padding(.vertical, 3)
-                        .background(
-                            isHovered ? DriveTheme.hoverFill : .clear,
-                            in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous)
-                        )
-                        .onHover { hovering in
-                            hoveredMemberDID = hovering ? memberDID : (hoveredMemberDID == memberDID ? nil : hoveredMemberDID)
-                        }
-                        .contextMenu {
-                            Button("Copy DID", systemImage: "doc.on.doc") {
-                                copyValue(memberDID, target: "member-\(memberDID)")
-                            }
-                            if space.isOwnAuthority, account != nil {
-                                Divider()
-                                Button("Remove Member…", systemImage: "trash", role: .destructive) {
-                                    memberToRemove = memberDID
-                                }
-                            }
-                        }
+                    }
 
-                        if index < visibleMembers.count - 1 {
-                            Rectangle()
-                                .fill(DriveTheme.hairlineDivider)
-                                .frame(height: 1)
-                                .accessibilityHidden(true)
+                    if isAddingMember, let account {
+                        if visibleMembers.isEmpty {
+                            DriveHairline()
                         }
+                        inlineAddMemberRow(account: account)
                     }
                 }
             }
+        }
+    }
+
+    private var trimmedNewMemberIdentifier: String {
+        newMemberIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var newMemberIdentifierKind: ATProtoIdentifierKind? {
+        ATProtoIdentifierClassification.classify(trimmedNewMemberIdentifier)
+    }
+
+    private var canSubmitNewMember: Bool {
+        guard !isSubmittingNewMember else { return false }
+        switch newMemberIdentifierKind {
+        case .handle, .did:
+            return true
+        case .spaceURI, .invalidSpaceURI, nil:
+            return false
+        }
+    }
+
+    private func beginInlineAddMember() {
+        newMemberError = nil
+        newMemberResolutionError = nil
+        withAnimation(DriveTheme.Motion.quick(reduceMotion: reduceMotion)) {
+            isAddingMember = true
+        }
+        isNewMemberFieldFocused = true
+    }
+
+    private func cancelInlineAddMember() {
+        guard !isSubmittingNewMember else { return }
+        newMemberIdentifier = ""
+        newMemberRead = true
+        newMemberWrite = true
+        resolvedNewMemberDID = nil
+        isResolvingNewMember = false
+        newMemberResolutionError = nil
+        newMemberError = nil
+        isNewMemberFieldFocused = false
+        withAnimation(DriveTheme.Motion.quick(reduceMotion: reduceMotion)) {
+            isAddingMember = false
+        }
+    }
+
+    @ViewBuilder
+    private func inlineAddMemberRow(account: AccountStore.Account) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                TextField("alice.bsky.social or did:plc:…", text: $newMemberIdentifier)
+                    .textFieldStyle(.plain)
+                    .font(.system(.callout, design: .monospaced))
+                    .autocorrectionDisabled()
+                    .focused($isNewMemberFieldFocused)
+                    .disabled(isSubmittingNewMember)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .frame(minWidth: 180, idealWidth: 220, maxWidth: 260)
+                    .background(
+                        DriveTheme.inputSurface,
+                        in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous)
+                    )
+                    .driveFocusRing(isNewMemberFieldFocused)
+                    .onChange(of: newMemberIdentifier) { _, _ in
+                        // The last lookup belongs to the previous text.
+                        resolvedNewMemberDID = nil
+                        if newMemberError != nil {
+                            newMemberError = nil
+                        }
+                    }
+                    .onSubmit {
+                        if canSubmitNewMember {
+                            Task {
+                                await submitNewMember(account: account)
+                            }
+                        }
+                    }
+                    .onExitCommand {
+                        cancelInlineAddMember()
+                    }
+
+                // Live handle-to-DID resolution preview
+                Group {
+                    if isResolvingNewMember {
+                        HStack(spacing: 5) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("Resolving…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if let resolvedNewMemberDID {
+                        Text(resolvedNewMemberDID)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                    } else if let newMemberResolutionError {
+                        Label(newMemberResolutionError, systemImage: "exclamationmark.circle")
+                            .font(.caption)
+                            .foregroundStyle(DriveTheme.conflictAmber)
+                            .lineLimit(1)
+                    } else if !trimmedNewMemberIdentifier.isEmpty {
+                        switch newMemberIdentifierKind {
+                        case .spaceURI, .invalidSpaceURI:
+                            Text("Enter a handle or DID, not a Space URI")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        case nil:
+                            Text("Enter a handle or did:plc:…")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        case .handle, .did:
+                            EmptyView()
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 6) {
+                    memberPermissionButton(
+                        title: "Read",
+                        isActive: newMemberRead,
+                        isInteractive: !isSubmittingNewMember
+                    ) {
+                        newMemberRead.toggle()
+                    }
+
+                    memberPermissionButton(
+                        title: "Write",
+                        isActive: newMemberWrite,
+                        isInteractive: !isSubmittingNewMember
+                    ) {
+                        newMemberWrite.toggle()
+                    }
+                }
+
+                if isSubmittingNewMember {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+
+                Button("Cancel", role: .cancel) {
+                    cancelInlineAddMember()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isSubmittingNewMember)
+                .keyboardShortcut(.cancelAction)
+
+                Button("Add") {
+                    Task {
+                        await submitNewMember(account: account)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(!canSubmitNewMember)
+                .keyboardShortcut(.defaultAction)
+            }
+
+            if let newMemberError {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(DriveTheme.destructiveRed)
+                    Text(newMemberError)
+                        .font(.caption)
+                        .foregroundStyle(DriveTheme.destructiveRed)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 8)
+        .frame(minHeight: 44)
+        .background(
+            DriveTheme.recessedFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency),
+            in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous)
+        )
+        .onExitCommand {
+            cancelInlineAddMember()
+        }
+        .task(id: "\(isAddingMember)-\(trimmedNewMemberIdentifier)") {
+            guard isAddingMember else { return }
+            let candidate = trimmedNewMemberIdentifier
+            guard !candidate.isEmpty else {
+                resolvedNewMemberDID = nil
+                isResolvingNewMember = false
+                newMemberResolutionError = nil
+                return
+            }
+
+            switch ATProtoIdentifierClassification.classify(candidate) {
+            case .did(let did):
+                resolvedNewMemberDID = did
+                isResolvingNewMember = false
+                newMemberResolutionError = nil
+            case .handle(let handle):
+                resolvedNewMemberDID = nil
+                newMemberResolutionError = nil
+                isResolvingNewMember = true
+                do {
+                    try await Task.sleep(for: .milliseconds(300))
+                    guard !Task.isCancelled else { return }
+                    let resolved = try await account.client.resolveHandleToDID(handle: handle)
+                    guard !Task.isCancelled else { return }
+                    let validated = try DID(didString: resolved)
+                    resolvedNewMemberDID = validated.description
+                    isResolvingNewMember = false
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    isResolvingNewMember = false
+                    newMemberResolutionError = "Could not resolve @\(handle)"
+                }
+            case .spaceURI, .invalidSpaceURI, nil:
+                resolvedNewMemberDID = nil
+                isResolvingNewMember = false
+                newMemberResolutionError = nil
+            }
+        }
+    }
+
+    private func submitNewMember(account: AccountStore.Account) async {
+        guard canSubmitNewMember else { return }
+        isSubmittingNewMember = true
+        newMemberError = nil
+        defer { isSubmittingNewMember = false }
+
+        do {
+            let targetDID: String
+            if let resolvedNewMemberDID, !resolvedNewMemberDID.isEmpty {
+                targetDID = resolvedNewMemberDID
+            } else {
+                let did = try await SpaceDetailModel.resolveIdentifierToDID(
+                    trimmedNewMemberIdentifier
+                ) { handle in
+                    try await account.client.resolveHandleToDID(handle: handle)
+                }
+                targetDID = did.description
+            }
+
+            try await model.updateMemberPermissions(
+                did: targetDID,
+                read: newMemberRead,
+                write: newMemberWrite,
+                space: space,
+                account: account
+            )
+
+            newMemberIdentifier = ""
+            newMemberRead = true
+            newMemberWrite = true
+            resolvedNewMemberDID = nil
+            isResolvingNewMember = false
+            newMemberResolutionError = nil
+            isNewMemberFieldFocused = false
+            withAnimation(DriveTheme.Motion.quick(reduceMotion: reduceMotion)) {
+                isAddingMember = false
+            }
+        } catch {
+            newMemberError = formattedError(error)
         }
     }
 
@@ -1571,8 +2072,7 @@ public struct SpaceDetailView: View {
     }
 
     private func copyValue(_ value: String, target: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
+        PasteboardHelper.copyString(value)
         copiedTarget = target
         Task {
             try? await Task.sleep(for: .seconds(1.5))

@@ -1,5 +1,7 @@
+import DriveCore
 import Foundation
 import Observation
+import Petrel
 
 public enum OmniPaletteIntent: Hashable, Sendable {
     case general
@@ -8,15 +10,84 @@ public enum OmniPaletteIntent: Hashable, Sendable {
     case addAccount
 
     public var placeholder: String {
+        placeholder(showDeveloperTools: true)
+    }
+
+    public func placeholder(showDeveloperTools: Bool) -> String {
         switch self {
         case .general:
-            "Go to a location, handle, DID, or at:space/ URI…"
+            showDeveloperTools
+                ? "Go to a location, handle, DID, or at:space/ URI…"
+                : "Go to a Drive location or paste a share link…"
         case .openPublicRepository:
             "Enter a handle or DID (e.g. alice.bsky.social, did:plc:…)…"
         case .openSpace:
             "Paste a Space URI (at:space/did:plc:…/space.swan.drive/self)…"
         case .addAccount:
             "Enter an ATProto handle to sign in (e.g. alice.bsky.social)…"
+        }
+    }
+}
+
+public enum OmniSpaceDestination: Equatable, Sendable {
+    case sharedDrive(uri: String)
+    case teamDrives(uri: String)
+    case personalDrive
+    case rawSpacesInspector(uri: String)
+
+    public static func resolve(
+        spaceType: String,
+        authorityDID: String,
+        canonicalURI: String,
+        accountDID: String,
+        intent: OmniPaletteIntent = .general,
+        showDeveloperTools: Bool = false
+    ) -> OmniSpaceDestination {
+        if showDeveloperTools && intent == .openSpace {
+            return .rawSpacesInspector(uri: canonicalURI)
+        }
+        switch spaceType {
+        case SpaceDriveStorage.shareType:
+            return .sharedDrive(uri: canonicalURI)
+        case DriveV3GroupHost.teamDriveSpaceType:
+            return .teamDrives(uri: canonicalURI)
+        case SpaceDriveStorage.personalType where !accountDID.isEmpty && authorityDID == accountDID:
+            return .personalDrive
+        default:
+            return .rawSpacesInspector(uri: canonicalURI)
+        }
+    }
+
+    @MainActor
+    public static func apply(
+        _ destination: OmniSpaceDestination,
+        accountDID: String,
+        session: BrowserSession,
+        userDefaults: UserDefaults = .standard
+    ) {
+        switch destination {
+        case .sharedDrive(let uri):
+            let source: BrowserSource = .account(did: accountDID, destination: .sharedDrive)
+            session.dismissOmniPalette()
+            session.selectSource(source)
+            var path = BrowserPath(source: source)
+            path.driveShareURI = uri
+            session.navigate(to: path)
+        case .teamDrives(let uri):
+            TeamDriveLocalStore.addCustomSpaceURI(uri, for: accountDID, userDefaults: userDefaults)
+            let source: BrowserSource = .account(did: accountDID, destination: .teamDrives)
+            session.dismissOmniPalette()
+            session.selectSource(source)
+            var path = BrowserPath(source: source)
+            path.driveTeamSpaceURI = uri
+            session.navigate(to: path)
+        case .personalDrive:
+            session.dismissOmniPalette()
+            session.selectSource(.account(did: accountDID, destination: .drive))
+        case .rawSpacesInspector(let uri):
+            session.pendingOpenSpaceURI = uri
+            session.dismissOmniPalette()
+            session.selectSource(.account(did: accountDID, destination: .spaces))
         }
     }
 }
@@ -100,6 +171,7 @@ public final class OmniPaletteModel {
     public var query: String = ""
     public let intent: OmniPaletteIntent
     public private(set) var activeIntent: OmniPaletteIntent
+    public private(set) var showDeveloperTools: Bool
     public private(set) var highlightedRowID: OmniPaletteRowID?
     public private(set) var detectedIdentifier: ATProtoIdentifierKind?
     public private(set) var extractedIdentifierNote: String?
@@ -146,18 +218,75 @@ public final class OmniPaletteModel {
     public init(
         rows: [DriveSidebarRow],
         intent: OmniPaletteIntent = .general,
+        showDeveloperTools: Bool = false,
         resolver: any ATProtoIdentifierResolving = ATProtoIdentifierResolver(),
         debounceDuration: Duration = .milliseconds(220)
     ) {
         self.navigableRows = rows.filter { $0.section != .utilities }
         self.intent = intent
         self.activeIntent = intent
+        self.showDeveloperTools = showDeveloperTools
         self.resolver = resolver
         self.debounceDuration = debounceDuration
     }
 
     public func updateRows(_ rows: [DriveSidebarRow]) {
         navigableRows = rows.filter { $0.section != .utilities }
+    }
+
+    public func updateShowDeveloperTools(_ showDeveloperTools: Bool) {
+        self.showDeveloperTools = showDeveloperTools
+        if !showDeveloperTools && activeIntent != intent && (activeIntent == .openPublicRepository || activeIntent == .openSpace) {
+            activeIntent = .general
+        }
+        highlightedRowID = nil
+    }
+
+    public var visibleIntents: [OmniPaletteIntent] {
+        var intents: [OmniPaletteIntent] = [.general]
+        if showDeveloperTools || intent == .openPublicRepository {
+            intents.append(.openPublicRepository)
+        }
+        if showDeveloperTools || intent == .openSpace {
+            intents.append(.openSpace)
+        }
+        intents.append(.addAccount)
+        return intents
+    }
+
+    private var ownedAccountDIDs: Set<String> {
+        var dids = Set(navigableRows.compactMap(\.accountDID))
+        if !selectedSpaceAccountDID.isEmpty {
+            dids.insert(selectedSpaceAccountDID)
+        }
+        return dids
+    }
+
+    public func isDriveSpaceAllowed(_ reference: SpaceURIReference) -> Bool {
+        switch reference.spaceType {
+        case SpaceDriveStorage.shareType, DriveV3GroupHost.teamDriveSpaceType:
+            return true
+        case SpaceDriveStorage.personalType:
+            if !selectedSpaceAccountDID.isEmpty {
+                return reference.authorityDID == selectedSpaceAccountDID
+            }
+            return ownedAccountDIDs.contains(reference.authorityDID)
+        default:
+            return false
+        }
+    }
+
+    public var developerToolsRequiredMessage: String? {
+        guard !showDeveloperTools, case .spaceURI(let reference) = detectedIdentifier else {
+            return nil
+        }
+        guard !isDriveSpaceAllowed(reference) else {
+            return nil
+        }
+        if reference.spaceType == SpaceDriveStorage.personalType {
+            return "Enable Show Developer Tools in Settings to inspect another account's Drive Space."
+        }
+        return "Enable Show Developer Tools in Settings to open non-Drive Spaces (\(reference.spaceType))."
     }
 
     public func selectIntent(_ nextIntent: OmniPaletteIntent) {
@@ -211,6 +340,12 @@ public final class OmniPaletteModel {
                     return (authority, "Extracted from Bluesky URL")
                 }
             }
+        }
+
+        // Extract ATProtoDrive share deep links (`blue.catbird.atprotodrive://share?...`,
+        // `atprotodrive://share?...`, and clean path forms) via DriveShareLink.parse.
+        if let url = URL(string: trimmed), let shareRef = DriveShareLink.parse(url) {
+            return (shareRef.uriString(), "ATProtoDrive Share Link")
         }
 
         return (trimmed, nil)
@@ -290,18 +425,23 @@ public final class OmniPaletteModel {
         let resolvedRepo = resolutionState.resolvedRepository
         switch detectedIdentifier {
         case .handle(let handle):
-            let openAction = OmniResolutionAction.openPublicRepository(
-                identifier: handle,
-                resolved: resolvedRepo
-            )
             let signInAction = OmniResolutionAction.signInAccount(
                 handle: handle,
                 resolved: resolvedRepo
             )
+            guard showDeveloperTools else {
+                return [signInAction]
+            }
+            let openAction = OmniResolutionAction.openPublicRepository(
+                identifier: handle,
+                resolved: resolvedRepo
+            )
             return activeIntent == .addAccount ? [signInAction, openAction] : [openAction, signInAction]
         case .did(let did):
+            guard showDeveloperTools else { return [] }
             return [.openPublicRepository(identifier: did, resolved: resolvedRepo)]
         case .spaceURI(let reference):
+            guard showDeveloperTools || isDriveSpaceAllowed(reference) else { return [] }
             return [.openSpace(reference)]
         case .invalidSpaceURI:
             return []
@@ -346,7 +486,7 @@ public final class OmniPaletteModel {
 
     /// Combined error to render inline in the palette footer.
     public var activeInlineError: String? {
-        footerError ?? resolutionState.errorMessage
+        footerError ?? resolutionState.errorMessage ?? developerToolsRequiredMessage
     }
 
     public func handleQueryChange(_ newQuery: String) {

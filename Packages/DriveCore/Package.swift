@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "DriveCore",
-    platforms: [.macOS(.v15)],
+    platforms: [.macOS(.v15), .iOS(.v18)],
     products: [
         .library(name: "DriveCore", targets: ["DriveCore"]),
         .library(name: "DriveCoreTestFixtures", targets: ["DriveCoreTestFixtures"]),

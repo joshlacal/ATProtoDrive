@@ -61,6 +61,8 @@
 		B10000000000000000000022 /* ResourceReference.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000012 /* ResourceReference.swift */; };
 		B10000000000000000000023 /* BrowserModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000013 /* BrowserModels.swift */; };
 		B10000000000000000000024 /* BrowserSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000014 /* BrowserSession.swift */; };
+		F90000000000000000000011 /* AppLifecycleCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = F90000000000000000000001 /* AppLifecycleCoordinator.swift */; };
+		F90000000000000000000012 /* AppLifecycleCoordinatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F90000000000000000000002 /* AppLifecycleCoordinatorTests.swift */; };
 		B10000000000000000000025 /* RecentRepositoryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000015 /* RecentRepositoryStore.swift */; };
 		B10000000000000000000026 /* SearchQuery.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000016 /* SearchQuery.swift */; };
 		B10000000000000000000027 /* MainWindowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000017 /* MainWindowView.swift */; };
@@ -184,9 +186,6 @@
 		45BD76F85A5220957B7234F8 /* DriveUsageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59CCD89C678CB1ADD840D2C9 /* DriveUsageTests.swift */; };
 		A1B2C3D4E5F60718293A4C04 /* DriveCatalogIndexTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4C03 /* DriveCatalogIndexTests.swift */; };
 		E90000000000000000000112 /* DriveWorkspaceLensTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E90000000000000000000111 /* DriveWorkspaceLensTests.swift */; };
-		E70000000000000000000122 /* DriveCrossProcessLock.swift in Sources */ = {isa = PBXBuildFile; fileRef = E70000000000000000000121 /* DriveCrossProcessLock.swift */; };
-		E70000000000000000000123 /* DriveCrossProcessLock.swift in Sources */ = {isa = PBXBuildFile; fileRef = E70000000000000000000121 /* DriveCrossProcessLock.swift */; };
-		E70000000000000000000124 /* DriveCrossProcessLock.swift in Sources */ = {isa = PBXBuildFile; fileRef = E70000000000000000000121 /* DriveCrossProcessLock.swift */; };
 		E70000000000000000000132 /* DriveSharedConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = E70000000000000000000131 /* DriveSharedConfig.swift */; };
 		E70000000000000000000133 /* DriveSharedConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = E70000000000000000000131 /* DriveSharedConfig.swift */; };
 		E70000000000000000000134 /* DriveSharedConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = E70000000000000000000131 /* DriveSharedConfig.swift */; };
@@ -220,12 +219,16 @@
 		E70000000000000000000A12 /* Petrel in Frameworks */ = {isa = PBXBuildFile; productRef = E70000000000000000000A11 /* Petrel */; };
 		E70000000000000000000A14 /* SwanSpaces in Frameworks */ = {isa = PBXBuildFile; productRef = E70000000000000000000A13 /* SwanSpaces */; };
 		E70000000000000000000502 /* DriveFileProviderEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E70000000000000000000501 /* DriveFileProviderEngineTests.swift */; };
+		7A3F9C21B84E40D6A152E906 /* DriveTrustPolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A3F9C21B84E40D6A152E905 /* DriveTrustPolicyTests.swift */; };
 		E70000000000000000000504 /* DriveBackgroundSyncTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E70000000000000000000503 /* DriveBackgroundSyncTests.swift */; };
 		E80000000000000000000112 /* DriveEncryptionSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = E80000000000000000000111 /* DriveEncryptionSheet.swift */; };
 		E80000000000000000000122 /* DriveEncryptedSpaceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E80000000000000000000121 /* DriveEncryptedSpaceTests.swift */; };
 		E80000000000000000000132 /* LabyrinthRecoveryCode.swift in Sources */ = {isa = PBXBuildFile; fileRef = E80000000000000000000131 /* LabyrinthRecoveryCode.swift */; };
 		E80000000000000000000142 /* LabyrinthVaultComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = E80000000000000000000141 /* LabyrinthVaultComponents.swift */; };
+		E80000000000000000000174 /* DriveStartOverSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = E80000000000000000000173 /* DriveStartOverSheet.swift */; };
 		E80000000000000000000152 /* LabyrinthVaultCeremonyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E80000000000000000000151 /* LabyrinthVaultCeremonyTests.swift */; };
+		E80000000000000000000162 /* LabyrinthRecoveryCardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E80000000000000000000161 /* LabyrinthRecoveryCardTests.swift */; };
+		E80000000000000000000176 /* DriveStartOverTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E80000000000000000000175 /* DriveStartOverTests.swift */; };
 		E9174FC8F6F97411D3AA2B95 /* DriveV3KeysTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9431291C7DAAF622B780209 /* DriveV3KeysTests.swift */; };
 		A78000000000000000000015 /* DriveSharedFolderSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = A78000000000000000000005 /* DriveSharedFolderSheets.swift */; };
 		A78000000000000000000016 /* DriveSharedFolderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A78000000000000000000006 /* DriveSharedFolderTests.swift */; };
@@ -369,6 +372,8 @@
 		B10000000000000000000012 /* ResourceReference.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResourceReference.swift; sourceTree = "<group>"; };
 		B10000000000000000000013 /* BrowserModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserModels.swift; sourceTree = "<group>"; };
 		B10000000000000000000014 /* BrowserSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserSession.swift; sourceTree = "<group>"; };
+		F90000000000000000000001 /* AppLifecycleCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppLifecycleCoordinator.swift; sourceTree = "<group>"; };
+		F90000000000000000000002 /* AppLifecycleCoordinatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppLifecycleCoordinatorTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000015 /* RecentRepositoryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecentRepositoryStore.swift; sourceTree = "<group>"; };
 		B10000000000000000000016 /* SearchQuery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchQuery.swift; sourceTree = "<group>"; };
 		B10000000000000000000017 /* MainWindowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainWindowView.swift; sourceTree = "<group>"; };
@@ -492,7 +497,6 @@
 		59CCD89C678CB1ADD840D2C9 /* DriveUsageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveUsageTests.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F60718293A4C03 /* DriveCatalogIndexTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveCatalogIndexTests.swift; sourceTree = "<group>"; };
 		E90000000000000000000111 /* DriveWorkspaceLensTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveWorkspaceLensTests.swift; sourceTree = "<group>"; };
-		E70000000000000000000121 /* DriveCrossProcessLock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveCrossProcessLock.swift; sourceTree = "<group>"; };
 		E70000000000000000000131 /* DriveSharedConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveSharedConfig.swift; sourceTree = "<group>"; };
 		E70000000000000000000141 /* DriveSharedAuthClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveSharedAuthClient.swift; sourceTree = "<group>"; };
 		E70000000000000000000151 /* DriveSyncAnchor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveSyncAnchor.swift; sourceTree = "<group>"; };
@@ -513,12 +517,16 @@
 		E70000000000000000000405 /* ATProtoDriveSyncAgent.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ATProtoDriveSyncAgent.entitlements; sourceTree = "<group>"; };
 		E70000000000000000000406 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		E70000000000000000000501 /* DriveFileProviderEngineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveFileProviderEngineTests.swift; sourceTree = "<group>"; };
+		7A3F9C21B84E40D6A152E905 /* DriveTrustPolicyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveTrustPolicyTests.swift; sourceTree = "<group>"; };
 		E70000000000000000000503 /* DriveBackgroundSyncTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveBackgroundSyncTests.swift; sourceTree = "<group>"; };
 		E80000000000000000000111 /* DriveEncryptionSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveEncryptionSheet.swift; sourceTree = "<group>"; };
 		E80000000000000000000121 /* DriveEncryptedSpaceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveEncryptedSpaceTests.swift; sourceTree = "<group>"; };
 		E80000000000000000000131 /* LabyrinthRecoveryCode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LabyrinthRecoveryCode.swift; sourceTree = "<group>"; };
 		E80000000000000000000141 /* LabyrinthVaultComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LabyrinthVaultComponents.swift; sourceTree = "<group>"; };
+		E80000000000000000000173 /* DriveStartOverSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveStartOverSheet.swift; sourceTree = "<group>"; };
 		E80000000000000000000151 /* LabyrinthVaultCeremonyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LabyrinthVaultCeremonyTests.swift; sourceTree = "<group>"; };
+		E80000000000000000000161 /* LabyrinthRecoveryCardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LabyrinthRecoveryCardTests.swift; sourceTree = "<group>"; };
+		E80000000000000000000175 /* DriveStartOverTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveStartOverTests.swift; sourceTree = "<group>"; };
 		E70000000000000000000701 /* ATProtoDriveFileProvider.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ATProtoDriveFileProvider.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		E70000000000000000000702 /* ATProtoDriveSyncAgent.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ATProtoDriveSyncAgent.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		E9431291C7DAAF622B780209 /* DriveV3KeysTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3KeysTests.swift; sourceTree = "<group>"; };
@@ -699,9 +707,12 @@
 				E9431291C7DAAF622B780209 /* DriveV3KeysTests.swift */,
 				A78000000000000000000006 /* DriveSharedFolderTests.swift */,
 				E70000000000000000000501 /* DriveFileProviderEngineTests.swift */,
+				7A3F9C21B84E40D6A152E905 /* DriveTrustPolicyTests.swift */,
 				E70000000000000000000503 /* DriveBackgroundSyncTests.swift */,
 				E80000000000000000000121 /* DriveEncryptedSpaceTests.swift */,
 				E80000000000000000000151 /* LabyrinthVaultCeremonyTests.swift */,
+				E80000000000000000000161 /* LabyrinthRecoveryCardTests.swift */,
+				E80000000000000000000175 /* DriveStartOverTests.swift */,
 				59CCD89C678CB1ADD840D2C9 /* DriveUsageTests.swift */,
 				A1B2C3D4E5F60718293A4C03 /* DriveCatalogIndexTests.swift */,
 				E90000000000000000000111 /* DriveWorkspaceLensTests.swift */,
@@ -713,6 +724,7 @@
 				7AD9180ED7EE7FE7D8974480 /* DriveExperienceTests.swift */,
 				A1B2C3D4E5F60718293A4B09 /* DriveStudioTests.swift */,
 				F70000000000000000000003 /* RecordStudioTests.swift */,
+				F90000000000000000000002 /* AppLifecycleCoordinatorTests.swift */,
 				270477D52BF949818C9FA2FF /* DriveTextChangesTests.swift */,
 				9D8B0C36D20E4FFE4D1D48DC /* DriveSpaceTests.swift */,
 				4B6480DAFBF0E973F87FCC87 /* DriveLibraryTests.swift */,
@@ -787,6 +799,7 @@
 			children = (
 				B10000000000000000000013 /* BrowserModels.swift */,
 				B10000000000000000000014 /* BrowserSession.swift */,
+				F90000000000000000000001 /* AppLifecycleCoordinator.swift */,
 				B10000000000000000000015 /* RecentRepositoryStore.swift */,
 				B10000000000000000000016 /* SearchQuery.swift */,
 				B10000000000000000000017 /* MainWindowView.swift */,
@@ -968,6 +981,7 @@
 				E80000000000000000000111 /* DriveEncryptionSheet.swift */,
 				E80000000000000000000131 /* LabyrinthRecoveryCode.swift */,
 				E80000000000000000000141 /* LabyrinthVaultComponents.swift */,
+				E80000000000000000000173 /* DriveStartOverSheet.swift */,
 				E4684062AEC3389AEC126C0E /* DriveSpaces.swift */,
 				5A155AFFD03F1C6671689C56 /* LabyrinthFrames.swift */,
 				117F3EA6061B41605D323456 /* DriveArchive.swift */,
@@ -987,7 +1001,6 @@
 		E70000000000000000000601 /* Finder */ = {
 			isa = PBXGroup;
 			children = (
-				E70000000000000000000121 /* DriveCrossProcessLock.swift */,
 				E70000000000000000000131 /* DriveSharedConfig.swift */,
 				E70000000000000000000141 /* DriveSharedAuthClient.swift */,
 				E70000000000000000000151 /* DriveSyncAnchor.swift */,
@@ -1242,7 +1255,6 @@
 				E965408AA7D2FCEE8C57FB29 /* DriveRepairView.swift in Sources */,
 				E976E5F7274864F1F5FC414E /* DriveCleanup.swift in Sources */,
 				E90A27C35480CC669FB97EEF /* DriveLocator.swift in Sources */,
-				E70000000000000000000122 /* DriveCrossProcessLock.swift in Sources */,
 				E70000000000000000000132 /* DriveSharedConfig.swift in Sources */,
 				E70000000000000000000142 /* DriveSharedAuthClient.swift in Sources */,
 				E70000000000000000000152 /* DriveSyncAnchor.swift in Sources */,
@@ -1282,6 +1294,7 @@
 				E80000000000000000000112 /* DriveEncryptionSheet.swift in Sources */,
 				E80000000000000000000132 /* LabyrinthRecoveryCode.swift in Sources */,
 				E80000000000000000000142 /* LabyrinthVaultComponents.swift in Sources */,
+				E80000000000000000000174 /* DriveStartOverSheet.swift in Sources */,
 				FD0E34728738E55E3DA0E328 /* DriveSpaces.swift in Sources */,
 				7B591380AB6F065E120016EB /* LabyrinthFrames.swift in Sources */,
 				3F9E69CDC37A6F9466BE70C6 /* DriveArchive.swift in Sources */,
@@ -1317,6 +1330,7 @@
 				B10000000000000000000022 /* ResourceReference.swift in Sources */,
 				B10000000000000000000023 /* BrowserModels.swift in Sources */,
 				B10000000000000000000024 /* BrowserSession.swift in Sources */,
+				F90000000000000000000011 /* AppLifecycleCoordinator.swift in Sources */,
 				B10000000000000000000025 /* RecentRepositoryStore.swift in Sources */,
 				B10000000000000000000026 /* SearchQuery.swift in Sources */,
 				B10000000000000000000027 /* MainWindowView.swift in Sources */,
@@ -1391,9 +1405,12 @@
 				E9174FC8F6F97411D3AA2B95 /* DriveV3KeysTests.swift in Sources */,
 				A78000000000000000000016 /* DriveSharedFolderTests.swift in Sources */,
 				E70000000000000000000502 /* DriveFileProviderEngineTests.swift in Sources */,
+				7A3F9C21B84E40D6A152E906 /* DriveTrustPolicyTests.swift in Sources */,
 				E70000000000000000000504 /* DriveBackgroundSyncTests.swift in Sources */,
 				E80000000000000000000122 /* DriveEncryptedSpaceTests.swift in Sources */,
 				E80000000000000000000152 /* LabyrinthVaultCeremonyTests.swift in Sources */,
+				E80000000000000000000162 /* LabyrinthRecoveryCardTests.swift in Sources */,
+				E80000000000000000000176 /* DriveStartOverTests.swift in Sources */,
 				45BD76F85A5220957B7234F8 /* DriveUsageTests.swift in Sources */,
 				A1B2C3D4E5F60718293A4C04 /* DriveCatalogIndexTests.swift in Sources */,
 				E90000000000000000000112 /* DriveWorkspaceLensTests.swift in Sources */,
@@ -1405,6 +1422,7 @@
 				0133D956587B270E462C01C0 /* DriveExperienceTests.swift in Sources */,
 				A1B2C3D4E5F60718293A4B0A /* DriveStudioTests.swift in Sources */,
 				F70000000000000000000013 /* RecordStudioTests.swift in Sources */,
+				F90000000000000000000012 /* AppLifecycleCoordinatorTests.swift in Sources */,
 				33767092C0C34D35A0784280 /* DriveTextChangesTests.swift in Sources */,
 				43D577DC07BD4A20BD37DA26 /* DriveSpaceTests.swift in Sources */,
 				B358F207CE7C1253311DB496 /* DriveLibraryTests.swift in Sources */,
@@ -1451,7 +1469,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				E905B32FF5A8972303E8A2A9 /* DriveLocator.swift in Sources */,
-				E70000000000000000000123 /* DriveCrossProcessLock.swift in Sources */,
 				E70000000000000000000133 /* DriveSharedConfig.swift in Sources */,
 				E70000000000000000000143 /* DriveSharedAuthClient.swift in Sources */,
 				E70000000000000000000153 /* DriveSyncAnchor.swift in Sources */,
@@ -1466,7 +1483,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				E97ABC4CD1927CD44ECC4998 /* DriveLocator.swift in Sources */,
-				E70000000000000000000124 /* DriveCrossProcessLock.swift in Sources */,
 				E70000000000000000000134 /* DriveSharedConfig.swift in Sources */,
 				E70000000000000000000144 /* DriveSharedAuthClient.swift in Sources */,
 				E70000000000000000000154 /* DriveSyncAnchor.swift in Sources */,

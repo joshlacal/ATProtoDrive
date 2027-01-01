@@ -9,9 +9,16 @@ struct DriveEncryptionSheet: View {
     }
 
     @Bindable var model: DriveBrowser
+    var authenticator: any DeviceOwnerAuthenticating = LocalDeviceOwnerAuthenticator()
+    var revealTimeout: Duration = .seconds(60)
+
     @State private var descriptor: DriveSpaceVaultDescriptor?
     @State private var hasStoredKeychainCode = false
     @State private var revealedCode: String?
+    @State private var revealAuthMethod: DeviceOwnerAuthenticationMethod?
+    @State private var revealAutoHideTask: Task<Void, Never>?
+    @State private var authNotice: String?
+    @State private var isAuthenticating = false
     @State private var showingVerify = false
     @State private var verifyCode = LabyrinthRecoveryCode()
     @State private var verifyValidationMessage: String?
@@ -21,12 +28,28 @@ struct DriveEncryptionSheet: View {
     @State private var pendingFirstAnswer = ""
     @State private var pendingSecondAnswer = ""
     @State private var pendingHasRecordedCard = false
+    @State private var rotationCode: LabyrinthRecoveryCode?
+    @State private var rotationChallenge: LabyrinthRecoveryVerificationChallenge?
+    @State private var rotationFirstAnswer = ""
+    @State private var rotationSecondAnswer = ""
+    @State private var rotationHasRecordedCard = false
+    @State private var rotationAuthMethod: DeviceOwnerAuthenticationMethod?
+    @State private var isCommittingRotation = false
+    @State private var rotationCompleted = false
     @State private var confirmingLock = false
     @State private var hasPendingEdits = false
     @State private var copiedField: String?
 
     private var vaultName: String {
         model.teamDrive?.displayTitle ?? "My Drive"
+    }
+
+    private var isRotating: Bool {
+        rotationCode != nil && rotationChallenge != nil
+    }
+
+    private var canRotateRecoveryCode: Bool {
+        model.isEncrypted && model.spaceStorage != nil && model.teamDrive == nil && hasStoredKeychainCode
     }
 
     private var canCommitUpgrade: Bool {
@@ -36,19 +59,11 @@ struct DriveEncryptionSheet: View {
             && model.busy == nil
     }
 
-    @discardableResult
-    nonisolated static func copyRecoveryCode(
-        _ code: String,
-        clearAfter: TimeInterval = SecurePasteboard.defaultClearDelay,
-        pasteboard: any PasteboardWriting = AppKitPasteboard(),
-        schedule: SecurePasteboard.Scheduler = SecurePasteboard.defaultScheduler
-    ) -> Int? {
-        SecurePasteboard.copySecret(
-            code,
-            clearAfter: clearAfter,
-            pasteboard: pasteboard,
-            schedule: schedule
-        )
+    private var canCommitRotation: Bool {
+        guard let challenge = rotationChallenge, rotationCode != nil else { return false }
+        return rotationHasRecordedCard
+            && challenge.isSatisfied(first: rotationFirstAnswer, second: rotationSecondAnswer)
+            && model.busy == nil
     }
 
     var body: some View {
@@ -66,6 +81,13 @@ struct DriveEncryptionSheet: View {
                         activeView
                     } else {
                         upgradeView
+                    }
+
+                    if let authNotice {
+                        Label(authNotice, systemImage: "exclamationmark.shield")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
 
                     if let error = model.problem {
@@ -96,14 +118,36 @@ struct DriveEncryptionSheet: View {
 
             Divider()
 
-            HStack {
-                if let busy = model.busy {
+            if let busy = model.busy {
+                if let id = model.job, let record = model.queue.job(id: id), let total = record.totalBytes, total > 0 {
+                    ProgressView(busy, value: Double(record.bytesCompleted), total: Double(total))
+                } else {
                     ProgressView(busy).controlSize(.small)
+                }
+            }
+
+            HStack {
+                if isRotating {
+                    Button("Cancel Rotation") {
+                        clearRotationBuffers()
+                        authNotice = nil
+                    }
+                    .disabled(model.busy != nil)
                 }
                 Spacer()
                 Button("Done") { model.dialog = nil }
-                    .keyboardShortcut(model.isEncrypted ? .defaultAction : .cancelAction)
+                    .keyboardShortcut(model.isEncrypted && !isRotating ? .defaultAction : .cancelAction)
                     .disabled(model.busy != nil)
+                if isRotating, let rotationCode {
+                    Button("Rotate & Re-encrypt") {
+                        authNotice = nil
+                        isCommittingRotation = true
+                        model.rotateRecoveryCode(to: rotationCode.canonicalV2Code)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canCommitRotation)
+                }
             }
             .padding(.horizontal, 22)
             .padding(.vertical, 14)
@@ -119,6 +163,19 @@ struct DriveEncryptionSheet: View {
             if encrypted {
                 clearPendingUpgradeBuffers()
                 Task { await refreshStoredKeychainStatus() }
+            }
+        }
+        .onChange(of: model.busy) { oldBusy, newBusy in
+            if oldBusy != nil && newBusy == nil && isCommittingRotation {
+                isCommittingRotation = false
+                if model.problem == nil {
+                    clearRotationBuffers()
+                    rotationCompleted = true
+                    Task {
+                        descriptor = try? await model.spaceStorage?.encryptionDescriptor()
+                        await refreshStoredKeychainStatus()
+                    }
+                }
             }
         }
         .onDisappear {
@@ -196,21 +253,122 @@ struct DriveEncryptionSheet: View {
 
     private func refreshStoredKeychainStatus() async {
         do {
-            hasStoredKeychainCode = try await model.storedRecoveryCode() != nil
+            hasStoredKeychainCode = try await model.hasStoredRecoveryCode()
         } catch {
             hasStoredKeychainCode = false
             model.problem = DriveBrowser.describe(error)
         }
     }
 
-    private func clearAllTransientBuffers() {
+    private func hideRevealedCode() {
+        revealAutoHideTask?.cancel()
+        revealAutoHideTask = nil
         revealedCode = nil
+        revealAuthMethod = nil
+    }
+
+    private func scheduleRevealAutoHide() {
+        revealAutoHideTask?.cancel()
+        let timeout = revealTimeout
+        revealAutoHideTask = Task {
+            do {
+                try await Task.sleep(for: timeout)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            revealedCode = nil
+            revealAuthMethod = nil
+            revealAutoHideTask = nil
+        }
+    }
+
+    private func authenticateAndRevealRecoveryCode() async {
+        guard !isAuthenticating else { return }
+        isAuthenticating = true
+        defer { isAuthenticating = false }
+        model.problem = nil
+        authNotice = nil
+        rotationCompleted = false
+        do {
+            let outcome = try await model.revealStoredRecoveryCode(
+                reason: "reveal your Labyrinth recovery code",
+                authenticator: authenticator
+            )
+            switch outcome {
+            case .revealed(let secret, let method):
+                revealedCode = secret
+                revealAuthMethod = method
+                showingVerify = false
+                verifyCode.clear()
+                verifyValidationMessage = nil
+                verificationStatus = nil
+                clearRotationBuffers()
+                scheduleRevealAutoHide()
+            case .unavailable(let message):
+                hideRevealedCode()
+                authNotice = message
+            case .denied(let message):
+                hideRevealedCode()
+                authNotice = message
+            }
+        } catch {
+            hideRevealedCode()
+            model.problem = DriveBrowser.describe(error)
+        }
+    }
+
+    private func authenticateAndStartRotation() async {
+        guard !isAuthenticating, canRotateRecoveryCode else { return }
+        isAuthenticating = true
+        defer { isAuthenticating = false }
+        model.problem = nil
+        authNotice = nil
+        rotationCompleted = false
+
+        let outcome = await model.authorizeRecoveryCodeRotation(
+            reason: "rotate your Labyrinth recovery code",
+            authenticator: authenticator
+        )
+        switch outcome {
+        case .authorized(let method):
+            do {
+                let raw = try DriveSpaceCipher.generateRecoveryCode()
+                guard let parsed = LabyrinthRecoveryCode.parse(raw),
+                      let challenge = LabyrinthRecoveryVerificationChallenge(code: parsed)
+                else {
+                    model.problem = DriveBrowser.describe(DriveError.invalidCode)
+                    return
+                }
+                hideRevealedCode()
+                showingVerify = false
+                verifyCode.clear()
+                verifyValidationMessage = nil
+                verificationStatus = nil
+                rotationCode = parsed
+                rotationChallenge = challenge
+                rotationFirstAnswer = ""
+                rotationSecondAnswer = ""
+                rotationHasRecordedCard = false
+                rotationAuthMethod = method
+            } catch {
+                model.problem = DriveBrowser.describe(error)
+            }
+        case .denied(let message):
+            authNotice = message
+        }
+    }
+
+    private func clearAllTransientBuffers() {
+        hideRevealedCode()
+        authNotice = nil
         showingVerify = false
         verifyCode.clear()
         verifyValidationMessage = nil
         verificationStatus = nil
         copiedField = nil
         clearPendingUpgradeBuffers()
+        clearRotationBuffers()
     }
 
     private func clearPendingUpgradeBuffers() {
@@ -219,6 +377,16 @@ struct DriveEncryptionSheet: View {
         pendingFirstAnswer = ""
         pendingSecondAnswer = ""
         pendingHasRecordedCard = false
+    }
+
+    private func clearRotationBuffers() {
+        rotationCode = nil
+        rotationChallenge = nil
+        rotationFirstAnswer = ""
+        rotationSecondAnswer = ""
+        rotationHasRecordedCard = false
+        rotationAuthMethod = nil
+        isCommittingRotation = false
     }
 
     private func copyMetadata(_ value: String, field: String) {
@@ -252,11 +420,11 @@ struct DriveEncryptionSheet: View {
     }
 
     private func importCodeForVerification() {
-        guard let result = LabyrinthRecoveryFileImporter.importRecoveryCode() else { return }
+        guard let result = LabyrinthRecoveryFileImporter.importRecoveryCard() else { return }
         switch result {
-        case .success(let parsed):
-            verifyCode = parsed
-            verifyValidationMessage = nil
+        case .success(let card):
+            verifyCode = card.code
+            verifyValidationMessage = card.mismatch(with: model.recoveryCardDestination)
             verificationStatus = nil
         case .failure(let error):
             verifyValidationMessage = error.message
@@ -310,69 +478,118 @@ struct DriveEncryptionSheet: View {
             )
         }
 
-        if model.teamDrive == nil {
+        if model.teamDrive == nil && !isRotating {
             Text("Shared copies created with Share a Copy are separate restricted Spaces and remain readable by their hosting server.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
 
-        if let revealedCode {
-            LabyrinthRevealedCodeCard(
-                rawCode: revealedCode,
-                accountHandle: model.teamDrive?.groupHandle ?? model.account?.handle,
-                spaceURI: model.spaceStorage?.spaceURI,
-                onHide: { self.revealedCode = nil }
+        if rotationCompleted && !isRotating {
+            Label(
+                "Recovery code rotated. Your old recovery code is no longer valid — other Macs will need the new code to unlock.",
+                systemImage: "checkmark.circle.fill"
             )
+            .font(.callout)
+            .foregroundStyle(DriveTheme.encryptedGreen)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+
+        if let rotationCode, let rotationChallenge {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Rotate Recovery Code")
+                        .font(.headline)
+                    Spacer()
+                    if let method = rotationAuthMethod {
+                        Label(method.verifiedLabel, systemImage: method.symbolName)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(DriveTheme.encryptedGreen)
+                    }
+                }
+
+                LabyrinthRecoveryCardView(
+                    code: rotationCode,
+                    challenge: rotationChallenge,
+                    accountHandle: model.account?.handle,
+                    spaceURI: model.spaceStorage?.spaceURI,
+                    firstAnswer: $rotationFirstAnswer,
+                    secondAnswer: $rotationSecondAnswer,
+                    hasRecordedCard: $rotationHasRecordedCard,
+                    disabled: model.busy != nil
+                )
+
+                Text("Rotating re-encrypts active Space blocks and invalidates the old recovery code on other Macs.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } else if let revealedCode {
+            VStack(alignment: .leading, spacing: 6) {
+                if let method = revealAuthMethod {
+                    HStack {
+                        Spacer()
+                        Label(method.verifiedLabel, systemImage: method.symbolName)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(DriveTheme.encryptedGreen)
+                    }
+                }
+                LabyrinthRevealedCodeCard(
+                    rawCode: revealedCode,
+                    accountHandle: model.teamDrive?.groupHandle ?? model.account?.handle,
+                    spaceURI: model.spaceStorage?.spaceURI,
+                    title: "Recovery code (auto-hides after 60 seconds):",
+                    onHide: { hideRevealedCode() }
+                )
+            }
         } else {
-            HStack(spacing: 8) {
-                Button("Reveal Code", systemImage: "key") {
-                    Task {
-                        do {
-                            model.problem = nil
-                            if let storedCode = try await model.storedRecoveryCode() {
-                                revealedCode = storedCode
-                                showingVerify = false
-                                verifyCode.clear()
-                                verificationStatus = nil
-                            } else {
-                                hasStoredKeychainCode = false
-                                revealedCode = nil
-                                model.problem = "No recovery code is stored in this Mac’s Keychain."
-                            }
-                        } catch {
-                            model.problem = DriveBrowser.describe(error)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Button("Reveal Recovery Code", systemImage: "key") {
+                        Task { await authenticateAndRevealRecoveryCode() }
+                    }
+                    .disabled(isAuthenticating || model.busy != nil || !hasStoredKeychainCode)
+
+                    Button(
+                        showingVerify ? "Hide Verify" : "Verify Saved Code",
+                        systemImage: "checkmark.shield"
+                    ) {
+                        authNotice = nil
+                        showingVerify.toggle()
+                        if !showingVerify {
+                            verifyCode.clear()
+                            verifyValidationMessage = nil
+                            verificationStatus = nil
                         }
                     }
+                    .disabled(descriptor == nil)
+
+                    Spacer(minLength: 4)
                 }
-                .disabled(!hasStoredKeychainCode || model.busy != nil)
-                Button(
-                    showingVerify ? "Hide Verify" : "Verify Saved Code",
-                    systemImage: "checkmark.shield"
-                ) {
-                    showingVerify.toggle()
-                    if !showingVerify {
-                        verifyCode.clear()
-                        verifyValidationMessage = nil
-                        verificationStatus = nil
+
+                HStack(spacing: 8) {
+                    if canRotateRecoveryCode {
+                        Button("Rotate Recovery Code", systemImage: "arrow.triangle.2.circlepath") {
+                            Task { await authenticateAndStartRotation() }
+                        }
+                        .disabled(isAuthenticating || model.busy != nil)
                     }
-                }
-                .disabled(descriptor == nil)
-                Spacer(minLength: 4)
-                Button("Lock…", systemImage: "lock", role: .destructive) {
-                    Task {
-                        hasPendingEdits = await model.hasPendingOfflineEdits()
-                        confirmingLock = true
+                    Spacer(minLength: 4)
+                    Button("Lock on This Mac…", systemImage: "lock", role: .destructive) {
+                        Task {
+                            hasPendingEdits = await model.hasPendingOfflineEdits()
+                            confirmingLock = true
+                        }
                     }
+                    .disabled(model.busy != nil)
+                    .help("Lock \(vaultName) on this Mac")
                 }
-                .disabled(model.busy != nil)
-                .help("Lock \(vaultName) on this Mac")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
         }
 
-        if showingVerify && revealedCode == nil {
+        if showingVerify && revealedCode == nil && !isRotating {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Test a saved recovery code against this vault without locking \(vaultName) on this Mac.")
                     .font(.caption)

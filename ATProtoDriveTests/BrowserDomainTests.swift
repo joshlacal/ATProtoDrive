@@ -518,4 +518,93 @@ struct BrowserDomainTests {
         #expect(model.probeResult(for: did, target: .spaceHost)?.isHealthy == true)
         #expect(model.probeResult(for: did, target: .kem)?.outcome.statusSummary == "Not Published")
     }
+
+    @MainActor
+    @Test("fallbackSourceAfterAccountRemoval selects connected account, then disconnected account, then localDrive")
+    func fallbackSourceAfterAccountRemovalMatrix() {
+        let aliceDID = "did:plc:alice"
+        let bobDID = "did:plc:bob"
+        let carolDID = "did:plc:carol"
+
+        // 1. Another connected account exists -> falls back to next connected account's Drive.
+        #expect(
+            BrowserSession.fallbackSourceAfterAccountRemoval(
+                removedDID: aliceDID,
+                remainingAccountDIDs: [bobDID],
+                remainingDisconnectedDIDs: [carolDID]
+            ) == .account(did: bobDID, destination: .drive)
+        )
+
+        // Even if the removed DID is still present in the snapshot array, it is never re-selected.
+        #expect(
+            BrowserSession.fallbackSourceAfterAccountRemoval(
+                removedDID: aliceDID,
+                remainingAccountDIDs: [aliceDID, bobDID],
+                remainingDisconnectedDIDs: []
+            ) == .account(did: bobDID, destination: .drive)
+        )
+
+        // 2. Only disconnected accounts remain -> falls back to first disconnected account's Server & Account.
+        #expect(
+            BrowserSession.fallbackSourceAfterAccountRemoval(
+                removedDID: aliceDID,
+                remainingAccountDIDs: [],
+                remainingDisconnectedDIDs: [carolDID]
+            ) == .account(did: carolDID, destination: .serverAndAccount)
+        )
+
+        // 3. Last account removed -> falls back to On My Mac (.global(.localDrive)).
+        #expect(
+            BrowserSession.fallbackSourceAfterAccountRemoval(
+                removedDID: aliceDID,
+                remainingAccountDIDs: [],
+                remainingDisconnectedDIDs: []
+            ) == .global(.localDrive)
+        )
+    }
+
+    @MainActor
+    @Test("reconcileSelectedSourceAfterAccountRemoval updates only when selected account is removed and bypasses navigation guards")
+    func reconcileSelectedSourceAfterAccountRemovalPreservesOtherSelectionAndBypassesGuards() {
+        let aliceDID = "did:plc:alice"
+        let bobDID = "did:plc:bob"
+        let carolDID = "did:plc:carol"
+
+        // Removing a non-selected account preserves session.selectedSource.
+        let session = BrowserSession(selectedSource: .account(did: bobDID, destination: .drive))
+        let changedForUnrelated = session.reconcileSelectedSourceAfterAccountRemoval(
+            removedDID: aliceDID,
+            remainingAccountDIDs: [bobDID],
+            remainingDisconnectedDIDs: []
+        )
+        #expect(!changedForUnrelated)
+        #expect(session.selectedSource == .account(did: bobDID, destination: .drive))
+
+        // Removing the selected connected account falls back to another connected account's Drive.
+        let changedToConnected = session.reconcileSelectedSourceAfterAccountRemoval(
+            removedDID: bobDID,
+            remainingAccountDIDs: [aliceDID],
+            remainingDisconnectedDIDs: [carolDID]
+        )
+        #expect(changedToConnected)
+        #expect(session.selectedSource == .account(did: aliceDID, destination: .drive))
+
+        // Removing the selected account when only disconnected accounts remain falls back to .serverAndAccount.
+        let changedToDisconnected = session.reconcileSelectedSourceAfterAccountRemoval(
+            removedDID: aliceDID,
+            remainingAccountDIDs: [],
+            remainingDisconnectedDIDs: [carolDID]
+        )
+        #expect(changedToDisconnected)
+        #expect(session.selectedSource == .account(did: carolDID, destination: .serverAndAccount))
+
+        // Removing the last account (even when a navigation guard denies normal transitions) falls back to .localDrive.
+        session.navigationGuard = BrowserSession.NavigationGuard(ownerID: UUID()) { _ in false }
+        let changedToLocal = session.reconcileSelectedSourceAfterAccountRemoval(
+            remainingAccountDIDs: [],
+            remainingDisconnectedDIDs: []
+        )
+        #expect(changedToLocal)
+        #expect(session.selectedSource == .global(.localDrive))
+    }
 }

@@ -270,10 +270,101 @@ struct DriveV3GroupHostTests {
         let state = try await store.create(recoveryCode: recoveryCode)
         #expect(state.sequence == 1)
     }
+
+    // MARK: - Shared Policy Cache TTL, Coalescing & Fail-Closed Invalidation
+
+    @Test func policyCacheHitsWithinTTLRefreshesAfterExpiryAndCoalescesInFlightRequests() async throws {
+        let space = try Self.makeSpaceRef()
+        let calls = InMemoryGroupDriveCalls(policy: Self.makeGroupPolicy(publicRead: false))
+        await calls.setGetSpaceDelay(.milliseconds(40))
+
+        let host = try DriveV3GroupHost(
+            calls: calls,
+            groupDID: Self.groupDID,
+            space: space,
+            policyCacheTTL: .milliseconds(80)
+        )
+
+        // Concurrent checkPolicy calls coalesce into a single live getSpace RPC.
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<6 {
+                group.addTask {
+                    try await host.checkPolicy()
+                }
+            }
+            try await group.waitForAll()
+        }
+        #expect(await calls.getSpaceCallCount() == 1)
+
+        // Subsequent calls within the TTL window hit the cache with zero additional RPCs.
+        try await host.checkPolicy()
+        _ = try await host.verifiedPolicySummary()
+        #expect(await calls.getSpaceCallCount() == 1)
+
+        // Forced refresh bypasses TTL and queries the server immediately.
+        try await host.checkPolicy(forceRefresh: true)
+        #expect(await calls.getSpaceCallCount() == 2)
+
+        // After TTL expiry, the next checkPolicy refreshes from the server.
+        try await Task.sleep(for: .milliseconds(100))
+        try await host.checkPolicy()
+        #expect(await calls.getSpaceCallCount() == 3)
+    }
+
+    @Test func policyCacheInvalidatesImmediatelyOnRevocationSpaceNotFoundAndAuthErrors() async throws {
+        let space = try Self.makeSpaceRef()
+        let calls = InMemoryGroupDriveCalls(policy: Self.makeGroupPolicy(publicRead: false))
+        let host = try DriveV3GroupHost(
+            calls: calls,
+            groupDID: Self.groupDID,
+            space: space,
+            policyCacheTTL: .seconds(30)
+        )
+
+        // Warm the policy cache.
+        try await host.checkPolicy()
+        #expect(await calls.getSpaceCallCount() == 1)
+
+        // An auth failure (403) during a regular host RPC immediately clears the policy cache.
+        await calls.setListRecordsError(ATProtoXRPCError(error: "Forbidden", statusCode: 403))
+        await #expect(throws: ATProtoXRPCError.self) {
+            _ = try await host.list(.head, values: true)
+        }
+        await calls.setListRecordsError(nil)
+
+        // Because the cache was invalidated, changing the policy to publicRead fails closed immediately
+        // even though the 30-second TTL has not elapsed.
+        await calls.setPolicy(Self.makeGroupPolicy(publicRead: true))
+        await #expect(throws: DriveError.wrongPolicy) {
+            try await host.checkPolicy()
+        }
+        #expect(await calls.getSpaceCallCount() == 2)
+
+        // Restore valid policy, warm cache again, then simulate SpaceNotFound on forced refresh.
+        await calls.setPolicy(Self.makeGroupPolicy(publicRead: false))
+        try await host.checkPolicy()
+        #expect(await calls.getSpaceCallCount() == 3)
+
+        await calls.setGetSpaceError(ATProtoXRPCError(error: "SpaceNotFound", statusCode: 404))
+        await #expect(throws: DriveError.notConfigured) {
+            try await host.checkPolicy(forceRefresh: true)
+        }
+        #expect(await calls.getSpaceCallCount() == 4)
+
+        // Subsequent non-forced checkPolicy must NOT reuse any stale cached entry.
+        await #expect(throws: DriveError.notConfigured) {
+            try await host.checkPolicy()
+        }
+        #expect(await calls.getSpaceCallCount() == 5)
+    }
 }
 
 private actor InMemoryGroupDriveCalls: DriveV3Calls {
-    private let policy: ComAtprotoSpaceGetSpace.OutputPolicyUnion
+    private var policy: ComAtprotoSpaceGetSpace.OutputPolicyUnion
+    private var getSpaceError: (any Error)?
+    private var listRecordsError: (any Error)?
+    private var getSpaceDelay: Duration?
+    private var getSpaceCalls = 0
     private var records: [String: (collection: NSID, rkey: RecordKey, value: ATProtocolUnknown)] = [:]
     private var blobs: [String: Data] = [:]
     private var revCounter = 0
@@ -282,15 +373,45 @@ private actor InMemoryGroupDriveCalls: DriveV3Calls {
         self.policy = policy
     }
 
+    func setPolicy(_ policy: ComAtprotoSpaceGetSpace.OutputPolicyUnion) {
+        self.policy = policy
+    }
+
+    func setGetSpaceError(_ error: (any Error)?) {
+        self.getSpaceError = error
+    }
+
+    func setListRecordsError(_ error: (any Error)?) {
+        self.listRecordsError = error
+    }
+
+    func setGetSpaceDelay(_ delay: Duration?) {
+        self.getSpaceDelay = delay
+    }
+
+    func getSpaceCallCount() -> Int {
+        getSpaceCalls
+    }
+
     func storedRecords() -> [String: ATProtocolUnknown] {
         records.mapValues(\.value)
     }
 
     func getSpace(_ input: ComAtprotoSpaceGetSpace.Parameters) async throws -> ComAtprotoSpaceGetSpace.Output {
-        ComAtprotoSpaceGetSpace.Output(space: input.space, policy: policy)
+        getSpaceCalls += 1
+        if let getSpaceDelay {
+            try await Task.sleep(for: getSpaceDelay)
+        }
+        if let getSpaceError {
+            throw getSpaceError
+        }
+        return ComAtprotoSpaceGetSpace.Output(space: input.space, policy: policy)
     }
 
     func listRecords(_ input: ComAtprotoSpaceListRecords.Parameters) async throws -> ComAtprotoSpaceListRecords.Output {
+        if let listRecordsError {
+            throw listRecordsError
+        }
         let prefix = input.collection.map { "\(input.repo.didString())|\($0.description)|" } ?? "\(input.repo.didString())|"
         let matching = try records
             .filter { $0.key.hasPrefix(prefix) }

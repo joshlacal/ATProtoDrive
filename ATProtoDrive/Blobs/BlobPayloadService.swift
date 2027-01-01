@@ -753,44 +753,20 @@ public struct BlobPayloadService: Sendable {
 
     /// Returns `true` when `com.apple.quarantine` is present and non-empty on `fileURL`.
     public static func hasQuarantineAttribute(at fileURL: URL) -> Bool {
-        let xattrSize = fileURL.withUnsafeFileSystemRepresentation { path -> Int in
-            guard let path else { return -1 }
-            return getxattr(path, quarantineAttributeName, nil, 0, 0, 0)
-        }
-        return xattrSize > 0
+        DriveQuarantine.hasAttribute(at: fileURL)
     }
 
     /// Applies the standard macOS `com.apple.quarantine` extended attribute to a materialized file
     /// using LaunchServices `quarantineProperties` (sandbox-compatible) and verifies persistence.
     public static func applyQuarantineAttribute(to fileURL: URL) throws {
-        var targetURL = fileURL
-        var resourceValues = URLResourceValues()
-        resourceValues.quarantineProperties = [
-            kLSQuarantineAgentNameKey as String: "ATProtoDrive",
-            kLSQuarantineAgentBundleIdentifierKey as String: Bundle.main.bundleIdentifier ?? "blue.catbird.atprotodrive",
-            kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherDownload as String
-        ]
         do {
-            try targetURL.setResourceValues(resourceValues)
+            try DriveQuarantine.applyAttribute(to: fileURL)
+        } catch DriveError.quarantineFailed(let path, let reason) {
+            throw BlobPayloadError.quarantineFailed(path: path, reason: reason)
         } catch {
             throw BlobPayloadError.quarantineFailed(
                 path: fileURL.path,
                 reason: error.localizedDescription
-            )
-        }
-
-        let xattrSize = fileURL.withUnsafeFileSystemRepresentation { path -> Int in
-            guard let path else { return -1 }
-            return getxattr(path, quarantineAttributeName, nil, 0, 0, 0)
-        }
-        guard xattrSize > 0 else {
-            let code = errno
-            let reason = code != 0
-                ? "\(String(cString: strerror(code))) (errno \(code))"
-                : "quarantine attribute not persisted"
-            throw BlobPayloadError.quarantineFailed(
-                path: fileURL.path,
-                reason: reason
             )
         }
     }
@@ -1311,8 +1287,7 @@ public struct BlobPayloadService: Sendable {
             .map { (extension: $0.key, mimeType: $0.value) }
 
     public static func isSafePreviewFormat(mimeType: String?) -> Bool {
-        guard let normalized = normalizedMIMEType(mimeType) else { return false }
-        return safePreviewExtensions[normalized] != nil
+        DrivePreviewTrustPolicy.isSafePreviewFormat(mimeType: mimeType)
     }
 
     public static func isActiveDownloadOnlyFormat(mimeType: String?) -> Bool {
@@ -1330,13 +1305,11 @@ public struct BlobPayloadService: Sendable {
     }
 
     public static func safePreviewFileExtension(forMIMEType mimeType: String?) -> String? {
-        guard let normalized = normalizedMIMEType(mimeType) else { return nil }
-        return safePreviewExtensions[normalized]
+        DrivePreviewTrustPolicy.safePreviewFileExtension(forMIMEType: mimeType)
     }
 
     public static func isInlinePreviewableImage(mimeType: String?) -> Bool {
-        guard let normalized = normalizedMIMEType(mimeType) else { return false }
-        return safeInlineImageMIMETypes.contains(normalized)
+        DrivePreviewTrustPolicy.isInlinePreviewableImage(mimeType: mimeType)
     }
 
     private static func canonicalPreviewMIMEType(_ normalized: String) -> String {
@@ -1344,10 +1317,7 @@ public struct BlobPayloadService: Sendable {
     }
 
     public static func normalizedMIMEType(_ raw: String?) -> String? {
-        guard let raw else { return nil }
-        let base = raw.split(separator: ";", maxSplits: 1).first.map(String.init) ?? raw
-        let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return trimmed.isEmpty ? nil : trimmed
+        DrivePreviewTrustPolicy.normalizedMIMEType(raw)
     }
 
     public static func fileExtension(forMIMEType mimeType: String?) -> String? {

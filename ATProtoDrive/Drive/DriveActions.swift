@@ -184,11 +184,13 @@ extension DriveWorkspace {
         }
         let snapshot = model.catalog
         let storage = model.storage
+        let trustOrigin = model.trustOrigin
+        let quarantine = model.quarantineApplier
         let browser = model
         Task {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ATD-open-with-\(UUID().uuidString)", isDirectory: true)
             do {
-                let directory = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("ATD-open-with-\(UUID().uuidString)", isDirectory: true)
                 let exportedURL: URL = try await Task.detached(priority: .userInitiated) {
                     let subset = try snapshot.projection(of: [item.id])
                     if subset.byteCount > DriveFormat.maximumQuickLookBytes {
@@ -200,6 +202,8 @@ extension DriveWorkspace {
                         subset,
                         from: storage,
                         to: directory,
+                        trustOrigin: trustOrigin,
+                        applyQuarantine: quarantine,
                         maximumExpandedBytes: DriveFormat.maximumQuickLookBytes
                     )
                     try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: exported.path)
@@ -208,8 +212,10 @@ extension DriveWorkspace {
                 NSWorkspace.shared.open(exportedURL)
                 browser.notice = "Opened a read-only copy of “\(item.name)” in its default app."
             } catch is CancellationError {
+                try? FileManager.default.removeItem(at: directory)
                 return
             } catch {
+                try? FileManager.default.removeItem(at: directory)
                 browser.problem = DriveBrowser.describe(error)
             }
         }
@@ -300,7 +306,10 @@ extension DriveWorkspace {
             Button(model.account == nil ? "Import…" : "Upload…", systemImage: "arrow.up.doc") { chooseFiles() }
             if model.canPasteFromPasteboard() {
                 Divider()
-                Button("Paste", systemImage: "doc.on.clipboard") { model.pasteFromPasteboard() }
+                Button("Paste", systemImage: "doc.on.clipboard") {
+                    _ = model.pasteFromPasteboard()
+                    refreshPasteboardChangeCount()
+                }
             }
         }
         if isMountedInFinder {
@@ -354,6 +363,24 @@ extension DriveWorkspace {
             if isMountedInFinder {
                 Button("Reveal in Finder", systemImage: "folder") {
                     revealInFinderOrSave(ids)
+                }
+            }
+            if model.supportsOfflinePinning {
+                let offlineState = model.offlineSelectionState(for: ids)
+                if offlineState.canKeepOffline || offlineState.canFreeUpSpace {
+                    Divider()
+                    if offlineState.canKeepOffline {
+                        Button("Keep Offline", systemImage: "pin") {
+                            model.setOfflinePinned(true, for: ids)
+                        }
+                        .disabled(model.busy != nil)
+                    }
+                    if offlineState.canFreeUpSpace {
+                        Button("Free Up Space", systemImage: "icloud.and.arrow.down") {
+                            model.setOfflinePinned(false, for: ids)
+                        }
+                        .disabled(model.busy != nil)
+                    }
                 }
             }
             Button(isMountedInFinder ? "Save Copy to Finder…" : "Save to Finder…", systemImage: "square.and.arrow.down") {
@@ -415,9 +442,16 @@ extension DriveWorkspace {
                     Button("New Folder with Selection…", systemImage: "folder.badge.plus") { model.prepareGroup(ids) }
                 }
                 Button("Move to…", systemImage: "folder") { model.selection = ids; model.movePopoverPresented = true }
-                Button("Copy", systemImage: "doc.on.doc") { model.selection = ids; model.copySelectionToPasteboard() }
+                Button("Copy", systemImage: "doc.on.doc") {
+                    model.selection = ids
+                    _ = model.copySelectionToPasteboard()
+                    refreshPasteboardChangeCount()
+                }
                 if model.canAdd && model.canPasteFromPasteboard() {
-                    Button("Paste", systemImage: "doc.on.clipboard") { model.pasteFromPasteboard() }
+                    Button("Paste", systemImage: "doc.on.clipboard") {
+                        _ = model.pasteFromPasteboard()
+                        refreshPasteboardChangeCount()
+                    }
                 }
                 Button("Duplicate", systemImage: "plus.square.on.square") { model.selection = ids; model.duplicate() }
                 Divider()

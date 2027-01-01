@@ -48,6 +48,44 @@ private struct PipeCalls: DriveV3Calls {
 }
 
 extension DriveRoundTrip {
+    /// An owner who lost the code deletes the drive, then makes an empty one at the same address.
+    static func startOverRoundTrip(router: Router, owner: String) async throws {
+        let ref = try SpaceRef(spaceDID: owner, spaceType: SpaceDriveStorage.personalType, skey: "startover")
+        let calls = PipeCalls(router: router), space = ref.uriString()
+        let host = try DriveV3PetrelHost(calls: calls, owner: owner, space: ref)
+        let vaults = InMemoryDriveVaultKeyStore(), marks = InMemoryDriveV3MarkStore()
+        @Sendable func store() -> DriveV3Store { DriveV3Store(space: space, host: host, vaultStore: vaults, marks: marks) }
+
+        try await router.create(ref, personal: true)
+        let lost = try DriveSpaceCipher.generateRecoveryCode()
+        _ = try await store().create(recoveryCode: lost)
+        try await DriveStartOver(
+            owner: owner, spaces: [ref], vaultStore: vaults, marks: marks,
+            exists: { space in
+                do {
+                    _ = try await calls.getSpace(.init(space: space))
+                    return true
+                } catch let error as any DriveV3ServerError where error.name == "SpaceNotFound" {
+                    return false
+                }
+            },
+            delete: { space in
+                _ = try await router.request("space.deleteSpace", body: JSONEncoder().encode(ComAtprotoSpaceDeleteSpace.Input(space: space)))
+            },
+            isPending: { false }, setPending: { _ in }
+        ).run()
+
+        try await router.create(ref, personal: true)
+        guard try await host.read(.vault, key: DriveV3Vault.recordKey) == nil else { throw DriveError.invalidData }
+        let made = try await store().create(recoveryCode: DriveSpaceCipher.generateRecoveryCode())
+        guard made.entries.isEmpty else { throw DriveError.invalidData }
+        let other = DriveV3Store(space: space, host: host, vaultStore: InMemoryDriveVaultKeyStore(), marks: InMemoryDriveV3MarkStore())
+        do {
+            try await other.unlock(recoveryCode: lost)
+            throw DriveError.invalidData
+        } catch DriveError.invalidCode {}
+    }
+
     static func storageV3RoundTrip(router: Router, owner: String, root: URL) async throws {
         let ref = try SpaceRef(spaceDID: owner, spaceType: "blue.catbird.drive.library", skey: "v3")
         try await router.create(ref, personal: true)

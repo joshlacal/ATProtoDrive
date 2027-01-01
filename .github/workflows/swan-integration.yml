@@ -3,14 +3,7 @@ name: Swan Integration
 on:
   pull_request:
     branches: [main]
-    paths:
-      - 'ATProtoDrive/Drive/**'
-      - 'ATProtoDrive/Spaces/**'
-      - 'Packages/DriveCore/**'
-      - 'Integration/Swan/**'
-      - 'script/test_swan.sh'
-      - '.github/sibling-pins.json'
-      - '.github/workflows/swan-integration.yml'
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches: [main]
   schedule:
@@ -21,15 +14,64 @@ permissions:
   contents: read
 
 concurrency:
-  group: swan-integration-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: swan-integration-${{ (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'run-swan') && format('ignore-{0}', github.run_id) || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  gate:
+    name: Check Swan Integration Trigger
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_run: ${{ steps.decide.outputs.should_run }}
+    steps:
+      - name: Checkout ATProtoDrive for path check
+        if: github.event.action != 'labeled' && !contains(github.event.pull_request.labels.*.name, 'run-swan')
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Evaluate Swan trigger conditions
+        id: decide
+        env:
+          EVENT_ACTION: ${{ github.event.action }}
+          EVENT_LABEL: ${{ github.event.label.name }}
+          HAS_RUN_SWAN_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'run-swan') }}
+        run: |
+          set -euo pipefail
+          should_run=false
+          if [[ "$EVENT_ACTION" == "labeled" ]]; then
+            if [[ "$EVENT_LABEL" == "run-swan" ]]; then
+              should_run=true
+            fi
+          elif [[ "$HAS_RUN_SWAN_LABEL" == "true" ]]; then
+            should_run=true
+          else
+            if ! git rev-parse --verify --quiet HEAD^1 >/dev/null; then
+              echo "error: Expected pull request merge commit with HEAD^1 parent" >&2
+              exit 1
+            fi
+            while IFS= read -r changed_path; do
+              case "$changed_path" in
+                Packages/DriveCore/*|Integration/Swan/*|script/test_swan.sh|.github/sibling-pins.json|.github/workflows/swan-integration.yml)
+                  should_run=true
+                  break
+                  ;;
+              esac
+            done < <(git diff --name-only HEAD^1 HEAD)
+          fi
+          echo "should_run=${should_run}" >> "$GITHUB_OUTPUT"
+          echo "Swan integration should_run=${should_run}"
+
   swan-integration:
     name: macOS Swan Integration
+    needs: gate
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (needs.gate.result == 'success' && needs.gate.outputs.should_run == 'true')) }}
     # The pinned Petrel manifest requires Swift tools 6.4.
     runs-on: xcode-27
     env:

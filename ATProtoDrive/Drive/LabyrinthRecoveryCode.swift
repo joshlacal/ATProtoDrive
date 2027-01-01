@@ -14,6 +14,7 @@ struct LabyrinthRecoveryCode: Equatable, Sendable {
         case invalidCharacters(segment: Int, characters: String)
         case tooLong(droppedCount: Int)
         case malformedImport
+        case catbirdChatCode
 
         var message: String {
             switch self {
@@ -25,6 +26,8 @@ struct LabyrinthRecoveryCode: Equatable, Sendable {
                 return "Recovery codes are 40 characters long; \(droppedCount) extra \(unit) were ignored."
             case .malformedImport:
                 return "No valid 40-character Labyrinth recovery code was found in that file."
+            case .catbirdChatCode:
+                return LabyrinthRecoveryCard.catbirdChatMessage
             }
         }
     }
@@ -183,6 +186,10 @@ struct LabyrinthRecoveryCode: Equatable, Sendable {
             return EditResult(nextFocusSegment: nil, issue: nil)
         }
 
+        if LabyrinthRecoveryCard.isCatbirdChat(raw) {
+            return EditResult(nextFocusSegment: segmentIndex, issue: .catbirdChatCode)
+        }
+
         // Full-code paste into any segment replaces all 8 segments cleanly.
         if raw.count >= Self.totalCharacterCount, let full = Self.extract(fromFileContents: raw) {
             self = full
@@ -279,19 +286,32 @@ struct LabyrinthRecoveryCode: Equatable, Sendable {
         return previous
     }
 
-    /// Formats a clean, printable/exportable plain-text Labyrinth recovery card.
+    /// Formats a clean, printable/exportable plain-text Labyrinth recovery card
+    /// for either a live My Drive Space or an offline `.atdlock` encrypted backup.
     static func formatRecoveryCardText(
         code: LabyrinthRecoveryCode,
-        accountHandle: String?,
-        spaceURI: String?
+        accountHandle: String? = nil,
+        spaceURI: String? = nil,
+        archiveFilename: String? = nil
     ) -> String {
         let row1 = (0..<4).map { code.segment(at: $0) }.joined(separator: "-")
         let row2 = (4..<8).map { code.segment(at: $0) }.joined(separator: "-")
-        var lines: [String] = [
-            "ATProtoDrive — Labyrinth My Drive Recovery Card",
-            "================================================",
-            "",
-        ]
+        let trimmedArchive = archiveFilename?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isArchive = trimmedArchive.map { !$0.isEmpty } ?? false
+        var lines: [String] = isArchive
+            ? [
+                "ATProtoDrive — Labyrinth Encrypted Backup Recovery Card",
+                "=======================================================",
+                "",
+            ]
+            : [
+                "ATProtoDrive — Labyrinth My Drive Recovery Card",
+                "================================================",
+                "",
+            ]
+        if let trimmedArchive, !trimmedArchive.isEmpty {
+            lines.append("Backup:  \(trimmedArchive)")
+        }
         if let accountHandle, !accountHandle.isEmpty {
             lines.append("Account: \(accountHandle)")
         }
@@ -306,8 +326,13 @@ struct LabyrinthRecoveryCode: Equatable, Sendable {
         lines.append("Groups 1–4: \(row1)")
         lines.append("Groups 5–8: \(row2)")
         lines.append("")
-        lines.append("Keep this recovery card somewhere separate and safe.")
-        lines.append("ATProtoDrive cannot recover your encrypted My Drive if this code is lost.")
+        if isArchive {
+            lines.append("Keep this recovery card somewhere separate and safe from the .atdlock file.")
+            lines.append("ATProtoDrive cannot open this encrypted backup if this code is lost.")
+        } else {
+            lines.append("Keep this recovery card somewhere separate and safe.")
+            lines.append("ATProtoDrive cannot recover your encrypted My Drive if this code is lost.")
+        }
         return lines.joined(separator: "\n") + "\n"
     }
 }
@@ -365,5 +390,77 @@ struct LabyrinthRecoveryVerificationChallenge: Equatable, Sendable {
 
     func isSatisfied(first: String, second: String) -> Bool {
         matchesFirst(first) && matchesSecond(second)
+    }
+}
+
+/// What a saved recovery card says about itself, so an import can tell when the
+/// code belongs to something other than what is being opened.
+struct LabyrinthRecoveryCard: Equatable, Sendable {
+    enum Kind: Equatable, Sendable {
+        case drive
+        case backup(name: String)
+        case catbirdChat
+        case unlabeled
+    }
+
+    enum Destination: Equatable, Sendable {
+        case drive(handle: String?, spaceURI: String?)
+        case backup
+    }
+
+    let code: LabyrinthRecoveryCode
+    let kind: Kind
+    let accountHandle: String?
+    let spaceURI: String?
+
+    static func parse(_ contents: String) -> LabyrinthRecoveryCard? {
+        guard let code = LabyrinthRecoveryCode.extract(fromFileContents: contents) else { return nil }
+        let lines = contents.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        func value(_ label: String) -> String? {
+            guard let line = lines.first(where: { $0.hasPrefix(label) }) else { return nil }
+            let value = line.dropFirst(label.count).trimmingCharacters(in: .whitespaces)
+            return value.isEmpty ? nil : value
+        }
+        let backup = value("Backup:")
+        let kind: Kind = if isCatbirdChat(contents) {
+            .catbirdChat
+        } else if let backup {
+            .backup(name: backup)
+        } else if lines.contains(where: { $0.hasPrefix("ATProtoDrive") && $0.hasSuffix("Recovery Card") }) {
+            .drive
+        } else {
+            .unlabeled
+        }
+        return Self(code: code, kind: kind, accountHandle: value("Account:"), spaceURI: value("Space:"))
+    }
+
+    static let catbirdChatMessage =
+        "That code is for Catbird encrypted chat, so it can’t open drives or backups here. Choose the recovery card you saved from ATProtoDrive."
+
+    /// Chat codes share the drive format, so only the heading Catbird writes tells them apart.
+    static func isCatbirdChat(_ contents: String) -> Bool {
+        contents.localizedCaseInsensitiveContains("Catbird Encrypted Chat Recovery Code")
+    }
+
+    /// Why this card's code belongs to something else, or nil when nothing on the card says so.
+    func mismatch(with destination: Destination) -> String? {
+        if kind == .catbirdChat { return Self.catbirdChatMessage }
+        guard case .drive(let handle, let openSpace) = destination else { return nil }
+        if case .backup(let name) = kind {
+            return "This card is for the backup “\(name)”, not for this drive."
+        }
+        // The drive's address outlives a change of handle, so it decides when both are known.
+        if let spaceURI, let openSpace, !openSpace.isEmpty {
+            return spaceURI == openSpace ? nil : "This card is for a different drive\(accountHandle.map { " (\($0))" } ?? "")."
+        }
+        guard let saved = accountHandle.map(Self.normalizedHandle), let handle,
+              saved != Self.normalizedHandle(handle)
+        else { return nil }
+        return "This card is for \(saved), but this drive belongs to \(Self.normalizedHandle(handle))."
+    }
+
+    private static func normalizedHandle(_ handle: String) -> String {
+        (handle.hasPrefix("@") ? String(handle.dropFirst()) : handle).lowercased()
     }
 }

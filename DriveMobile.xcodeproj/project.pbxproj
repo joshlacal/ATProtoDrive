@@ -1,0 +1,736 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 46;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		0CE9A1B90BC2AE0C39A0FF70 /* DriveFileProviderEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 16102935E7AEA97FCA20489A /* DriveFileProviderEngine.swift */; };
+		0FF285FBAF045D159F310A4B /* DriveFileProviderEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 16102935E7AEA97FCA20489A /* DriveFileProviderEngine.swift */; };
+		160B4327458C32BCAEFD48A1 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 207811154C32FEE6C66B0D80 /* Foundation.framework */; };
+		256E3BCC4A1FAB2958F3AE87 /* DriveSharedConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = F63F95A12F0D547EDD8C2A11 /* DriveSharedConfig.swift */; };
+		3EE5CD2B26ACE1F32EE16E57 /* Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8561A6656744F47803303AFC /* Tests.swift */; };
+		44BFC36DF83E6CCF240CA38C /* DriveSyncAnchor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13AED2ED88A5879E20B7242B /* DriveSyncAnchor.swift */; };
+		4C4BD67F883A4EE7FF6F2F18 /* OAuthAuthenticationCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F0BEDA86188853FEF107BE1 /* OAuthAuthenticationCoordinator.swift */; };
+		52076E0693BC9CB2B0132580 /* DriveFiles.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 928FDF9B9A1E9E673A2E6AC5 /* DriveFiles.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		534A3640FDA0FE9CB2539CA1 /* DriveLocator.swift in Sources */ = {isa = PBXBuildFile; fileRef = DFC2396A83CBEDCB4738CD61 /* DriveLocator.swift */; };
+		57791CCF2C64B4EA5EA15692 /* ATProtoDriveFileProviderExtension.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1453B00DDE300D4FBD31BF0 /* ATProtoDriveFileProviderExtension.swift */; };
+		58F17D67A3CB834E6F10CD7B /* DriveFileProviderItem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F515B15EF9F787CDB1D3574 /* DriveFileProviderItem.swift */; };
+		649BB01D754D49124A50FB3D /* Petrel in Frameworks */ = {isa = PBXBuildFile; productRef = 4B44BFBBE99FC01238DC7F22 /* Petrel */; };
+		6DDA4F71042D0FC4372D1396 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 207811154C32FEE6C66B0D80 /* Foundation.framework */; };
+		789135EA16F02CC7435CFFB3 /* DriveLocator.swift in Sources */ = {isa = PBXBuildFile; fileRef = DFC2396A83CBEDCB4738CD61 /* DriveLocator.swift */; };
+		8B363EBD15E7E78285DCB3AB /* DriveSyncAnchor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13AED2ED88A5879E20B7242B /* DriveSyncAnchor.swift */; };
+		91746A1B71AA6A87C352E52A /* DriveSharedAuthClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8BA949402744FBEAFB859F8A /* DriveSharedAuthClient.swift */; };
+		AEFFFF09A9C6AAED761277E1 /* DriveSharedConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = F63F95A12F0D547EDD8C2A11 /* DriveSharedConfig.swift */; };
+		BCAD5116D871B5DDCC787910 /* DriveFileProviderItem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F515B15EF9F787CDB1D3574 /* DriveFileProviderItem.swift */; };
+		BEF80BAA53DA8D9921DC7AA0 /* App.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00409CA2BEE6D77978619119 /* App.swift */; };
+		CD61DAC3CE3251022069BBF6 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 207811154C32FEE6C66B0D80 /* Foundation.framework */; };
+		D4B7C5389210163FF27E0105 /* AccountStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F69453093CFD6979F5B56BC9 /* AccountStore.swift */; };
+		F1D1E2B3F598E9DA15F4777A /* Petrel in Frameworks */ = {isa = PBXBuildFile; productRef = 3F9D2BB92788D5FE272EFC30 /* Petrel */; };
+		F622658CEEEBB6F24A51C8CB /* DriveSharedAuthClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8BA949402744FBEAFB859F8A /* DriveSharedAuthClient.swift */; };
+		F8BF0C802BFDC2C02A8BDD54 /* DriveFileProviderEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07108F47DEBC5CEEFA338B83 /* DriveFileProviderEngineTests.swift */; };
+		DC0000000000000000000021 /* DriveCore in Frameworks */ = {isa = PBXBuildFile; productRef = DC0000000000000000000011 /* DriveCore */; };
+		DC0000000000000000000022 /* DriveCore in Frameworks */ = {isa = PBXBuildFile; productRef = DC0000000000000000000012 /* DriveCore */; };
+		DC0000000000000000000023 /* DriveCore in Frameworks */ = {isa = PBXBuildFile; productRef = DC0000000000000000000013 /* DriveCore */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		448CA04282BBD9CD702E9BBE /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 8E89322F4CBB27E21DEE1E4E /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 3CCCFD3823CDF2C449CEF09E;
+			remoteInfo = DriveMobile;
+		};
+		515C58DF1A5F7F09010C6C21 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 8E89322F4CBB27E21DEE1E4E /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 640ECCE43F41B7CCF99576B8;
+			remoteInfo = DriveFiles;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		954FC6A0742F2262A86E58DC /* Embed App Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				52076E0693BC9CB2B0132580 /* DriveFiles.appex in Embed App Extensions */,
+			);
+			name = "Embed App Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		00409CA2BEE6D77978619119 /* App.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = App.swift; path = Mobile/App.swift; sourceTree = "<group>"; };
+		07108F47DEBC5CEEFA338B83 /* DriveFileProviderEngineTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DriveFileProviderEngineTests.swift; path = ATProtoDriveTests/DriveFileProviderEngineTests.swift; sourceTree = "<group>"; };
+		13AED2ED88A5879E20B7242B /* DriveSyncAnchor.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DriveSyncAnchor.swift; path = ATProtoDrive/Finder/DriveSyncAnchor.swift; sourceTree = "<group>"; };
+		16102935E7AEA97FCA20489A /* DriveFileProviderEngine.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DriveFileProviderEngine.swift; path = ATProtoDrive/Finder/DriveFileProviderEngine.swift; sourceTree = "<group>"; };
+		207811154C32FEE6C66B0D80 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
+		3B4AD0BA448DB6D823BFAF7F /* DriveMobileTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = DriveMobileTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		6F515B15EF9F787CDB1D3574 /* DriveFileProviderItem.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DriveFileProviderItem.swift; path = ATProtoDrive/Finder/DriveFileProviderItem.swift; sourceTree = "<group>"; };
+		8561A6656744F47803303AFC /* Tests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = Tests.swift; path = Mobile/Tests.swift; sourceTree = "<group>"; };
+		8BA949402744FBEAFB859F8A /* DriveSharedAuthClient.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DriveSharedAuthClient.swift; path = ATProtoDrive/Finder/DriveSharedAuthClient.swift; sourceTree = "<group>"; };
+		928FDF9B9A1E9E673A2E6AC5 /* DriveFiles.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = DriveFiles.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		9F0BEDA86188853FEF107BE1 /* OAuthAuthenticationCoordinator.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = OAuthAuthenticationCoordinator.swift; path = ATProtoDrive/Accounts/OAuthAuthenticationCoordinator.swift; sourceTree = "<group>"; };
+		A1453B00DDE300D4FBD31BF0 /* ATProtoDriveFileProviderExtension.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ATProtoDriveFileProviderExtension.swift; path = ATProtoDriveFileProvider/ATProtoDriveFileProviderExtension.swift; sourceTree = "<group>"; };
+		DFC2396A83CBEDCB4738CD61 /* DriveLocator.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DriveLocator.swift; path = ATProtoDrive/Drive/DriveLocator.swift; sourceTree = "<group>"; };
+		F63F95A12F0D547EDD8C2A11 /* DriveSharedConfig.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DriveSharedConfig.swift; path = ATProtoDrive/Finder/DriveSharedConfig.swift; sourceTree = "<group>"; };
+		F69453093CFD6979F5B56BC9 /* AccountStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AccountStore.swift; path = ATProtoDrive/Accounts/AccountStore.swift; sourceTree = "<group>"; };
+		F85E466E9C7360E56BF0B977 /* DriveMobile.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = DriveMobile.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		1919AE06E4E4F37A0032E23C /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				160B4327458C32BCAEFD48A1 /* Foundation.framework in Frameworks */,
+				F1D1E2B3F598E9DA15F4777A /* Petrel in Frameworks */,
+				DC0000000000000000000022 /* DriveCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		DDE6ED444B6A2E5FD9247293 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				6DDA4F71042D0FC4372D1396 /* Foundation.framework in Frameworks */,
+				DC0000000000000000000023 /* DriveCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F386DFBE3B2062F0DC3B4369 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CD61DAC3CE3251022069BBF6 /* Foundation.framework in Frameworks */,
+				649BB01D754D49124A50FB3D /* Petrel in Frameworks */,
+				DC0000000000000000000021 /* DriveCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		15667ECE227F303D70206ECD /* iOS */ = {
+			isa = PBXGroup;
+			children = (
+				207811154C32FEE6C66B0D80 /* Foundation.framework */,
+			);
+			name = iOS;
+			sourceTree = "<group>";
+		};
+		363ED30FE64795C30721F14A = {
+			isa = PBXGroup;
+			children = (
+				63E81D2BC3514710D939B284 /* Products */,
+				5AE914AF9823070338340646 /* Frameworks */,
+				DFC2396A83CBEDCB4738CD61 /* DriveLocator.swift */,
+				F63F95A12F0D547EDD8C2A11 /* DriveSharedConfig.swift */,
+				8BA949402744FBEAFB859F8A /* DriveSharedAuthClient.swift */,
+				13AED2ED88A5879E20B7242B /* DriveSyncAnchor.swift */,
+				6F515B15EF9F787CDB1D3574 /* DriveFileProviderItem.swift */,
+				16102935E7AEA97FCA20489A /* DriveFileProviderEngine.swift */,
+				F69453093CFD6979F5B56BC9 /* AccountStore.swift */,
+				9F0BEDA86188853FEF107BE1 /* OAuthAuthenticationCoordinator.swift */,
+				00409CA2BEE6D77978619119 /* App.swift */,
+				A1453B00DDE300D4FBD31BF0 /* ATProtoDriveFileProviderExtension.swift */,
+				8561A6656744F47803303AFC /* Tests.swift */,
+				07108F47DEBC5CEEFA338B83 /* DriveFileProviderEngineTests.swift */,
+			);
+			sourceTree = "<group>";
+		};
+		5AE914AF9823070338340646 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				15667ECE227F303D70206ECD /* iOS */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		63E81D2BC3514710D939B284 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				F85E466E9C7360E56BF0B977 /* DriveMobile.app */,
+				928FDF9B9A1E9E673A2E6AC5 /* DriveFiles.appex */,
+				3B4AD0BA448DB6D823BFAF7F /* DriveMobileTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		3CCCFD3823CDF2C449CEF09E /* DriveMobile */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 1047FA3B39D9FCCA01EE7134 /* Build configuration list for PBXNativeTarget "DriveMobile" */;
+			buildPhases = (
+				7491894021A91C0D3B2E1E90 /* Sources */,
+				F386DFBE3B2062F0DC3B4369 /* Frameworks */,
+				93716B73AA7E80399BDCB757 /* Resources */,
+				954FC6A0742F2262A86E58DC /* Embed App Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				0A1CFAF98F51C5FD03A111B1 /* PBXTargetDependency */,
+			);
+			name = DriveMobile;
+			packageProductDependencies = (
+				4B44BFBBE99FC01238DC7F22 /* Petrel */,
+				DC0000000000000000000011 /* DriveCore */,
+			);
+			productName = DriveMobile;
+			productReference = F85E466E9C7360E56BF0B977 /* DriveMobile.app */;
+			productType = "com.apple.product-type.application";
+		};
+		640ECCE43F41B7CCF99576B8 /* DriveFiles */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D7501EF2E65F012FA470286F /* Build configuration list for PBXNativeTarget "DriveFiles" */;
+			buildPhases = (
+				D575C8698B333B18BBA3C894 /* Build Labyrinth */,
+				22F4B2E881EE0D17A994F0A7 /* Sources */,
+				1919AE06E4E4F37A0032E23C /* Frameworks */,
+				4827C275996A00843D278D1B /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = DriveFiles;
+			packageProductDependencies = (
+				3F9D2BB92788D5FE272EFC30 /* Petrel */,
+				DC0000000000000000000012 /* DriveCore */,
+			);
+			productName = DriveFiles;
+			productReference = 928FDF9B9A1E9E673A2E6AC5 /* DriveFiles.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		CE52FE9F44DB3BCE82FD4DA5 /* DriveMobileTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 78B3E80BD1765E74E0809654 /* Build configuration list for PBXNativeTarget "DriveMobileTests" */;
+			buildPhases = (
+				A9DF714061758DB77C2A4F8C /* Sources */,
+				DDE6ED444B6A2E5FD9247293 /* Frameworks */,
+				4BC137C8A51F1223255DE67F /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				5E11704FEBD8B0C3D912C67E /* PBXTargetDependency */,
+			);
+			name = DriveMobileTests;
+			packageProductDependencies = (
+				DC0000000000000000000013 /* DriveCore */,
+			);
+			productName = DriveMobileTests;
+			productReference = 3B4AD0BA448DB6D823BFAF7F /* DriveMobileTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		8E89322F4CBB27E21DEE1E4E /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+			};
+			buildConfigurationList = 26D7A0D7520FFF2FBC91BE5D /* Build configuration list for PBXProject "DriveMobile" */;
+			compatibilityVersion = "Xcode 3.2";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 363ED30FE64795C30721F14A;
+			minimizedProjectReferenceProxies = 0;
+			packageReferences = (
+				119C0D4B559A90B24B4001F9 /* XCLocalSwiftPackageReference "Petrel" */,
+				DC0000000000000000000001 /* XCLocalSwiftPackageReference "DriveCore" */,
+			);
+			preferredProjectObjectVersion = 100;
+			productRefGroup = 63E81D2BC3514710D939B284 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				3CCCFD3823CDF2C449CEF09E /* DriveMobile */,
+				640ECCE43F41B7CCF99576B8 /* DriveFiles */,
+				CE52FE9F44DB3BCE82FD4DA5 /* DriveMobileTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		4827C275996A00843D278D1B /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		4BC137C8A51F1223255DE67F /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		93716B73AA7E80399BDCB757 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		D575C8698B333B18BBA3C894 /* Build Labyrinth */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			dependencyFile = "$(DERIVED_FILE_DIR)/drive_labyrinth.d";
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/script/build_labyrinth.sh",
+				"$(SRCROOT)/DriveLabyrinth/Cargo.lock",
+			);
+			name = "Build Labyrinth";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/libdrive_labyrinth.a",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "export CARGO_PROFILE_DEV_DEBUG=0\n/bin/bash \"$SRCROOT/script/build_labyrinth.sh\"";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		22F4B2E881EE0D17A994F0A7 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				789135EA16F02CC7435CFFB3 /* DriveLocator.swift in Sources */,
+				AEFFFF09A9C6AAED761277E1 /* DriveSharedConfig.swift in Sources */,
+				91746A1B71AA6A87C352E52A /* DriveSharedAuthClient.swift in Sources */,
+				8B363EBD15E7E78285DCB3AB /* DriveSyncAnchor.swift in Sources */,
+				BCAD5116D871B5DDCC787910 /* DriveFileProviderItem.swift in Sources */,
+				0FF285FBAF045D159F310A4B /* DriveFileProviderEngine.swift in Sources */,
+				57791CCF2C64B4EA5EA15692 /* ATProtoDriveFileProviderExtension.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		7491894021A91C0D3B2E1E90 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				534A3640FDA0FE9CB2539CA1 /* DriveLocator.swift in Sources */,
+				256E3BCC4A1FAB2958F3AE87 /* DriveSharedConfig.swift in Sources */,
+				F622658CEEEBB6F24A51C8CB /* DriveSharedAuthClient.swift in Sources */,
+				44BFC36DF83E6CCF240CA38C /* DriveSyncAnchor.swift in Sources */,
+				58F17D67A3CB834E6F10CD7B /* DriveFileProviderItem.swift in Sources */,
+				0CE9A1B90BC2AE0C39A0FF70 /* DriveFileProviderEngine.swift in Sources */,
+				D4B7C5389210163FF27E0105 /* AccountStore.swift in Sources */,
+				4C4BD67F883A4EE7FF6F2F18 /* OAuthAuthenticationCoordinator.swift in Sources */,
+				BEF80BAA53DA8D9921DC7AA0 /* App.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A9DF714061758DB77C2A4F8C /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				3EE5CD2B26ACE1F32EE16E57 /* Tests.swift in Sources */,
+				F8BF0C802BFDC2C02A8BDD54 /* DriveFileProviderEngineTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		0A1CFAF98F51C5FD03A111B1 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			name = DriveFiles;
+			target = 640ECCE43F41B7CCF99576B8 /* DriveFiles */;
+			targetProxy = 515C58DF1A5F7F09010C6C21 /* PBXContainerItemProxy */;
+		};
+		5E11704FEBD8B0C3D912C67E /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			name = DriveMobile;
+			target = 3CCCFD3823CDF2C449CEF09E /* DriveMobile */;
+			targetProxy = 448CA04282BBD9CD702E9BBE /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		0E7113A364B956D2F541FB59 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_ENTITLEMENTS = Mobile/Drive.entitlements;
+				CURRENT_PROJECT_VERSION = 1;
+				DRIVE_GROUP = group.blue.catbird.atprotodrive;
+				DRIVE_KEYCHAIN = "$(AppIdentifierPrefix)blue.catbird.atprotodrive.shared";
+				ENABLE_DEBUG_DYLIB = NO;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				INFOPLIST_FILE = Mobile/DriveFiles.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MARKETING_VERSION = 1.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-ldrive_labyrinth",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = blue.catbird.atprotodrive.mobile.DriveFiles;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "";
+				SWIFT_INCLUDE_PATHS = "$(SRCROOT)/DriveLabyrinth/include";
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		3105FEB0E3968A0A60AAB109 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		3CD13AA0893B5EC17E504B74 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = blue.catbird.atprotodrive.mobile.DriveMobileTests;
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "";
+				SWIFT_INCLUDE_PATHS = "$(SRCROOT)/DriveLabyrinth/include";
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/DriveMobile.app/DriveMobile";
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		41C1C28CCFFB7341612DCB11 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_ENTITLEMENTS = Mobile/Drive.entitlements;
+				CURRENT_PROJECT_VERSION = 1;
+				DRIVE_GROUP = group.blue.catbird.atprotodrive;
+				DRIVE_KEYCHAIN = "$(AppIdentifierPrefix)blue.catbird.atprotodrive.shared";
+				ENABLE_DEBUG_DYLIB = NO;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				INFOPLIST_FILE = Mobile/DriveMobile.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 1.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-ldrive_labyrinth",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = blue.catbird.atprotodrive.mobile;
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "";
+				SWIFT_INCLUDE_PATHS = "$(SRCROOT)/DriveLabyrinth/include";
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		6CC237473198DF393ACC5C4B /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_ENTITLEMENTS = Mobile/Drive.entitlements;
+				CURRENT_PROJECT_VERSION = 1;
+				DRIVE_GROUP = group.blue.catbird.atprotodrive;
+				DRIVE_KEYCHAIN = "$(AppIdentifierPrefix)blue.catbird.atprotodrive.shared";
+				ENABLE_DEBUG_DYLIB = NO;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				INFOPLIST_FILE = Mobile/DriveFiles.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MARKETING_VERSION = 1.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-ldrive_labyrinth",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = blue.catbird.atprotodrive.mobile.DriveFiles;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_INCLUDE_PATHS = "$(SRCROOT)/DriveLabyrinth/include";
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		8B96A0E53D08585B66783B31 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = blue.catbird.atprotodrive.mobile.DriveMobileTests;
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_INCLUDE_PATHS = "$(SRCROOT)/DriveLabyrinth/include";
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/DriveMobile.app/DriveMobile";
+			};
+			name = Debug;
+		};
+		A87DB58EF269A5330A5B3686 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		F27F7A6440A77864E4775289 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_ENTITLEMENTS = Mobile/Drive.entitlements;
+				CURRENT_PROJECT_VERSION = 1;
+				DRIVE_GROUP = group.blue.catbird.atprotodrive;
+				DRIVE_KEYCHAIN = "$(AppIdentifierPrefix)blue.catbird.atprotodrive.shared";
+				ENABLE_DEBUG_DYLIB = NO;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				INFOPLIST_FILE = Mobile/DriveMobile.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 1.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-ldrive_labyrinth",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = blue.catbird.atprotodrive.mobile;
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_INCLUDE_PATHS = "$(SRCROOT)/DriveLabyrinth/include";
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		1047FA3B39D9FCCA01EE7134 /* Build configuration list for PBXNativeTarget "DriveMobile" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				41C1C28CCFFB7341612DCB11 /* Release */,
+				F27F7A6440A77864E4775289 /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		26D7A0D7520FFF2FBC91BE5D /* Build configuration list for PBXProject "DriveMobile" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				3105FEB0E3968A0A60AAB109 /* Debug */,
+				A87DB58EF269A5330A5B3686 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		78B3E80BD1765E74E0809654 /* Build configuration list for PBXNativeTarget "DriveMobileTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				3CD13AA0893B5EC17E504B74 /* Release */,
+				8B96A0E53D08585B66783B31 /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		D7501EF2E65F012FA470286F /* Build configuration list for PBXNativeTarget "DriveFiles" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				0E7113A364B956D2F541FB59 /* Release */,
+				6CC237473198DF393ACC5C4B /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		119C0D4B559A90B24B4001F9 /* XCLocalSwiftPackageReference "Petrel" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../Petrel;
+		};
+		DC0000000000000000000001 /* XCLocalSwiftPackageReference "DriveCore" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/DriveCore;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		3F9D2BB92788D5FE272EFC30 /* Petrel */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = Petrel;
+		};
+		4B44BFBBE99FC01238DC7F22 /* Petrel */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = Petrel;
+		};
+		DC0000000000000000000011 /* DriveCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = DC0000000000000000000001 /* XCLocalSwiftPackageReference "DriveCore" */;
+			productName = DriveCore;
+		};
+		DC0000000000000000000012 /* DriveCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = DC0000000000000000000001 /* XCLocalSwiftPackageReference "DriveCore" */;
+			productName = DriveCore;
+		};
+		DC0000000000000000000013 /* DriveCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = DC0000000000000000000001 /* XCLocalSwiftPackageReference "DriveCore" */;
+			productName = DriveCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 8E89322F4CBB27E21DEE1E4E /* Project object */;
+}

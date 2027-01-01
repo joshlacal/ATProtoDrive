@@ -66,13 +66,14 @@ actor DriveDomainStateStore {
         var hiddenTrashVersion: Int = 0
         var stateVersion: Int = 1
         var conflictItemIDs: Set<UUID> = []
+        var catalogLevelConflict: Bool = false
         var pinnedItemIDs: Set<UUID> = []
         var clientIDEntries: [ClientIDEntry] = []
 
         init() {}
 
         private enum CodingKeys: String, CodingKey {
-            case schema, snapshots, finderHiddenTrash, hiddenTrashVersion, stateVersion, conflictItemIDs, pinnedItemIDs, clientIDEntries
+            case schema, snapshots, finderHiddenTrash, hiddenTrashVersion, stateVersion, conflictItemIDs, catalogLevelConflict, pinnedItemIDs, clientIDEntries
         }
 
         init(from decoder: Decoder) throws {
@@ -83,6 +84,7 @@ actor DriveDomainStateStore {
             self.hiddenTrashVersion = try container.decodeIfPresent(Int.self, forKey: .hiddenTrashVersion) ?? 0
             self.stateVersion = try container.decodeIfPresent(Int.self, forKey: .stateVersion) ?? 1
             self.conflictItemIDs = try container.decodeIfPresent(Set<UUID>.self, forKey: .conflictItemIDs) ?? []
+            self.catalogLevelConflict = try container.decodeIfPresent(Bool.self, forKey: .catalogLevelConflict) ?? false
             self.pinnedItemIDs = try container.decodeIfPresent(Set<UUID>.self, forKey: .pinnedItemIDs) ?? []
             self.clientIDEntries = try container.decodeIfPresent([ClientIDEntry].self, forKey: .clientIDEntries) ?? []
         }
@@ -167,7 +169,7 @@ actor DriveDomainStateStore {
             generation: generation,
             stateVersion: state.stateVersion,
             hiddenTrashVersion: state.hiddenTrashVersion,
-            conflictFlag: !state.conflictItemIDs.isEmpty
+            conflictFlag: !state.conflictItemIDs.isEmpty || state.catalogLevelConflict
         )
     }
 
@@ -175,8 +177,13 @@ actor DriveDomainStateStore {
         reloadFromDisk().conflictItemIDs
     }
 
+    func hasCatalogLevelConflict() -> Bool {
+        reloadFromDisk().catalogLevelConflict
+    }
+
     func hasConflict() -> Bool {
-        !reloadFromDisk().conflictItemIDs.isEmpty
+        let state = reloadFromDisk()
+        return !state.conflictItemIDs.isEmpty || state.catalogLevelConflict
     }
 
     @discardableResult
@@ -226,6 +233,19 @@ actor DriveDomainStateStore {
             guard state.pinnedItemIDs != before else { return (false, state.pinnedItemIDs) }
             state.stateVersion += 1
             return (true, state.pinnedItemIDs)
+        }
+    }
+
+    @discardableResult
+    func setConflicts(itemIDs ids: Set<UUID>, catalogLevel: Bool) throws -> Bool {
+        try mutateState { state in
+            guard state.conflictItemIDs != ids || state.catalogLevelConflict != catalogLevel else {
+                return (false, false)
+            }
+            state.conflictItemIDs = ids
+            state.catalogLevelConflict = catalogLevel
+            state.stateVersion += 1
+            return (true, true)
         }
     }
 
@@ -328,6 +348,28 @@ actor DriveDomainStateStore {
         return catalog.ancestors(of: item).contains { hiddenIDs.contains($0.id) }
     }
 
+    nonisolated static func isPinned(item: DriveItem, pinnedIDs: Set<UUID>, in catalog: DriveCatalog) -> Bool {
+        guard !pinnedIDs.isEmpty else { return false }
+        if pinnedIDs.contains(item.id) { return true }
+        return catalog.ancestors(of: item).contains { pinnedIDs.contains($0.id) }
+    }
+
+    nonisolated static func descendantItemIDs(
+        of item: DriveItem,
+        in catalog: DriveCatalog,
+        includeFolders: Bool
+    ) -> Set<UUID> {
+        guard item.isFolder else { return [] }
+        return Set(
+            catalog.items.values.compactMap { candidate in
+                guard !catalog.isTrashed(candidate) else { return nil }
+                if !includeFolders && candidate.isFolder { return nil }
+                guard catalog.ancestors(of: candidate).contains(where: { $0.id == item.id }) else { return nil }
+                return candidate.id
+            }
+        )
+    }
+
     func mappedUUID(forClientID clientID: String) -> UUID? {
         reloadFromDisk().clientIDEntries.first(where: { $0.clientID == clientID })?.itemID
     }
@@ -362,6 +404,239 @@ actor DriveDomainStateStore {
             if FileManager.default.fileExists(atPath: url.path) {
                 try FileManager.default.removeItem(at: url)
             }
+        }
+    }
+}
+
+/// Shared cross-target coordinator that keeps `DriveReplica` metadata, `DriveDomainStateStore`,
+/// and `DriveSharedConfigStore` consistent for both browser and non-browser callers (such as
+/// background transfer replays and the File Provider engine).
+enum DriveConflictStateReconciler {
+    struct ConflictRecordResult: Sendable {
+        let snapshot: DriveReplica.Snapshot?
+        let replicaPersisted: Bool
+        let finderConflictsChanged: Bool
+        let persistenceErrorDescription: String?
+    }
+
+    static func domainID(owner: String, teamSpaceURI: String? = nil) -> String {
+        if let teamSpaceURI {
+            return DriveDomainDescriptor.domainRawID(forTeamSpaceURI: teamSpaceURI)
+        }
+        return DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+    }
+
+    /// Reconciles `DriveDomainStateStore` and any existing `DriveSharedConfigStore` status record
+    /// to match `snapshot` (or a known catalog-level conflict when `forcedCatalogLevelConflict` is
+    /// `true`, even if replica persistence failed under lock contention).
+    ///
+    /// Preserves per-domain `flock(2)` protection and never fabricates a status file for an
+    /// unmounted domain.
+    @discardableResult
+    static func syncFinderState(
+        domainID: String,
+        syncStateRoot: URL,
+        snapshot: DriveReplica.Snapshot?,
+        forcedCatalogLevelConflict: Bool = false
+    ) async -> Bool {
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: syncStateRoot)
+        let effectiveCatalogLevel = forcedCatalogLevelConflict || (snapshot?.status.catalogLevelConflict ?? false)
+        let conflictIDs: Set<UUID>
+        if let snapshot {
+            conflictIDs = snapshot.status.catalogConflictIDs(in: snapshot.catalog)
+        } else {
+            conflictIDs = await stateStore.conflictItemIDs()
+        }
+        let hasConflicts = effectiveCatalogLevel || !(snapshot?.status.conflicts.isEmpty ?? true)
+        let conflictsChanged = (try? await stateStore.setConflicts(
+            itemIDs: conflictIDs,
+            catalogLevel: effectiveCatalogLevel
+        )) ?? false
+        let configStore = DriveSharedConfigStore(root: syncStateRoot)
+        _ = try? configStore.updateExistingStatus(for: domainID) { existing in
+            let pendingCount: Int
+            if hasConflicts {
+                if let snapshot, !snapshot.status.conflicts.isEmpty {
+                    pendingCount = snapshot.status.conflicts.count
+                } else if let snapshot, snapshot.status.pending {
+                    pendingCount = max(1, existing.pendingChangesCount)
+                } else {
+                    pendingCount = existing.pendingChangesCount
+                }
+            } else {
+                pendingCount = 0
+            }
+            let transferItems = hasConflicts
+                ? existing.transferItems
+                : existing.transferItems.filter { $0.state == .synced }
+            return DriveDomainSyncStatus(
+                domainID: existing.domainID,
+                accountDID: existing.accountDID,
+                displayName: existing.displayName,
+                state: hasConflicts ? .conflict : .upToDate,
+                lastCheckedAt: Date(),
+                lastSyncedAt: snapshot?.status.lastSync ?? existing.lastSyncedAt,
+                pendingChangesCount: pendingCount,
+                remoteRevision: existing.remoteRevision,
+                localGeneration: snapshot?.catalog.revision ?? existing.localGeneration,
+                lastError: hasConflicts ? DriveError.offlineConflict.localizedDescription : nil,
+                resumesAt: existing.resumesAt,
+                updatedAt: Date(),
+                transferItems: transferItems
+            )
+        }
+        return conflictsChanged
+    }
+
+    /// Schedules a guarded background retry to persist `catalogLevelConflict = true` once a
+    /// competing lock holder releases the replica metadata lock, without clobbering any newer sync.
+    static func scheduleSafeCatalogConflictRetry(
+        replica: DriveReplica,
+        domainID: String,
+        syncStateRoot: URL,
+        expectedLastSync: Date?,
+        expectedBaseRevision: Int?,
+        retryWaitForLock: Duration = .seconds(30),
+        onRetryComplete: (@Sendable (DriveReplica.Snapshot?) async -> Void)? = nil
+    ) {
+        Task.detached(priority: .utility) {
+            let retried = try? await replica.setCatalogLevelConflict(
+                true,
+                waitForLock: retryWaitForLock,
+                onlyIfLastSyncEquals: expectedLastSync,
+                onlyIfBaseRevisionEquals: expectedBaseRevision
+            )
+            if let retried {
+                _ = await syncFinderState(
+                    domainID: domainID,
+                    syncStateRoot: syncStateRoot,
+                    snapshot: retried,
+                    forcedCatalogLevelConflict: false
+                )
+            }
+            if let onRetryComplete {
+                await onRetryComplete(retried)
+            }
+        }
+    }
+
+    /// Persists a catalog-level conflict to `replica` and propagates it to Finder stores.
+    /// If persisting to `replica` fails (for example, due to lock contention), Finder still
+    /// receives `catalogLevelConflict = true` with existing pending details preserved, and a
+    /// safe guarded retry is scheduled when `retryWaitForLock` is non-nil.
+    @discardableResult
+    static func recordOfflineConflict(
+        replica: DriveReplica,
+        domainID: String,
+        syncStateRoot: URL,
+        waitForLock: Duration? = .seconds(5),
+        retryWaitForLock: Duration? = .seconds(30),
+        onRetryComplete: (@Sendable (DriveReplica.Snapshot?) async -> Void)? = nil
+    ) async -> ConflictRecordResult {
+        let preState = try? await replica.readState()
+        var persistedSnapshot: DriveReplica.Snapshot?
+        var persistenceError: (any Error)?
+        do {
+            persistedSnapshot = try await replica.setCatalogLevelConflict(true, waitForLock: waitForLock)
+        } catch {
+            persistenceError = error
+        }
+        let fallbackSnapshot: DriveReplica.Snapshot?
+        if let persistedSnapshot {
+            fallbackSnapshot = persistedSnapshot
+        } else if let preSnapshot = preState?.snapshot {
+            fallbackSnapshot = preSnapshot
+        } else {
+            fallbackSnapshot = try? await replica.snapshot()
+        }
+        let finderConflictsChanged = await syncFinderState(
+            domainID: domainID,
+            syncStateRoot: syncStateRoot,
+            snapshot: fallbackSnapshot,
+            forcedCatalogLevelConflict: true
+        )
+        if persistenceError != nil, let retryWaitForLock {
+            scheduleSafeCatalogConflictRetry(
+                replica: replica,
+                domainID: domainID,
+                syncStateRoot: syncStateRoot,
+                expectedLastSync: preState?.snapshot.status.lastSync,
+                expectedBaseRevision: preState?.baseRevision,
+                retryWaitForLock: retryWaitForLock,
+                onRetryComplete: onRetryComplete
+            )
+        }
+        return ConflictRecordResult(
+            snapshot: fallbackSnapshot,
+            replicaPersisted: persistenceError == nil && persistedSnapshot != nil,
+            finderConflictsChanged: finderConflictsChanged,
+            persistenceErrorDescription: persistenceError?.localizedDescription
+        )
+    }
+
+    /// Reusable offline sync entry point for non-browser callers (such as background transfer
+    /// replays). Reconciles `DriveDomainStateStore` and `DriveSharedConfigStore` on both
+    /// `DriveError.offlineConflict` failures and successful syncs (including no-change syncs
+    /// that clear a prior catalog-level conflict).
+    @discardableResult
+    static func performOfflineSync(
+        replica: DriveReplica,
+        remote: any DriveStorage,
+        owner: String,
+        teamSpaceURI: String? = nil,
+        enable: Bool = false,
+        preserve: Bool = false,
+        library: DiskDriveStorage? = nil,
+        downloadAllBlocks: Bool = true,
+        waitForLock: Duration? = nil,
+        conflictLockTimeout: Duration? = .seconds(5),
+        retryLockTimeout: Duration? = .seconds(30),
+        syncStateRoot: URL = DriveSharedContainer.syncStateRootURL(),
+        onNotifyChange: (@Sendable (String) async -> Void)? = nil,
+        progress: @escaping DriveProgress = { _, _ in }
+    ) async throws -> DriveReplica.Snapshot {
+        let domainID = Self.domainID(owner: owner, teamSpaceURI: teamSpaceURI)
+        do {
+            let result: DriveReplica.Snapshot
+            if preserve {
+                guard let library else { throw DriveError.invalidData }
+                result = try await replica.preserveAndRefresh(
+                    with: remote,
+                    owner: owner,
+                    library: library,
+                    progress: progress
+                )
+            } else {
+                result = try await replica.sync(
+                    with: remote,
+                    owner: owner,
+                    enable: enable,
+                    downloadAllBlocks: downloadAllBlocks,
+                    waitForLock: waitForLock,
+                    progress: progress
+                )
+            }
+            let conflictsChanged = await syncFinderState(
+                domainID: domainID,
+                syncStateRoot: syncStateRoot,
+                snapshot: result
+            )
+            if conflictsChanged, let onNotifyChange {
+                await onNotifyChange(domainID)
+            }
+            return result
+        } catch DriveError.offlineConflict {
+            let outcome = await recordOfflineConflict(
+                replica: replica,
+                domainID: domainID,
+                syncStateRoot: syncStateRoot,
+                waitForLock: conflictLockTimeout,
+                retryWaitForLock: retryLockTimeout
+            )
+            if outcome.finderConflictsChanged, let onNotifyChange {
+                await onNotifyChange(domainID)
+            }
+            throw DriveError.offlineConflict
         }
     }
 }

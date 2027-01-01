@@ -3,6 +3,7 @@ import Foundation
 import SwiftUI
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 @Suite("Unified Omni-Palette")
 struct OmniPaletteTests {
@@ -103,7 +104,7 @@ struct OmniPaletteTests {
             openedRepositories: [recent],
             showDeveloperTools: true
         )
-        let model = OmniPaletteModel(rows: rows, debounceDuration: .zero)
+        let model = OmniPaletteModel(rows: rows, showDeveloperTools: true, debounceDuration: .zero)
 
         #expect(model.matchingLocations.allSatisfy { $0.section != .utilities })
 
@@ -140,7 +141,7 @@ struct OmniPaletteTests {
             openedRepositories: [recent],
             showDeveloperTools: true
         )
-        let model = OmniPaletteModel(rows: rows, resolver: resolver, debounceDuration: .milliseconds(10))
+        let model = OmniPaletteModel(rows: rows, showDeveloperTools: true, resolver: resolver, debounceDuration: .milliseconds(10))
 
         model.handleQueryChange("alice.test")
         #expect(model.resolutionState.isResolving)
@@ -176,7 +177,7 @@ struct OmniPaletteTests {
     @Test("Space URI resolves synchronously without network calls and shows inline error on invalid syntax")
     func spaceURIResolution() {
         let rows = DriveSidebarProjection.rows(accounts: [], openedRepositories: [])
-        let model = OmniPaletteModel(rows: rows, debounceDuration: .milliseconds(250))
+        let model = OmniPaletteModel(rows: rows, showDeveloperTools: true, debounceDuration: .milliseconds(250))
 
         let validURI = "at:space/did:plc:4hqjfn7m6n5hno3doamuhgef/space.swan.drive/self"
         model.handleQueryChange(validURI)
@@ -369,7 +370,7 @@ struct OmniPaletteTests {
             openedRepositories: [recent],
             showDeveloperTools: true
         )
-        let model = OmniPaletteModel(rows: rows, debounceDuration: .zero)
+        let model = OmniPaletteModel(rows: rows, showDeveloperTools: true, debounceDuration: .zero)
 
         #expect(model.groupedLocationSections.map(\.title) == [
             "On My Mac",
@@ -423,7 +424,7 @@ struct OmniPaletteTests {
     func pastedBlueskyURLResolvesInModel() async throws {
         let service = ScriptedPublicRepositoryService.successfulFixture()
         let resolver = ATProtoIdentifierResolver(repositoryService: service)
-        let model = OmniPaletteModel(rows: [], resolver: resolver, debounceDuration: .zero)
+        let model = OmniPaletteModel(rows: [], showDeveloperTools: true, resolver: resolver, debounceDuration: .zero)
 
         model.handleQueryChange("https://bsky.app/profile/alice.test")
         #expect(model.detectedIdentifier == .handle("alice.test"))
@@ -456,11 +457,244 @@ struct OmniPaletteTests {
         model.handleQueryChange("team drives")
         #expect(model.matchingLocations.map(\.source) == [.account(did: alice.did, destination: .teamDrives)])
 
+        model.handleQueryChange("sync & vault")
+        #expect(model.matchingLocations.map(\.source) == [.account(did: alice.did, destination: .syncAndVault)])
+
         model.handleQueryChange("alice starred")
         #expect(model.matchingLocations.map(\.source) == [.account(did: alice.did, destination: .driveStarred)])
 
         model.handleQueryChange("public records")
         #expect(model.matchingLocations.isEmpty)
+    }
+
+    // MARK: - Mode-Aware Gating, Share Deep Links & Drive-First Space Routing
+
+    @MainActor
+    @Test("standard mode hides developer intent chips and protocol placeholder copy while developer mode restores them")
+    func modeAwareIntentChipsAndPlaceholders() {
+        let standardModel = OmniPaletteModel(rows: [], showDeveloperTools: false, debounceDuration: .zero)
+        #expect(standardModel.visibleIntents == [.general, .addAccount])
+        #expect(!OmniPaletteIntent.general.placeholder(showDeveloperTools: false).contains("at:space/"))
+        #expect(!OmniPaletteIntent.general.placeholder(showDeveloperTools: false).contains("DID"))
+
+        let explicitSpaceModel = OmniPaletteModel(
+            rows: [],
+            intent: .openSpace,
+            showDeveloperTools: false,
+            debounceDuration: .zero
+        )
+        #expect(explicitSpaceModel.visibleIntents == [.general, .openSpace, .addAccount])
+
+        let devModel = OmniPaletteModel(rows: [], showDeveloperTools: true, debounceDuration: .zero)
+        #expect(devModel.visibleIntents == [.general, .openPublicRepository, .openSpace, .addAccount])
+        #expect(OmniPaletteIntent.general.placeholder(showDeveloperTools: true).contains("at:space/"))
+    }
+
+    @MainActor
+    @Test("standard mode omits public repository actions and gates non-Drive Spaces with an inline explanation")
+    func standardModeResolutionActionGating() {
+        let accountDID = "did:plc:4hqjfn7m6n5hno3doamuhgef"
+        let otherDID = "did:plc:z72i7hdynmk6r22z27h6tvur"
+        let rows = DriveSidebarProjection.rows(
+            accounts: [.init(did: accountDID, handle: "alice.example")],
+            openedRepositories: [],
+            showDeveloperTools: false
+        )
+        let model = OmniPaletteModel(rows: rows, showDeveloperTools: false, debounceDuration: .zero)
+        model.selectedSpaceAccountDID = accountDID
+
+        // Handles offer only Sign In (no Open Public Repository).
+        model.handleQueryChange("bob.example.com")
+        #expect(model.resolutionActions.map(\.id) == [.signInAccount("bob.example.com")])
+        #expect(model.effectiveHighlightedRowID == .signInAccount("bob.example.com"))
+
+        // Bare DIDs offer no public repository action in standard mode.
+        model.handleQueryChange(otherDID)
+        #expect(model.resolutionActions.isEmpty)
+
+        // Drive share, Team Drive, and owned personal library Spaces remain openable in standard mode.
+        let shareURI = "at:space/\(otherDID)/\(SpaceDriveStorage.shareType)/share01"
+        model.handleQueryChange(shareURI)
+        #expect(model.resolutionActions.map(\.id) == [.openSpace(shareURI)])
+        #expect(model.developerToolsRequiredMessage == nil)
+
+        let teamURI = "at:space/\(otherDID)/\(DriveV3GroupHost.teamDriveSpaceType)/team01"
+        model.handleQueryChange(teamURI)
+        #expect(model.resolutionActions.map(\.id) == [.openSpace(teamURI)])
+        #expect(model.developerToolsRequiredMessage == nil)
+
+        let ownPersonalURI = "at:space/\(accountDID)/\(SpaceDriveStorage.personalType)/self"
+        model.handleQueryChange(ownPersonalURI)
+        #expect(model.resolutionActions.map(\.id) == [.openSpace(ownPersonalURI)])
+        #expect(model.developerToolsRequiredMessage == nil)
+
+        // Another account's personal Drive Space requires Developer Tools.
+        let otherPersonalURI = "at:space/\(otherDID)/\(SpaceDriveStorage.personalType)/self"
+        model.handleQueryChange(otherPersonalURI)
+        #expect(model.resolutionActions.isEmpty)
+        #expect(model.developerToolsRequiredMessage != nil)
+        #expect(model.activeInlineError == model.developerToolsRequiredMessage)
+
+        // Generic non-Drive Space URIs are blocked with a clear inline notice until Developer Tools is enabled.
+        let genericSpaceURI = "at:space/\(otherDID)/space.swan.drive/self"
+        model.handleQueryChange(genericSpaceURI)
+        #expect(model.resolutionActions.isEmpty)
+        #expect(model.developerToolsRequiredMessage != nil)
+        #expect(model.activeInlineError != nil)
+
+        model.updateShowDeveloperTools(true)
+        #expect(model.developerToolsRequiredMessage == nil)
+        #expect(model.resolutionActions.map(\.id) == [.openSpace(genericSpaceURI)])
+    }
+
+    @MainActor
+    @Test("normalizes ATProtoDrive share deep links and rejects OAuth callback URLs")
+    func normalizesShareDeepLinksAndRejectsOAuthCallbacks() {
+        let authority = "did:plc:4hqjfn7m6n5hno3doamuhgef"
+        let canonicalShareURI = "at:space/\(authority)/\(SpaceDriveStorage.shareType)/share42"
+
+        let primaryLink = "blue.catbird.atprotodrive://share?uri=\(canonicalShareURI)"
+        let primaryParsed = OmniPaletteModel.normalizedIdentifierInput(from: primaryLink)
+        #expect(primaryParsed.normalized == canonicalShareURI)
+        #expect(primaryParsed.note == "ATProtoDrive Share Link")
+
+        let shortSchemeLink = "atprotodrive://share?uri=\(canonicalShareURI)"
+        let shortParsed = OmniPaletteModel.normalizedIdentifierInput(from: shortSchemeLink)
+        #expect(shortParsed.normalized == canonicalShareURI)
+        #expect(shortParsed.note == "ATProtoDrive Share Link")
+
+        let cleanPathLink = "blue.catbird.atprotodrive://share/\(authority)/share42"
+        let cleanPathParsed = OmniPaletteModel.normalizedIdentifierInput(from: cleanPathLink)
+        #expect(cleanPathParsed.normalized == canonicalShareURI)
+        #expect(cleanPathParsed.note == "ATProtoDrive Share Link")
+
+        let model = OmniPaletteModel(rows: [], showDeveloperTools: false, debounceDuration: .zero)
+        model.handleQueryChange(primaryLink)
+        #expect(model.extractedIdentifierNote == "ATProtoDrive Share Link")
+        #expect(model.resolutionActions.map(\.id) == [.openSpace(canonicalShareURI)])
+        #expect(model.effectiveHighlightedRowID == .openSpace(canonicalShareURI))
+
+        // OAuth callback URLs must be strictly rejected and yield no openable action.
+        let oauthCallback = "blue.catbird.atprotodrive:/callback?code=abc123&state=xyz&iss=https://bsky.social"
+        model.handleQueryChange(oauthCallback)
+        #expect(model.detectedIdentifier == nil)
+        #expect(model.extractedIdentifierNote == nil)
+        #expect(model.resolutionActions.isEmpty)
+    }
+
+    @MainActor
+    @Test("routes opened Spaces by spaceType to Shared with Me, Team Drives, My Drive, or raw Spaces inspector")
+    func routesOpenedSpacesBySpaceType() {
+        let accountDID = "did:plc:4hqjfn7m6n5hno3doamuhgef"
+        let groupDID = "did:plc:z72i7hdynmk6r22z27h6tvur"
+        let suiteName = "OmniPaletteSpaceRoutingTests.\(UUID().uuidString)"
+        let userDefaults = UserDefaults(suiteName: suiteName)!
+        defer { userDefaults.removePersistentDomain(forName: suiteName) }
+
+        let session = BrowserSession(selectedSource: .global(.localDrive))
+
+        // 1. Share Space routes directly to Shared with Me with BrowserPath.driveShareURI populated.
+        let shareURI = "at:space/\(groupDID)/\(SpaceDriveStorage.shareType)/share01"
+        let shareDest = OmniSpaceDestination.resolve(
+            spaceType: SpaceDriveStorage.shareType,
+            authorityDID: groupDID,
+            canonicalURI: shareURI,
+            accountDID: accountDID,
+            intent: .general,
+            showDeveloperTools: false
+        )
+        #expect(shareDest == .sharedDrive(uri: shareURI))
+        session.presentOmniPalette()
+        OmniSpaceDestination.apply(shareDest, accountDID: accountDID, session: session, userDefaults: userDefaults)
+        #expect(session.isLocationPickerPresented == false)
+        #expect(session.selectedSource == .account(did: accountDID, destination: .sharedDrive))
+        #expect(session.path?.driveShareURI == shareURI)
+
+        // 2. Team Drive Space persists in TeamDriveLocalStore and routes directly to Team Drives.
+        let teamURI = "at:space/\(groupDID)/\(DriveV3GroupHost.teamDriveSpaceType)/team01"
+        let teamDest = OmniSpaceDestination.resolve(
+            spaceType: DriveV3GroupHost.teamDriveSpaceType,
+            authorityDID: groupDID,
+            canonicalURI: teamURI,
+            accountDID: accountDID,
+            intent: .general,
+            showDeveloperTools: false
+        )
+        #expect(teamDest == .teamDrives(uri: teamURI))
+        session.presentOmniPalette()
+        OmniSpaceDestination.apply(teamDest, accountDID: accountDID, session: session, userDefaults: userDefaults)
+        #expect(session.isLocationPickerPresented == false)
+        #expect(session.selectedSource == .account(did: accountDID, destination: .teamDrives))
+        #expect(session.path?.driveTeamSpaceURI == teamURI)
+        #expect(TeamDriveLocalStore.loadCustomSpaceURIs(for: accountDID, userDefaults: userDefaults).contains(teamURI))
+
+        // 3. Owned personal library Space routes directly to My Drive.
+        let personalURI = "at:space/\(accountDID)/\(SpaceDriveStorage.personalType)/self"
+        let personalDest = OmniSpaceDestination.resolve(
+            spaceType: SpaceDriveStorage.personalType,
+            authorityDID: accountDID,
+            canonicalURI: personalURI,
+            accountDID: accountDID,
+            intent: .general,
+            showDeveloperTools: false
+        )
+        #expect(personalDest == .personalDrive)
+        session.presentOmniPalette()
+        OmniSpaceDestination.apply(personalDest, accountDID: accountDID, session: session, userDefaults: userDefaults)
+        #expect(session.selectedSource == .account(did: accountDID, destination: .drive))
+
+        // 4. Generic Space or explicit .openSpace intent in developer mode routes to raw Spaces inspector.
+        let genericURI = "at:space/\(groupDID)/space.swan.drive/self"
+        let genericDest = OmniSpaceDestination.resolve(
+            spaceType: "space.swan.drive",
+            authorityDID: groupDID,
+            canonicalURI: genericURI,
+            accountDID: accountDID,
+            intent: .general,
+            showDeveloperTools: true
+        )
+        #expect(genericDest == .rawSpacesInspector(uri: genericURI))
+        session.presentOmniPalette(intent: .openSpace)
+        OmniSpaceDestination.apply(genericDest, accountDID: accountDID, session: session, userDefaults: userDefaults)
+        #expect(session.selectedSource == .account(did: accountDID, destination: .spaces))
+        #expect(session.pendingOpenSpaceURI == genericURI)
+
+        let explicitDevShareDest = OmniSpaceDestination.resolve(
+            spaceType: SpaceDriveStorage.shareType,
+            authorityDID: groupDID,
+            canonicalURI: shareURI,
+            accountDID: accountDID,
+            intent: .openSpace,
+            showDeveloperTools: true
+        )
+        #expect(explicitDevShareDest == .rawSpacesInspector(uri: shareURI))
+    }
+
+    @MainActor
+    @Test("searching Sync & Vault in Omni-Palette lists one entry per connected account and omits disconnected accounts")
+    func omniPaletteMatchesSyncAndVaultPerConnectedAccount() {
+        let alice = SidebarAccountSummary(did: "did:plc:alice", handle: "alice.bsky.social")
+        let bob = SidebarAccountSummary(did: "did:plc:bob", handle: "bob.bsky.social")
+        let disconnected = SidebarAccountSummary(
+            did: "did:plc:offline",
+            handle: "offline.bsky.social",
+            isDisconnected: true,
+            disconnectSummary: "Session expired",
+            needsReconnect: true
+        )
+        let rows = DriveSidebarProjection.rows(
+            accounts: [alice, bob, disconnected],
+            openedRepositories: [],
+            showDeveloperTools: false
+        )
+        let model = OmniPaletteModel(rows: rows, debounceDuration: .zero)
+
+        model.handleQueryChange("Sync & Vault")
+        #expect(model.matchingLocations.map(\.source) == [
+            .account(did: alice.did, destination: .syncAndVault),
+            .account(did: bob.did, destination: .syncAndVault)
+        ])
+        #expect(model.matchingLocations.allSatisfy { $0.title == "Sync & Vault" && $0.symbolName == "lock.shield.fill" })
     }
 
     @MainActor
@@ -488,6 +722,7 @@ struct OmniPaletteTests {
                 rows: rows,
                 current: .global(.localDrive),
                 intent: .general,
+                showDeveloperTools: true,
                 onSelectLocation: { _ in }
             )
             .padding(24)

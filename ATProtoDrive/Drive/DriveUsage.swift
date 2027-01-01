@@ -278,6 +278,7 @@ struct DriveStorageLensView: View {
     var showLensSwitcher = false
     let close: () -> Void
     let reveal: (DriveItem) -> Void
+    var selectLens: ((DriveWorkspaceLens) -> Void)?
     var openDiagnostics: (() -> Void)?
     var exportSupportBundle: (() -> Void)?
 
@@ -292,6 +293,7 @@ struct DriveStorageLensView: View {
         model: DriveBrowser,
         location: String,
         showLensSwitcher: Bool = false,
+        selectLens: ((DriveWorkspaceLens) -> Void)? = nil,
         close: @escaping () -> Void,
         reveal: @escaping (DriveItem) -> Void,
         openDiagnostics: (() -> Void)? = nil,
@@ -300,6 +302,7 @@ struct DriveStorageLensView: View {
         self.model = model
         self.location = location
         self.showLensSwitcher = showLensSwitcher
+        self.selectLens = selectLens
         self.close = close
         self.reveal = reveal
         self.openDiagnostics = openDiagnostics
@@ -319,6 +322,7 @@ struct DriveStorageLensView: View {
                     model: model,
                     activeLens: .storage,
                     location: location,
+                    selectLens: selectLens,
                     close: close
                 )
                 Divider()
