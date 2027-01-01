@@ -149,6 +149,7 @@ struct DriveRoundTrip {
 
         try await encryptedSpaceRoundTrip(router: router, owner: owner, root: root, existingDrive: drive, existingBytes: updatedBytes(bytes))
         try await storageV3RoundTrip(router: router, owner: owner, root: root)
+        try await startOverRoundTrip(router: router, owner: owner)
         try await driveV3RoundTrip(router: router, owner: owner, root: root)
     }
 

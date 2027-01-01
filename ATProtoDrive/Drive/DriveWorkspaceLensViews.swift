@@ -7,6 +7,7 @@ struct DriveWorkspaceLensHeaderBar: View {
     @Bindable var model: DriveBrowser
     let activeLens: DriveWorkspaceLens
     let location: String
+    var selectLens: ((DriveWorkspaceLens) -> Void)?
     let close: () -> Void
 
     var body: some View {
@@ -33,16 +34,24 @@ struct DriveWorkspaceLensHeaderBar: View {
         .background(DriveTheme.workspaceCanvas)
     }
 
+    private func switchToLens(_ lens: DriveWorkspaceLens) {
+        if let selectLens {
+            selectLens(lens)
+        } else {
+            model.openLens(lens)
+        }
+    }
+
     private var lensSwitcher: some View {
         HStack(spacing: 2) {
             if model.supportsSyncAndVaultLenses {
                 lensTabButton(title: "Offline Sync", isSelected: activeLens == .offlineSync) {
-                    model.openLens(.offlineSync)
+                    switchToLens(.offlineSync)
                 }
             }
             if model.supportsVaultLens {
                 lensTabButton(title: "Labyrinth Vault", isSelected: activeLens == .vault) {
-                    model.openLens(.vault)
+                    switchToLens(.vault)
                 }
             }
             if model.supportsSyncAndVaultLenses && model.rolledBack {
@@ -51,7 +60,7 @@ struct DriveWorkspaceLensHeaderBar: View {
                 }
             }
             lensTabButton(title: "Storage", isSelected: activeLens == .storage) {
-                model.openLens(.storage)
+                switchToLens(.storage)
             }
         }
         .padding(3)
@@ -157,6 +166,7 @@ struct DriveOfflineSyncLensView: View {
     enum AvailabilityFilter: String, CaseIterable, Identifiable, Sendable {
         case all = "All"
         case pinned = "Pinned"
+        case cached = "Cached"
         case cloudOnly = "Cloud Only"
 
         var id: String { rawValue }
@@ -165,6 +175,7 @@ struct DriveOfflineSyncLensView: View {
     struct DerivedState: Sendable {
         struct FilterKey: Equatable, Sendable {
             let pinnedIDs: Set<UUID>
+            let cachedIDs: Set<UUID>
             let availability: AvailabilityFilter
             let query: String
         }
@@ -172,9 +183,12 @@ struct DriveOfflineSyncLensView: View {
         private(set) var loadedCatalogVersion: UInt64?
         private(set) var sortedActiveItems: [DriveItem] = []
         private(set) var folderSizes: [UUID: Int64] = [:]
+        private(set) var effectivePinnedIDs: Set<UUID> = []
         private(set) var visibleItems: [DriveItem] = []
         private(set) var totalPinnedCount = 0
+        private(set) var totalCachedCount = 0
         private(set) var totalCloudOnlyCount = 0
+        private var catalogIndex: DriveCatalogIndex = .empty
         private var lastFilterKey: FilterKey?
 
         /// Rebuilds the sorted active list, folder sizes, filtered subset, and summary counts
@@ -185,18 +199,20 @@ struct DriveOfflineSyncLensView: View {
             version: UInt64,
             index: DriveCatalogIndex,
             pinnedIDs: Set<UUID>,
+            cachedIDs: Set<UUID> = [],
             availability: AvailabilityFilter,
             query: String
         ) -> Bool {
             guard loadedCatalogVersion != version else {
-                syncFilter(pinnedIDs: pinnedIDs, availability: availability, query: query)
+                syncFilter(pinnedIDs: pinnedIDs, cachedIDs: cachedIDs, availability: availability, query: query)
                 return false
             }
+            catalogIndex = index
             sortedActiveItems = DriveOfflineSyncLensView.sortedActiveItems(in: index)
             folderSizes = DriveOfflineSyncLensView.folderLogicalSizes(in: index)
             loadedCatalogVersion = version
             lastFilterKey = nil
-            syncFilter(pinnedIDs: pinnedIDs, availability: availability, query: query)
+            syncFilter(pinnedIDs: pinnedIDs, cachedIDs: cachedIDs, availability: availability, query: query)
             return true
         }
 
@@ -206,24 +222,38 @@ struct DriveOfflineSyncLensView: View {
         @discardableResult
         mutating func syncFilter(
             pinnedIDs: Set<UUID>,
+            cachedIDs: Set<UUID> = [],
             availability: AvailabilityFilter,
             query: String
         ) -> Bool {
             guard loadedCatalogVersion != nil else { return false }
-            let key = FilterKey(pinnedIDs: pinnedIDs, availability: availability, query: query)
+            let key = FilterKey(pinnedIDs: pinnedIDs, cachedIDs: cachedIDs, availability: availability, query: query)
             guard lastFilterKey != key else { return false }
+            let resolvedPinnedIDs = DriveOfflineSyncLensView.effectivePinnedIDs(
+                for: sortedActiveItems,
+                pinnedIDs: pinnedIDs,
+                in: catalogIndex
+            )
+            effectivePinnedIDs = resolvedPinnedIDs
             visibleItems = DriveOfflineSyncLensView.filterItems(
                 sortedActiveItems,
-                pinnedIDs: pinnedIDs,
+                pinnedIDs: resolvedPinnedIDs,
+                cachedIDs: cachedIDs,
                 availability: availability,
                 query: query
             )
             var pinnedCount = 0
-            for item in sortedActiveItems where pinnedIDs.contains(item.id) {
-                pinnedCount += 1
+            var cachedCount = 0
+            for item in sortedActiveItems {
+                if resolvedPinnedIDs.contains(item.id) {
+                    pinnedCount += 1
+                } else if cachedIDs.contains(item.id) {
+                    cachedCount += 1
+                }
             }
             totalPinnedCount = pinnedCount
-            totalCloudOnlyCount = max(0, sortedActiveItems.count - pinnedCount)
+            totalCachedCount = cachedCount
+            totalCloudOnlyCount = max(0, sortedActiveItems.count - pinnedCount - cachedCount)
             lastFilterKey = key
             return true
         }
@@ -231,10 +261,13 @@ struct DriveOfflineSyncLensView: View {
         mutating func clear() {
             guard loadedCatalogVersion != nil else { return }
             loadedCatalogVersion = nil
+            catalogIndex = .empty
             sortedActiveItems = []
             folderSizes = [:]
+            effectivePinnedIDs = []
             visibleItems = []
             totalPinnedCount = 0
+            totalCachedCount = 0
             totalCloudOnlyCount = 0
             lastFilterKey = nil
         }
@@ -250,10 +283,12 @@ struct DriveOfflineSyncLensView: View {
         let filterText: String
         let availabilityFilter: AvailabilityFilter
         let pinnedIDs: Set<UUID>
+        let cachedIDs: Set<UUID>
     }
 
     @Bindable var model: DriveBrowser
     let location: String
+    var selectLens: ((DriveWorkspaceLens) -> Void)?
     let close: () -> Void
     let reveal: (DriveItem) -> Void
 
@@ -317,6 +352,7 @@ struct DriveOfflineSyncLensView: View {
     nonisolated static func filterItems(
         _ items: [DriveItem],
         pinnedIDs: Set<UUID>,
+        cachedIDs: Set<UUID> = [],
         availability: AvailabilityFilter,
         query: String
     ) -> [DriveItem] {
@@ -325,11 +361,26 @@ struct DriveOfflineSyncLensView: View {
             switch availability {
             case .all: break
             case .pinned: guard pinnedIDs.contains(item.id) else { return false }
-            case .cloudOnly: guard !pinnedIDs.contains(item.id) else { return false }
+            case .cached: guard !pinnedIDs.contains(item.id) && cachedIDs.contains(item.id) else { return false }
+            case .cloudOnly: guard !pinnedIDs.contains(item.id) && !cachedIDs.contains(item.id) else { return false }
             }
             if trimmed.isEmpty { return true }
             return item.name.localizedStandardContains(trimmed)
         }
+    }
+
+    /// Resolves effective pinned item IDs (including items inheriting pin state from an ancestor folder) using pre-indexed ancestors.
+    nonisolated static func effectivePinnedIDs(
+        for items: [DriveItem],
+        pinnedIDs: Set<UUID>,
+        in index: DriveCatalogIndex
+    ) -> Set<UUID> {
+        guard !pinnedIDs.isEmpty else { return [] }
+        var resolved: Set<UUID> = []
+        for item in items where pinnedIDs.contains(item.id) || index.ancestors(of: item).contains(where: { pinnedIDs.contains($0.id) }) {
+            resolved.insert(item.id)
+        }
+        return resolved
     }
 
     private var catalogRefreshKey: CatalogRefreshKey {
@@ -346,12 +397,13 @@ struct DriveOfflineSyncLensView: View {
 
     private var filterRefreshKey: FilterRefreshKey {
         guard model.offlineStatus != nil else {
-            return FilterRefreshKey(filterText: "", availabilityFilter: .all, pinnedIDs: [])
+            return FilterRefreshKey(filterText: "", availabilityFilter: .all, pinnedIDs: [], cachedIDs: [])
         }
         return FilterRefreshKey(
             filterText: filterText,
             availabilityFilter: availabilityFilter,
-            pinnedIDs: model.pinnedOfflineItemIDs
+            pinnedIDs: model.pinnedOfflineItemIDs,
+            cachedIDs: model.cachedOfflineItemIDs
         )
     }
 
@@ -365,6 +417,7 @@ struct DriveOfflineSyncLensView: View {
                 model: model,
                 activeLens: .offlineSync,
                 location: location,
+                selectLens: selectLens,
                 close: close
             )
             Divider()
@@ -401,6 +454,7 @@ struct DriveOfflineSyncLensView: View {
                     version: newKey.catalogVersion,
                     index: model.catalogIndex,
                     pinnedIDs: model.pinnedOfflineItemIDs,
+                    cachedIDs: model.cachedOfflineItemIDs,
                     availability: availabilityFilter,
                     query: filterText
                 )
@@ -412,6 +466,7 @@ struct DriveOfflineSyncLensView: View {
             guard model.offlineStatus != nil else { return }
             derivedState.syncFilter(
                 pinnedIDs: key.pinnedIDs,
+                cachedIDs: key.cachedIDs,
                 availability: key.availabilityFilter,
                 query: key.filterText
             )
@@ -432,6 +487,7 @@ struct DriveOfflineSyncLensView: View {
                     totalCount: allCount,
                     visibleCount: visibleItems.count,
                     pinnedCount: derivedState.totalPinnedCount,
+                    cachedCount: derivedState.totalCachedCount,
                     cloudOnlyCount: derivedState.totalCloudOnlyCount
                 )
                 Divider()
@@ -482,11 +538,19 @@ struct DriveOfflineSyncLensView: View {
                                 if index > 0 {
                                     Divider().padding(.leading, 48)
                                 }
+                                let availability: DriveOfflineAvailability = if derivedState.effectivePinnedIDs.contains(item.id) {
+                                    .pinned
+                                } else if model.cachedOfflineItemIDs.contains(item.id) {
+                                    .cached
+                                } else {
+                                    .cloudOnly
+                                }
                                 DriveOfflineSyncRowView(
                                     item: item,
                                     catalogIndex: model.catalogIndex,
-                                    isPinned: model.pinnedOfflineItemIDs.contains(item.id),
+                                    availability: availability,
                                     isToggling: model.togglingOfflineItemIDs.contains(item.id),
+                                    isPendingUpload: availability == .cached && model.isItemPendingUpload(item),
                                     isEncrypted: model.isEncrypted,
                                     isBusy: model.busy != nil,
                                     lastSync: status.lastSync,
@@ -512,6 +576,7 @@ struct DriveOfflineSyncLensView: View {
         totalCount: Int,
         visibleCount: Int,
         pinnedCount: Int,
+        cachedCount: Int,
         cloudOnlyCount: Int
     ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -566,6 +631,7 @@ struct DriveOfflineSyncLensView: View {
             HStack(spacing: 8) {
                 filterPill(.all, count: totalCount)
                 filterPill(.pinned, count: pinnedCount)
+                filterPill(.cached, count: cachedCount)
                 filterPill(.cloudOnly, count: cloudOnlyCount)
 
                 Spacer(minLength: 12)
@@ -755,8 +821,9 @@ struct DriveOfflineSyncLensView: View {
 struct DriveOfflineSyncRowView: View {
     let item: DriveItem
     let catalogIndex: DriveCatalogIndex
-    let isPinned: Bool
+    let availability: DriveOfflineAvailability
     let isToggling: Bool
+    let isPendingUpload: Bool
     let isEncrypted: Bool
     let isBusy: Bool
     let lastSync: Date
@@ -765,6 +832,18 @@ struct DriveOfflineSyncRowView: View {
     let setPinned: (Bool) -> Void
 
     @State private var isHovered = false
+
+    private var isPinned: Bool {
+        availability == .pinned
+    }
+
+    private var availabilityLabel: String {
+        switch availability {
+        case .pinned: "Pinned"
+        case .cached: "Cached"
+        case .cloudOnly: "Cloud Only"
+        }
+    }
 
     nonisolated static func subtitlePath(for item: DriveItem, in index: DriveCatalogIndex) -> String? {
         let path = index.parentLocationPath(for: item, compact: true)
@@ -799,6 +878,16 @@ struct DriveOfflineSyncRowView: View {
                 }
                 Spacer(minLength: 4)
                 if isHovered {
+                    if availability == .cached && !isToggling && !isPendingUpload {
+                        Button("Free Space") {
+                            setPinned(false)
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .disabled(isBusy)
+                        .help("Remove local cached copy of \(item.name)")
+                    }
                     Button("Reveal") {
                         reveal()
                     }
@@ -828,7 +917,7 @@ struct DriveOfflineSyncRowView: View {
                     .controlSize(.mini)
                     .disabled(isBusy)
                 }
-                Text(isPinned ? "Pinned" : "Cloud Only")
+                Text(availabilityLabel)
                     .font(.caption)
                     .foregroundStyle(isPinned ? .primary : .secondary)
             }
@@ -873,6 +962,7 @@ struct DriveOfflineSyncRowView: View {
 struct DriveLabyrinthVaultLensView: View {
     @Bindable var model: DriveBrowser
     let location: String
+    var selectLens: ((DriveWorkspaceLens) -> Void)?
     let close: () -> Void
 
     var body: some View {
@@ -881,6 +971,7 @@ struct DriveLabyrinthVaultLensView: View {
                 model: model,
                 activeLens: .vault,
                 location: location,
+                selectLens: selectLens,
                 close: close
             )
             Divider()
@@ -929,10 +1020,16 @@ private struct LabyrinthVaultInlineContent: View {
     @Bindable var model: DriveBrowser
     let location: String
     let compactInspector: Bool
+    var authenticator: (any DeviceOwnerAuthenticating)?
+    var revealTimeout: Duration = .seconds(60)
 
     @State private var descriptor: DriveSpaceVaultDescriptor?
     @State private var hasStoredKeychainCode = false
     @State private var revealedCode: String?
+    @State private var revealAuthMethod: DeviceOwnerAuthenticationMethod?
+    @State private var revealAutoHideTask: Task<Void, Never>?
+    @State private var authNotice: String?
+    @State private var isAuthenticating = false
     @State private var showingVerify = false
     @State private var verifyCode = LabyrinthRecoveryCode()
     @State private var verifyValidationMessage: String?
@@ -1073,14 +1170,32 @@ private struct LabyrinthVaultInlineContent: View {
             Divider()
         }
 
+        if let authNotice {
+            Label(authNotice, systemImage: "exclamationmark.shield")
+                .font(.callout)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
         if let revealedCode {
-            LabyrinthRevealedCodeCard(
-                rawCode: revealedCode,
-                accountHandle: model.teamDrive?.groupHandle ?? model.account?.handle,
-                spaceURI: model.spaceStorage?.spaceURI,
-                compact: compactInspector,
-                onHide: { self.revealedCode = nil }
-            )
+            VStack(alignment: .leading, spacing: 6) {
+                if let method = revealAuthMethod {
+                    HStack {
+                        Spacer()
+                        Label(method.verifiedLabel, systemImage: method.symbolName)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(DriveTheme.encryptedGreen)
+                    }
+                }
+                LabyrinthRevealedCodeCard(
+                    rawCode: revealedCode,
+                    accountHandle: model.teamDrive?.groupHandle ?? model.account?.handle,
+                    spaceURI: model.spaceStorage?.spaceURI,
+                    title: "Recovery code (auto-hides after 60 seconds):",
+                    compact: compactInspector,
+                    onHide: { hideRevealedCode() }
+                )
+            }
         } else {
             vaultActionButtons
         }
@@ -1125,24 +1240,14 @@ private struct LabyrinthVaultInlineContent: View {
     @ViewBuilder
     private var vaultActionButtons: some View {
         let revealButton = Button {
-            Task {
-                do {
-                    model.clearError(for: .workspace)
-                    revealedCode = try await model.storedRecoveryCode()
-                    showingVerify = false
-                    confirmingLock = false
-                    verifyCode.clear()
-                    verificationStatus = nil
-                } catch {
-                    model.recordError(DriveBrowser.describe(error), in: .workspace)
-                }
-            }
+            Task { await authenticateAndRevealRecoveryCode() }
         } label: {
             Label("Reveal Recovery Code", systemImage: "eye")
                 .frame(maxWidth: compactInspector ? .infinity : nil)
         }
         .buttonStyle(.bordered)
         .controlSize(.regular)
+        .disabled(isAuthenticating || model.busy != nil || !hasStoredKeychainCode)
 
         let verifyButton = Button {
             showingVerify.toggle()
@@ -1393,15 +1498,74 @@ private struct LabyrinthVaultInlineContent: View {
 
     private func refreshStoredKeychainStatus() async {
         do {
-            hasStoredKeychainCode = try await model.storedRecoveryCode() != nil
+            hasStoredKeychainCode = try await model.hasStoredRecoveryCode()
         } catch {
             hasStoredKeychainCode = false
             model.recordError(DriveBrowser.describe(error), in: .workspace)
         }
     }
 
-    private func clearAllTransientBuffers() {
+    private func hideRevealedCode() {
+        revealAutoHideTask?.cancel()
+        revealAutoHideTask = nil
         revealedCode = nil
+        revealAuthMethod = nil
+    }
+
+    private func scheduleRevealAutoHide() {
+        revealAutoHideTask?.cancel()
+        let timeout = revealTimeout
+        revealAutoHideTask = Task {
+            do {
+                try await Task.sleep(for: timeout)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            revealedCode = nil
+            revealAuthMethod = nil
+            revealAutoHideTask = nil
+        }
+    }
+
+    private func authenticateAndRevealRecoveryCode() async {
+        guard !isAuthenticating else { return }
+        isAuthenticating = true
+        defer { isAuthenticating = false }
+        model.clearError(for: .workspace)
+        authNotice = nil
+        do {
+            let outcome = try await model.revealStoredRecoveryCode(
+                reason: "reveal your \(location) recovery code",
+                authenticator: authenticator
+            )
+            switch outcome {
+            case .revealed(let secret, let method):
+                revealedCode = secret
+                revealAuthMethod = method
+                showingVerify = false
+                confirmingLock = false
+                verifyCode.clear()
+                verifyValidationMessage = nil
+                verificationStatus = nil
+                scheduleRevealAutoHide()
+            case .unavailable(let message):
+                hasStoredKeychainCode = false
+                hideRevealedCode()
+                authNotice = message
+            case .denied(let message):
+                hideRevealedCode()
+                authNotice = message
+            }
+        } catch {
+            hideRevealedCode()
+            model.recordError(DriveBrowser.describe(error), in: .workspace)
+        }
+    }
+
+    private func clearAllTransientBuffers() {
+        hideRevealedCode()
+        authNotice = nil
         showingVerify = false
         confirmingLock = false
         hasPendingEdits = false
@@ -1440,11 +1604,11 @@ private struct LabyrinthVaultInlineContent: View {
     }
 
     private func importCodeForVerification() {
-        guard let result = LabyrinthRecoveryFileImporter.importRecoveryCode() else { return }
+        guard let result = LabyrinthRecoveryFileImporter.importRecoveryCard() else { return }
         switch result {
-        case .success(let parsed):
-            verifyCode = parsed
-            verifyValidationMessage = nil
+        case .success(let card):
+            verifyCode = card.code
+            verifyValidationMessage = card.mismatch(with: model.recoveryCardDestination)
             verificationStatus = nil
         case .failure(let error):
             verifyValidationMessage = error.message

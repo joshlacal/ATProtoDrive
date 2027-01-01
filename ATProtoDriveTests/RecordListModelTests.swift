@@ -804,3 +804,114 @@ struct RecordListModelTests {
         #expect(model.rows.first?.rkey == "servergen1")
     }
 }
+
+extension RecordListModel {
+    /// Extracts blob references (CIDs / links) from a JSON string or value container where `$type` or type indicates blob.
+    nonisolated static func extractBlobRefs(from container: ATProtocolUnknown?) -> [String] {
+        extractBlobEntries(from: container).map(\.cid)
+    }
+
+    /// Builds the full XRPC URL for `com.atproto.space.listRecords` on a member's PDS host.
+    nonisolated static func makeListRecordsURL(
+        pdsHost: URL,
+        space: SpaceRef,
+        repoDID: String,
+        collection: String? = nil,
+        cursor: String? = nil,
+        limit: Int? = nil
+    ) -> URL? {
+        guard var components = URLComponents(url: pdsHost, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+
+        var path = components.path
+        if path.hasSuffix("/") {
+            path.removeLast()
+        }
+        path += "/xrpc/com.atproto.space.listRecords"
+        components.path = path
+
+        var queryItems = [
+            URLQueryItem(name: "space", value: space.uriString()),
+            URLQueryItem(name: "repo", value: repoDID)
+        ]
+
+        if let collection, !collection.isEmpty {
+            queryItems.append(URLQueryItem(name: "collection", value: collection))
+        }
+        if let cursor, !cursor.isEmpty {
+            queryItems.append(URLQueryItem(name: "cursor", value: cursor))
+        }
+        if let limit {
+            queryItems.append(URLQueryItem(name: "limit", value: String(limit)))
+        }
+
+        components.queryItems = queryItems
+        return components.url
+    }
+
+    /// Builds the full XRPC URL for `com.atproto.space.getLatestCommit` on a member's PDS host.
+    nonisolated static func makeGetLatestCommitURL(
+        pdsHost: URL,
+        space: SpaceRef,
+        repoDID: String
+    ) -> URL? {
+        guard var components = URLComponents(url: pdsHost, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+
+        var path = components.path
+        if path.hasSuffix("/") {
+            path.removeLast()
+        }
+        path += "/xrpc/com.atproto.space.getLatestCommit"
+        components.path = path
+
+        components.queryItems = [
+            URLQueryItem(name: "space", value: space.uriString()),
+            URLQueryItem(name: "repo", value: repoDID)
+        ]
+
+        return components.url
+    }
+
+    /// Pure pagination helper: repeatedly invokes `fetchPage` following `output.cursor` until nil,
+    /// decoding `ComAtprotoSpaceListRecords.Output` and protecting against duplicate-cursor loops.
+    nonisolated static func fetchAllRecords(
+        fetchPage: @Sendable (_ cursor: String?) async throws -> (responseCode: Int, data: Data)
+    ) async throws -> [ComAtprotoSpaceListRecords.Record] {
+        var allRecords: [ComAtprotoSpaceListRecords.Record] = []
+        var nextCursor: String?
+        var seenCursors = Set<String>()
+
+        while true {
+            let (statusCode, data) = try await fetchPage(nextCursor)
+
+            guard (200...299).contains(statusCode) else {
+                if let genericError = ATProtoErrorParser.parseGeneric(data: data, statusCode: statusCode) {
+                    throw genericError
+                }
+                throw ATProtoXRPCError(
+                    error: "XRPCError_\(statusCode)",
+                    message: "HTTP \(statusCode)",
+                    statusCode: statusCode
+                )
+            }
+
+            let output = try JSONDecoder().decode(ComAtprotoSpaceListRecords.Output.self, from: data)
+            allRecords.append(contentsOf: output.records)
+
+            guard let cursor = output.cursor, !cursor.isEmpty else {
+                break
+            }
+
+            if seenCursors.contains(cursor) {
+                break
+            }
+            seenCursors.insert(cursor)
+            nextCursor = cursor
+        }
+
+        return allRecords
+    }
+}

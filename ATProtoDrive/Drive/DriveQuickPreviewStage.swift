@@ -3,6 +3,7 @@ import ImageIO
 import PDFKit
 import QuickLookUI
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Preview Routing & Zoom State Helpers
 
@@ -115,15 +116,24 @@ struct DrivePreviewZoom: Equatable, Sendable {
 /// AppKit QLPreviewView wrapper hosted inside the inline Quick-Preview Stage.
 struct DriveQLPreviewRepresentable: NSViewRepresentable {
     let url: URL?
+    let autostarts: Bool
+
+    init(url: URL?, autostarts: Bool = false) {
+        self.url = url
+        self.autostarts = autostarts
+    }
 
     func makeNSView(context: Context) -> QLPreviewView {
         let view = QLPreviewView(frame: .zero, style: .normal) ?? QLPreviewView()
-        view.autostarts = true
+        view.autostarts = autostarts
         view.previewItem = url as NSURL?
         return view
     }
 
     func updateNSView(_ nsView: QLPreviewView, context: Context) {
+        if nsView.autostarts != autostarts {
+            nsView.autostarts = autostarts
+        }
         let current = nsView.previewItem?.previewItemURL
         if current != url {
             nsView.previewItem = url as NSURL?
@@ -255,6 +265,13 @@ private struct DecodedImagePreview: Sendable {
     let hasAlpha: Bool
 }
 
+/// Transfers a freshly parsed `PDFDocument` from background decoding to `@MainActor`
+/// with exclusive ownership and no further off-main mutations after return.
+struct DecodedPDFPreview: @unchecked Sendable {
+    let document: PDFDocument
+    let pageCount: Int
+}
+
 struct DecodedTextPreview: Sendable, Equatable {
     let text: String
     let lines: [String]
@@ -350,9 +367,10 @@ enum DriveQuickPreviewText {
 private enum PreparedPreviewContent {
     case loading
     case image(DecodedImagePreview)
-    case pdf(PDFDocument)
+    case pdf(DecodedPDFPreview)
     case text(DecodedTextPreview)
     case quickLook(URL)
+    case blocked(DrivePreviewTrustPolicy.PreviewBlockedNotice)
 }
 
 // MARK: - Inline Quick-Preview Stage
@@ -394,6 +412,15 @@ struct DriveQuickPreviewStage: View {
         case .image, .pdf: true
         default: false
         }
+    }
+
+    private var canPopOutToQuickLook: Bool {
+        guard model.preview != nil, model.blockedPreviewNotice == nil else { return false }
+        if case .blocked = prepared { return false }
+        if model.trustOrigin.enforcesPassivePreviewAllowlist {
+            return DrivePreviewTrustPolicy.isSafePreviewFileName(item.name, contentType: item.contentType)
+        }
+        return true
     }
 
     private struct PreviewLoadKey: Equatable {
@@ -455,8 +482,8 @@ struct DriveQuickPreviewStage: View {
 
             Spacer(minLength: 8)
 
-            if case .pdf(let document) = prepared, document.pageCount > 1 {
-                pdfPageControls(pageCount: document.pageCount)
+            if case .pdf(let decoded) = prepared, decoded.pageCount > 1 {
+                pdfPageControls(pageCount: decoded.pageCount)
             }
 
             if supportsZoomControls {
@@ -500,8 +527,12 @@ struct DriveQuickPreviewStage: View {
                     Task { await model.preparePopOutPreview() }
                 }
                 .controlSize(.small)
-                .disabled(model.preview == nil)
-                .help("Open in system Quick Look")
+                .disabled(!canPopOutToQuickLook)
+                .help(
+                    canPopOutToQuickLook
+                        ? "Open in system Quick Look"
+                        : "Quick Look Pop Out is disabled for this file type from \(model.trustOrigin.sourceDescription)"
+                )
             }
 
             Button {
@@ -635,6 +666,8 @@ struct DriveQuickPreviewStage: View {
             folderPreview
         } else if item.fileExtension == DriveArchive.fileExtension {
             archivePreview
+        } else if let blocked = model.blockedPreviewNotice {
+            blockedPreview(blocked)
         } else {
             switch model.previewState {
             case .ready(let url):
@@ -663,9 +696,9 @@ struct DriveQuickPreviewStage: View {
             case .image(let decoded):
                 imagePreview(decoded)
                     .transition(reduceMotion ? .identity : .opacity)
-            case .pdf(let document):
+            case .pdf(let decoded):
                 DrivePDFPreviewRepresentable(
-                    document: document,
+                    document: decoded.document,
                     currentPageIndex: $pdfPageIndex,
                     zoom: $zoom,
                     navigationRequest: pdfNavigationRequest,
@@ -677,7 +710,10 @@ struct DriveQuickPreviewStage: View {
                 textPreview(decoded)
                     .transition(reduceMotion ? .identity : .opacity)
             case .quickLook(let qlURL):
-                DriveQLPreviewRepresentable(url: qlURL)
+                DriveQLPreviewRepresentable(
+                    url: qlURL,
+                    autostarts: model.trustOrigin.allowsPreviewAutostart
+                )
                     .id(qlURL)
                     .clipShape(RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
                     .overlay(
@@ -686,9 +722,28 @@ struct DriveQuickPreviewStage: View {
                     )
                     .padding(12)
                     .transition(reduceMotion ? .identity : .opacity)
+            case .blocked(let notice):
+                blockedPreview(notice)
+                    .transition(reduceMotion ? .identity : .opacity)
             }
         }
         .animation(DriveTheme.Motion.quick(reduceMotion: reduceMotion), value: contentTransitionTag(url: url))
+    }
+
+    private func blockedPreview(_ blocked: DrivePreviewTrustPolicy.PreviewBlockedNotice) -> some View {
+        ContentUnavailableView {
+            Label(blocked.title, systemImage: "shield.lefthalf.filled")
+        } description: {
+            Text(blocked.message)
+                .frame(maxWidth: 420)
+        } actions: {
+            Button("Save to Finder…", systemImage: "arrow.down.doc") {
+                if let directory = DrivePanels.directory("Save Here") {
+                    model.export(ids: [item.id], to: directory)
+                }
+            }
+            .buttonStyle(.borderedProminent)
+        }
     }
 
     private var archivePreview: some View {
@@ -725,6 +780,7 @@ struct DriveQuickPreviewStage: View {
         case .pdf: "pdf-\(url.path)"
         case .text: "text-\(url.path)"
         case .quickLook: "ql-\(url.path)"
+        case .blocked: "blocked-\(url.path)"
         }
     }
 
@@ -1106,12 +1162,12 @@ struct DriveQuickPreviewStage: View {
         switch prepared {
         case .image(let decoded):
             return "\(decoded.pixelWidth.formatted()) × \(decoded.pixelHeight.formatted()) px"
-        case .pdf(let document):
-            let count = document.pageCount
+        case .pdf(let decoded):
+            let count = decoded.pageCount
             return count == 1 ? "1 page" : "\(count.formatted()) pages"
         case .text(let decoded):
             return decoded.lineCount == 1 ? "1 line" : "\(decoded.lineCount.formatted()) lines"
-        case .loading, .quickLook:
+        case .loading, .quickLook, .blocked:
             return nil
         }
     }
@@ -1124,11 +1180,19 @@ struct DriveQuickPreviewStage: View {
             return
         }
         let kind = previewKind
+        let origin = model.trustOrigin
+        let fileName = item.name
+        let contentType = item.contentType
         switch kind {
         case .folder:
             prepared = .loading
         case .quickLook:
-            prepared = .quickLook(url)
+            prepared = await quickLookOrBlocked(
+                url: url,
+                fileName: fileName,
+                contentType: contentType,
+                origin: origin
+            )
         case .image:
             prepared = .loading
             let decoded = await Task.detached(priority: .userInitiated) {
@@ -1138,18 +1202,28 @@ struct DriveQuickPreviewStage: View {
             if let decoded {
                 prepared = .image(decoded)
             } else {
-                prepared = .quickLook(url)
+                prepared = await quickLookOrBlocked(
+                    url: url,
+                    fileName: fileName,
+                    contentType: contentType,
+                    origin: origin
+                )
             }
         case .pdf:
             prepared = .loading
-            let pdfData = await Task.detached(priority: .userInitiated) {
-                try? Data(contentsOf: url, options: .mappedIfSafe)
+            let decoded = await Task.detached(priority: .userInitiated) {
+                Self.decodePDF(at: url)
             }.value
             guard !Task.isCancelled else { return }
-            if let pdfData, let doc = PDFDocument(data: pdfData), !doc.isLocked, doc.pageCount > 0 {
-                prepared = .pdf(doc)
+            if let decoded {
+                prepared = .pdf(decoded)
             } else {
-                prepared = .quickLook(url)
+                prepared = await quickLookOrBlocked(
+                    url: url,
+                    fileName: fileName,
+                    contentType: contentType,
+                    origin: origin
+                )
             }
         case .text(let isMarkdown, let isJSON):
             prepared = .loading
@@ -1160,9 +1234,43 @@ struct DriveQuickPreviewStage: View {
             if let decoded {
                 prepared = .text(decoded)
             } else {
-                prepared = .quickLook(url)
+                prepared = await quickLookOrBlocked(
+                    url: url,
+                    fileName: fileName,
+                    contentType: contentType,
+                    origin: origin
+                )
             }
         }
+    }
+
+    private func quickLookOrBlocked(
+        url: URL,
+        fileName: String,
+        contentType: UTType,
+        origin: DriveTrustOrigin
+    ) async -> PreparedPreviewContent {
+        guard origin.enforcesPassivePreviewAllowlist else {
+            return .quickLook(url)
+        }
+        let allowed = await Task.detached(priority: .userInitiated) {
+            DrivePreviewTrustPolicy.isSafePreviewFile(
+                at: url,
+                fileName: fileName,
+                contentType: contentType
+            )
+        }.value
+        guard !Task.isCancelled else { return .loading }
+        if allowed {
+            return .quickLook(url)
+        }
+        return .blocked(
+            DrivePreviewTrustPolicy.blockedNotice(
+                for: fileName,
+                contentType: contentType,
+                origin: origin
+            )
+        )
     }
 
     nonisolated private static func decodeImage(at url: URL) -> DecodedImagePreview? {
@@ -1195,6 +1303,16 @@ struct DriveQuickPreviewStage: View {
             pixelHeight: originalHeight > 0 ? originalHeight : cgImage.height,
             hasAlpha: hasAlpha
         )
+    }
+
+    nonisolated static func decodePDF(at url: URL) -> DecodedPDFPreview? {
+        guard let pdfData = try? Data(contentsOf: url, options: .mappedIfSafe),
+              let doc = PDFDocument(data: pdfData),
+              !doc.isLocked,
+              doc.pageCount > 0 else {
+            return nil
+        }
+        return DecodedPDFPreview(document: doc, pageCount: doc.pageCount)
     }
 
     nonisolated private static func decodeText(at url: URL, isMarkdown: Bool, isJSON: Bool) -> DecodedTextPreview? {

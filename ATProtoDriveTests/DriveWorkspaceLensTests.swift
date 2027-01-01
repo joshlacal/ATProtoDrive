@@ -1,4 +1,5 @@
 import Foundation
+import Petrel
 import Testing
 @testable import ATProtoDrive
 
@@ -38,18 +39,62 @@ struct DriveWorkspaceLensTests {
         #expect(model.selection == [fileID])
     }
 
-    @MainActor @Test func sessionLensRequestTargetsAccountDriveAndIncrementsToken() {
-        let session = BrowserSession()
+    @MainActor @Test func sessionLensRequestTargetsSyncAndVaultDestinationAndRecordsHistory() {
+        let did = "did:plc:alice"
+        let session = BrowserSession(selectedSource: .account(did: did, destination: .drive))
         let beforeToken = session.requestedDriveLensToken
-        session.requestDriveLens(.offlineSync, for: "did:plc:alice")
 
-        #expect(session.selectedSource == .account(did: "did:plc:alice", destination: .drive))
+        session.requestDriveLens(.offlineSync, for: did)
+        #expect(session.selectedSource == .account(did: did, destination: .syncAndVault))
+        #expect(session.path?.resolvedSyncAndVaultLens == .offlineSync)
         #expect(session.requestedDriveLens == .offlineSync)
         #expect(session.requestedDriveLensToken == beforeToken + 1)
+        #expect(session.canGoBack)
 
-        session.requestDriveLens(.vault, for: "did:plc:alice")
+        session.requestDriveLens(.vault, for: did)
+        #expect(session.selectedSource == .account(did: did, destination: .syncAndVault))
+        #expect(session.path?.driveLens == DriveWorkspaceLens.vault.rawValue)
+        #expect(session.path?.resolvedSyncAndVaultLens == .vault)
         #expect(session.requestedDriveLens == .vault)
         #expect(session.requestedDriveLensToken == beforeToken + 2)
+
+        session.goBack()
+        #expect(session.selectedSource == .account(did: did, destination: .syncAndVault))
+        #expect(session.path?.resolvedSyncAndVaultLens == .offlineSync)
+
+        session.goBack()
+        #expect(session.selectedSource == .account(did: did, destination: .drive))
+        #expect(session.path?.resolvedSyncAndVaultLens == nil)
+
+        session.goForward()
+        #expect(session.selectedSource == .account(did: did, destination: .syncAndVault))
+        #expect(session.path?.resolvedSyncAndVaultLens == .offlineSync)
+
+        session.goForward()
+        #expect(session.selectedSource == .account(did: did, destination: .syncAndVault))
+        #expect(session.path?.resolvedSyncAndVaultLens == .vault)
+    }
+
+    @Test func browserPathDriveLensPreservesCodableBackwardsCompatibility() throws {
+        let did = "did:plc:alice"
+        let basePath = BrowserPath(source: .account(did: did, destination: .drive))
+        let encodedBase = try JSONEncoder().encode(basePath)
+        var jsonObject = try #require(try JSONSerialization.jsonObject(with: encodedBase) as? [String: Any])
+        jsonObject.removeValue(forKey: "driveLens")
+        let legacyJSON = try JSONSerialization.data(withJSONObject: jsonObject)
+
+        let decodedLegacy = try JSONDecoder().decode(BrowserPath.self, from: legacyJSON)
+        #expect(decodedLegacy.source == .account(did: did, destination: .drive))
+        #expect(decodedLegacy.driveLens == nil)
+        #expect(decodedLegacy.resolvedSyncAndVaultLens == nil)
+
+        var vaultPath = BrowserPath(source: .account(did: did, destination: .syncAndVault))
+        vaultPath.driveLens = DriveWorkspaceLens.vault.rawValue
+        let encoded = try JSONEncoder().encode(vaultPath)
+        let decodedVault = try JSONDecoder().decode(BrowserPath.self, from: encoded)
+        #expect(decodedVault == vaultPath)
+        #expect(decodedVault.driveLens == DriveWorkspaceLens.vault.rawValue)
+        #expect(decodedVault.resolvedSyncAndVaultLens == .vault)
     }
 
     @Test func selectiveRollbackRepairRestoresOnlyChosenItemsAndAncestors() async throws {
@@ -422,6 +467,127 @@ struct DriveWorkspaceLensTests {
         #expect(onlyPinned.count == 2)
         #expect(onlyCloud.count == 2)
         #expect(queryMatch.map(\.id) == [pinnedFile.id])
+
+        // Cached unpinned items are separated from both pinned and cloud-only filters.
+        let cachedIDs: Set<UUID> = [pinnedFile.id, cloudFile.id]
+        let onlyCached = DriveOfflineSyncLensView.filterItems(
+            allItems,
+            pinnedIDs: pinnedIDs,
+            cachedIDs: cachedIDs,
+            availability: .cached,
+            query: ""
+        )
+        let onlyCloudWithCache = DriveOfflineSyncLensView.filterItems(
+            allItems,
+            pinnedIDs: pinnedIDs,
+            cachedIDs: cachedIDs,
+            availability: .cloudOnly,
+            query: ""
+        )
+        #expect(onlyCached.map(\.id) == [cloudFile.id])
+        #expect(onlyCloudWithCache.map(\.id) == [rootFolder])
+    }
+
+    @MainActor @Test func browserUnifiesPinStateWithDomainStateStoreAndSupportsBatchOfflineActions() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+
+        let owner = "did:plc:unifiedpin"
+        let host = DriveV3FakeHost()
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let desk = try DriveV3Desk(host, in: folder.root, code: code)
+        let storage = try desk.storage()
+        _ = try await storage.create(recoveryCode: code)
+
+        let firstImport = try await DriveFiles.text("alpha body", named: "Alpha.txt", parent: nil, catalog: storage.load(), storage: storage)
+        let firstID = try #require(firstImport.selection.first)
+        let secondImport = try await DriveFiles.text("beta body", named: "Beta.txt", parent: nil, catalog: storage.load(), storage: storage)
+        let secondID = try #require(secondImport.selection.first)
+
+        let library = DriveLibrary(root: folder.root.appending(path: "Library", directoryHint: .isDirectory))
+        let replica = library.replica(for: owner)
+        _ = try await replica.sync(with: storage, owner: owner, enable: true, downloadAllBlocks: true)
+
+        let baseURL = try #require(URL(string: "https://example.com"))
+        let client = await ATProtoClient(baseURL: baseURL)
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client))
+        let creds = SpaceCredentialManager(client: client, resolver: resolver)
+        let account = AccountStore.Account(id: owner, handle: "unified.test", client: client, credentials: creds, authMode: .cab)
+
+        let locksRoot = folder.root.appending(path: "Locks", directoryHint: .isDirectory)
+        let syncStateRoot = folder.root.appending(path: "SyncState", directoryHint: .isDirectory)
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: syncStateRoot)
+
+        let browser = DriveBrowser(
+            storage: storage,
+            library: library,
+            account: account,
+            queue: .inMemory(),
+            locksRoot: locksRoot,
+            syncStateRoot: syncStateRoot,
+            vaultKeyStore: InMemoryDriveVaultKeyStore()
+        )
+        var signaledAccounts: [String?] = []
+        var evictedFinderBatches: [Set<UUID>] = []
+        browser.onLocalChange = { accountID in
+            signaledAccounts.append(accountID)
+        }
+        browser.onEvictFinderItems = { itemIDs in
+            evictedFinderBatches.append(itemIDs)
+        }
+
+        await browser.load(synchronize: false)
+        // Wait briefly for initial async refreshOfflineAvailability to populate cachedOfflineItemIDs.
+        for _ in 0..<40 where browser.cachedOfflineItemIDs.isEmpty {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        #expect(browser.supportsOfflinePinning)
+        let firstItem = try #require(browser.catalog.items[firstID])
+        let secondItem = try #require(browser.catalog.items[secondID])
+
+        // Initially blocks are cached locally, but neither item is explicitly pinned.
+        #expect(browser.pinnedOfflineItemIDs.isEmpty)
+        #expect(browser.cachedOfflineItemIDs.contains(firstID))
+        #expect(browser.offlineAvailability(for: firstItem) == .cached)
+        #expect(browser.offlineAvailability(for: secondItem) == .cached)
+
+        // Batch pin both items from the browser; DriveDomainStateStore and Finder signal must update.
+        browser.setOfflinePinned(true, for: [firstID, secondID])
+        for _ in 0..<80 where !browser.togglingOfflineItemIDs.isEmpty || browser.pinnedOfflineItemIDs.count < 2 {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        #expect(browser.pinnedOfflineItemIDs == [firstID, secondID])
+        #expect(await stateStore.pinnedItemIDs() == [firstID, secondID])
+        #expect(browser.offlineAvailability(for: firstItem) == .pinned)
+        #expect(signaledAccounts.last == owner)
+
+        // Free up space on firstItem; pin is removed, Finder eviction runs, and blocks are evicted.
+        browser.setOfflinePinned(false, for: firstItem)
+        for _ in 0..<80 where !browser.togglingOfflineItemIDs.isEmpty || browser.pinnedOfflineItemIDs.contains(firstID) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        #expect(browser.pinnedOfflineItemIDs == [secondID])
+        #expect(await stateStore.pinnedItemIDs() == [secondID])
+        #expect(browser.offlineAvailability(for: firstItem) == .cloudOnly)
+        #expect(evictedFinderBatches.contains([firstID]))
+
+        // Finder-initiated pin written directly to DriveDomainStateStore propagates on refreshOfflineAvailability.
+        _ = try await stateStore.setPinned([firstID], pinned: true)
+        browser.refreshOfflineAvailability()
+        for _ in 0..<40 where !browser.pinnedOfflineItemIDs.contains(firstID) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(browser.pinnedOfflineItemIDs == [firstID, secondID])
+
+        // Local-only and read-only browsers must never expose cloud offline pinning.
+        let localBrowser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        #expect(!localBrowser.supportsOfflinePinning)
+        let readOnlyBrowser = DriveBrowser(storage: storage, library: library, account: account, queue: .inMemory(), readOnly: true)
+        #expect(!readOnlyBrowser.supportsOfflinePinning)
     }
 
     @Test func offlineLensIndexedFolderSizesAndSubtitlePathsMatchCatalog() throws {
@@ -537,15 +703,38 @@ struct DriveWorkspaceLensTests {
         #expect(state.loadedCatalogVersion == 1)
 
         // Switching availability pills and toggling pins updates visible items and summary counts without re-sorting.
-        let pinnedIDsAfterToggle: Set<UUID> = [alphaFile.id, betaFile.id, nestedFolder]
-        let pillUpdated = state.syncFilter(pinnedIDs: pinnedIDsAfterToggle, availability: .pinned, query: "")
+        // Pinning nestedFolder also effectively pins its child alphaFile; unpinned cached items appear under `.cached`.
+        let pinnedIDsAfterToggle: Set<UUID> = [nestedFolder]
+        let cachedIDsAfterToggle: Set<UUID> = [alphaFile.id, betaFile.id]
+        let pillUpdated = state.syncFilter(
+            pinnedIDs: pinnedIDsAfterToggle,
+            cachedIDs: cachedIDsAfterToggle,
+            availability: .pinned,
+            query: ""
+        )
         #expect(pillUpdated)
-        #expect(state.visibleItems.map(\.id) == [nestedFolder, alphaFile.id, betaFile.id])
-        #expect(state.totalPinnedCount == 3)
+        #expect(state.effectivePinnedIDs == [nestedFolder, alphaFile.id])
+        #expect(state.visibleItems.map(\.id) == [nestedFolder, alphaFile.id])
+        #expect(state.totalPinnedCount == 2)
+        #expect(state.totalCachedCount == 1)
         #expect(state.totalCloudOnlyCount == 1)
 
+        let cachedPillUpdated = state.syncFilter(
+            pinnedIDs: pinnedIDsAfterToggle,
+            cachedIDs: cachedIDsAfterToggle,
+            availability: .cached,
+            query: ""
+        )
+        #expect(cachedPillUpdated)
+        #expect(state.visibleItems.map(\.id) == [betaFile.id])
+
         // Redundant syncFilter call with identical inputs is a no-op.
-        let redundantFilter = state.syncFilter(pinnedIDs: pinnedIDsAfterToggle, availability: .pinned, query: "")
+        let redundantFilter = state.syncFilter(
+            pinnedIDs: pinnedIDsAfterToggle,
+            cachedIDs: cachedIDsAfterToggle,
+            availability: .cached,
+            query: ""
+        )
         #expect(!redundantFilter)
 
         // Mutating the catalog while keeping item count and catalog revision identical still refreshes when catalogVersion increments.
@@ -558,6 +747,7 @@ struct DriveWorkspaceLensTests {
             version: 2,
             index: indexV2,
             pinnedIDs: pinnedIDsAfterToggle,
+            cachedIDs: cachedIDsAfterToggle,
             availability: .all,
             query: ""
         )
@@ -571,10 +761,12 @@ struct DriveWorkspaceLensTests {
         #expect(state.loadedCatalogVersion == nil)
         #expect(state.sortedActiveItems.isEmpty)
         #expect(state.folderSizes.isEmpty)
+        #expect(state.effectivePinnedIDs.isEmpty)
         #expect(state.visibleItems.isEmpty)
         #expect(state.totalPinnedCount == 0)
+        #expect(state.totalCachedCount == 0)
         #expect(state.totalCloudOnlyCount == 0)
-        #expect(!state.syncFilter(pinnedIDs: pinnedIDsAfterToggle, availability: .all, query: "a"))
+        #expect(!state.syncFilter(pinnedIDs: pinnedIDsAfterToggle, cachedIDs: cachedIDsAfterToggle, availability: .all, query: "a"))
     }
 
     @MainActor @Test func finderUpdateReviewModelTracksCategoriesBreadcrumbsAndHiddenSelections() async throws {

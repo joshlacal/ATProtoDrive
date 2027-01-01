@@ -330,22 +330,6 @@ extension RepoVerifier {
         }
     }
 
-    /// Extracts the public signing key bytes from a DIDDocument.
-    /// Requires an exact `#atproto_space` or `#atproto` method belonging to `doc.id`; no other fallback.
-    public static func extractSigningKey(from doc: DIDDocument) throws -> Data {
-        let method = doc.verificationMethod.first {
-            $0.id == "#atproto_space" || $0.id == "\(doc.id)#atproto_space"
-        } ?? doc.verificationMethod.first {
-            $0.id == "#atproto" || $0.id == "\(doc.id)#atproto"
-        }
-
-        guard let method = method else {
-            throw RepoVerifierError.missingVerificationMethod(doc.id)
-        }
-
-        return try decodePublicKeyMultibase(method.publicKeyMultibase)
-    }
-
     /// Strictly extracts the `#atproto` signing key for public ATProto repository commits.
     /// Requires `doc.id == expectedDID` and matches ONLY `#atproto` or `<expectedDID>#atproto`
     /// (never `#atproto_space` or arbitrary verification methods).

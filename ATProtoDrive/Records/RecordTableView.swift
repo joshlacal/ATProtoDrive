@@ -21,6 +21,7 @@ public struct RecordTableView: View {
     @State private var recordToDelete: RecordRow?
     @State private var actionError: String?
     @State private var filterText: String = ""
+    @State private var filteredRowsCache = FilteredRowsCache()
     @FocusState private var isFilterFocused: Bool
     @State private var searchFocusTrigger = BrowserSearchFocusTrigger()
     public init(
@@ -49,13 +50,46 @@ public struct RecordTableView: View {
         }
     }
 
+    struct FilteredRowsCache: Equatable, Sendable {
+        private var cachedSourceRows: [RecordRow] = []
+        private var cachedQuery = ""
+        private var hasCachedValue = false
+        private(set) var rows: [RecordRow] = []
+
+        init() {}
+
+        @discardableResult
+        mutating func update(
+            sourceRows: [RecordRow],
+            query: String,
+            filter: ([RecordRow], String) -> [RecordRow] = RecordTableView.filterRows
+        ) -> Bool {
+            if hasCachedValue && cachedSourceRows == sourceRows && cachedQuery == query {
+                return false
+            }
+            cachedSourceRows = sourceRows
+            cachedQuery = query
+            hasCachedValue = true
+            rows = filter(sourceRows, query)
+            return true
+        }
+
+        func selectedRecord(id: RecordRow.ID?) -> RecordRow? {
+            guard let id else { return nil }
+            return rows.first(where: { $0.id == id })
+        }
+    }
+
     private var filteredRows: [RecordRow] {
-        Self.filterRows(model.rows, query: filterText)
+        filteredRowsCache.rows
     }
 
     private var selectedRecord: RecordRow? {
-        guard let selectedRecordID = selectedRecordID else { return nil }
-        return filteredRows.first(where: { $0.id == selectedRecordID })
+        filteredRowsCache.selectedRecord(id: selectedRecordID)
+    }
+
+    private func refreshFilteredRows() {
+        filteredRowsCache.update(sourceRows: model.rows, query: filterText)
     }
 
     private var isOwnRepo: Bool {
@@ -106,6 +140,7 @@ public struct RecordTableView: View {
                     ),
                     backTitle: space.skey,
                     onSaved: { _ in
+                        refreshFilteredRows()
                         syncInspectorSelection()
                     },
                     onClose: {
@@ -113,8 +148,10 @@ public struct RecordTableView: View {
                     }
                 )
             } else {
+                let currentFilteredRows = filteredRows
+                let currentSelectedRecord = selectedRecord
                 VStack(spacing: 0) {
-                    recordHeaderBar
+                    recordHeaderBar(selectedRecord: currentSelectedRecord)
                     Rectangle()
                         .fill(DriveTheme.hairlineDivider)
                         .frame(height: 1)
@@ -147,7 +184,7 @@ public struct RecordTableView: View {
                             }
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .background(DriveTheme.workspaceCanvas)
-                        } else if filteredRows.isEmpty {
+                        } else if currentFilteredRows.isEmpty {
                             ContentUnavailableView {
                                 Label("No Matching Records", systemImage: "magnifyingglass")
                             } description: {
@@ -162,7 +199,7 @@ public struct RecordTableView: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .background(DriveTheme.workspaceCanvas)
                         } else {
-                            Table(filteredRows, selection: $selectedRecordID, sortOrder: $model.sortOrder) {
+                            Table(currentFilteredRows, selection: $selectedRecordID, sortOrder: $model.sortOrder) {
                                 TableColumn("Collection", value: \.collection) { row in
                                     Text(row.collection)
                                         .font(.system(.body, design: .monospaced))
@@ -204,7 +241,10 @@ public struct RecordTableView: View {
                                 }
                             }
 
-                            spaceRecordsStatusBar
+                            spaceRecordsStatusBar(
+                                filteredCount: currentFilteredRows.count,
+                                selectedRecord: currentSelectedRecord
+                            )
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -220,9 +260,13 @@ public struct RecordTableView: View {
             }
         }
         .navigationTitle("\(space.skey) / \(repo.did)")
+        .onAppear {
+            refreshFilteredRows()
+        }
         .task(id: "\(space.id)-\(repo.did)-\(repo.rev)-\(repo.hash)-\(account?.id ?? "")-\(refreshToken)") {
             if let account = account {
                 await model.load(space: space, repo: repo, account: account)
+                refreshFilteredRows()
                 syncInspectorSelection()
             }
         }
@@ -230,9 +274,11 @@ public struct RecordTableView: View {
             syncInspectorSelection(openDrawer: newID != nil)
         }
         .onChange(of: model.rows) { _, _ in
+            refreshFilteredRows()
             syncInspectorSelection()
         }
         .onChange(of: filterText) { _, _ in
+            refreshFilteredRows()
             syncInspectorSelection()
         }
         .onDisappear {
@@ -244,6 +290,7 @@ public struct RecordTableView: View {
         .refreshable {
             if let account = account {
                 await model.load(space: space, repo: repo, account: account)
+                refreshFilteredRows()
                 syncInspectorSelection()
             }
         }
@@ -295,7 +342,7 @@ public struct RecordTableView: View {
         }
     }
 
-    private var recordHeaderBar: some View {
+    private func recordHeaderBar(selectedRecord: RecordRow?) -> some View {
         HStack(spacing: 10) {
             if let onBack {
                 Button(action: onBack) {
@@ -412,7 +459,7 @@ public struct RecordTableView: View {
         .background(DriveTheme.workspaceCanvas)
     }
 
-    private var spaceRecordsStatusBar: some View {
+    private func spaceRecordsStatusBar(filteredCount: Int, selectedRecord: RecordRow?) -> some View {
         let isFiltered = !filterText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return VStack(spacing: 0) {
             Rectangle()
@@ -422,7 +469,7 @@ public struct RecordTableView: View {
             HStack(spacing: 10) {
                 Text(
                     isFiltered
-                        ? "\(filteredRows.count) of \(model.rows.count) shown"
+                        ? "\(filteredCount) of \(model.rows.count) shown"
                         : (model.rows.count == 1 ? "1 record" : "\(model.rows.count) records")
                 )
                     .font(.caption)
