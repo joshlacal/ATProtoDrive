@@ -152,6 +152,7 @@ actor DriveBackgroundSyncRunner {
     let signalLedger: DriveSignalLedger
     let offlineRoot: URL
     let locksRoot: URL
+    let libraryRoot: URL?
     let vaultStore: any DriveVaultKeyStore
     let maxConcurrentAccounts: Int
     let storageFactory: @Sendable (String) async throws -> any DriveStorage
@@ -185,6 +186,7 @@ actor DriveBackgroundSyncRunner {
         signalLedger: DriveSignalLedger? = nil,
         offlineRoot: URL = DriveSharedContainer.offlineRootURL(),
         locksRoot: URL = DriveSharedContainer.locksRootURL(),
+        libraryRoot: URL? = nil,
         vaultStore: any DriveVaultKeyStore = KeychainDriveVaultKeyStore(),
         maxConcurrentAccounts: Int = DriveBackgroundSyncRunner.defaultMaxConcurrentAccounts,
         initialLowPowerMode: Bool? = nil,
@@ -229,6 +231,13 @@ actor DriveBackgroundSyncRunner {
         self.signalLedger = resolvedLedger
         self.offlineRoot = offlineRoot
         self.locksRoot = locksRoot
+        if let libraryRoot {
+            self.libraryRoot = libraryRoot
+        } else if DriveSharedContainer.isTestingEnvironment() {
+            self.libraryRoot = nil
+        } else {
+            self.libraryRoot = DriveSharedContainer.libraryRootURL()
+        }
         self.vaultStore = vaultStore
         self.maxConcurrentAccounts = max(1, maxConcurrentAccounts)
         self.storageFactory = storageFactory
@@ -394,7 +403,24 @@ actor DriveBackgroundSyncRunner {
     }
 
     @discardableResult
-    func syncAll(force: Bool = false) async -> [DriveDomainSyncStatus] {
+    static func purgeExpiredLocalTrash(at libraryRoot: URL, now: Date = Date()) async throws -> Int {
+        guard DriveCatalog.isPlausibleClock(now) else { return 0 }
+        let storage = DiskDriveStorage(root: libraryRoot)
+        let before = try await storage.load()
+        let expired = before.expiredTrashIDs(now: now)
+        guard !expired.isEmpty else { return 0 }
+        var draft = before
+        let purged = try draft.purgeExpiredTrash(now: now)
+        guard !purged.isEmpty else { return 0 }
+        _ = try await storage.save(draft, replacing: before)
+        return purged.count
+    }
+
+    @discardableResult
+    func syncAll(force: Bool = false, now: Date = Date()) async -> [DriveDomainSyncStatus] {
+        if let libraryRoot {
+            _ = try? await Self.purgeExpiredLocalTrash(at: libraryRoot, now: now)
+        }
         let config = configStore.loadConfig()
         let accounts = configStore.loadAccounts()
         let accountMap = Dictionary(accounts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })

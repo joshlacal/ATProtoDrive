@@ -895,6 +895,115 @@ struct TeamDriveTests {
         #expect(nonAuthorityFallback.canWrite == false)
     }
 
+    @MainActor
+    @Test("Team Shared Drive supports permanent deletion and fail-closed 30-day Trash auto-purge")
+    func teamDrivePermanentDeletionAndAutoPurge() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let space = try Self.makeSpaceRef()
+        let calls = TeamDriveTestCalls(policy: Self.makeGroupPolicy(publicRead: false))
+        let vaultStore = InMemoryDriveVaultKeyStore()
+        let storage = try TeamDriveStorage(
+            space: space,
+            groupDID: Self.groupDID,
+            calls: calls,
+            vaultStore: vaultStore,
+            marks: InMemoryDriveV3MarkStore(),
+            lockRegistry: SpaceVaultLockRegistry(notificationCenter: NotificationCenter())
+        )
+        let recoveryCode = try DriveSpaceCipher.generateRecoveryCode()
+        var catalog = try await storage.initializeVault(recoveryCode: recoveryCode)
+
+        let payload1 = Data("manual delete target".utf8)
+        let source1 = DriveMemoryBlocks(payload1)
+        let manualItem = DriveItem(name: "Manual.txt", kind: .file, versions: [DriveVersion(size: Int64(payload1.count), blocks: source1.keys)])
+
+        let payload2 = Data("expired auto-purge target".utf8)
+        let source2 = DriveMemoryBlocks(payload2)
+        let expiredItem = DriveItem(name: "Expired.txt", kind: .file, versions: [DriveVersion(size: Int64(payload2.count), blocks: source2.keys)])
+
+        let payload3 = Data("recent trashed item".utf8)
+        let source3 = DriveMemoryBlocks(payload3)
+        let recentItem = DriveItem(name: "Recent.txt", kind: .file, versions: [DriveVersion(size: Int64(payload3.count), blocks: source3.keys)])
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let day: TimeInterval = 24 * 60 * 60
+
+        var draft = catalog
+        try draft.insert(manualItem)
+        catalog = try await storage.save(draft, replacing: catalog, from: source1)
+
+        draft = catalog
+        try draft.insert(expiredItem)
+        catalog = try await storage.save(draft, replacing: catalog, from: source2)
+
+        draft = catalog
+        try draft.insert(recentItem)
+        catalog = try await storage.save(draft, replacing: catalog, from: source3)
+
+        draft = catalog
+        draft.items[manualItem.id]?.trashedAt = now - 2 * day
+        draft.items[expiredItem.id]?.trashedAt = now - 35 * day
+        draft.items[recentItem.id]?.trashedAt = now - 5 * day
+        catalog = try await storage.save(draft, replacing: catalog)
+
+        let metadata = TeamDriveMetadata(
+            spaceURI: Self.spaceURI,
+            groupDID: Self.groupDID,
+            groupHandle: "design.team.example",
+            groupDisplayName: "Design Team",
+            driveName: "Design Docs",
+            roleGrants: [SpaceGroupRoleGrant(role: "member", read: true, write: true)],
+            publicRead: false,
+            unlisted: true,
+            canWrite: true
+        )
+
+        // Read-only Team Shared Drive must block deletion and auto-purge.
+        let readOnlyBrowser = DriveBrowser(
+            storage: storage,
+            library: DriveLibrary(root: folder.root.appending(path: "TeamRO")),
+            queue: .inMemory(),
+            readOnly: true,
+            teamDrive: metadata,
+            vaultKeyStore: vaultStore
+        )
+        await readOnlyBrowser.load(synchronize: false, now: now)
+        #expect(!readOnlyBrowser.canDelete)
+        #expect(readOnlyBrowser.catalog.items[expiredItem.id] != nil)
+
+        // Writable Team Shared Drive auto-purges expired item on load after policy verification,
+        // and supports permanent deletion with teamDrive scope.
+        let browser = DriveBrowser(
+            storage: storage,
+            library: DriveLibrary(root: folder.root.appending(path: "TeamRW")),
+            queue: .inMemory(),
+            readOnly: false,
+            teamDrive: metadata,
+            vaultKeyStore: vaultStore
+        )
+        await browser.load(synchronize: false, now: now)
+        #expect(browser.canDelete)
+        #expect(browser.deletionScope == .teamDrive)
+        #expect(browser.catalog.items[expiredItem.id] == nil)
+        #expect(browser.catalog.items[manualItem.id] != nil)
+        #expect(browser.catalog.items[recentItem.id] != nil)
+
+        browser.deletePermanently([manualItem.id])
+        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+        while browser.busy != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(browser.busy == nil && browser.problem == nil)
+        #expect(Array(browser.catalog.items.keys) == [recentItem.id])
+
+        // Policy failure must fail closed on auto-purge.
+        await calls.setPolicy(Self.makeGroupPolicy(publicRead: true))
+        let purgedWithBadPolicy = await browser.purgeExpiredTrash(now: now + 40 * day)
+        #expect(purgedWithBadPolicy == 0)
+        #expect(browser.catalog.items[recentItem.id] != nil)
+    }
+
     // MARK: - Storage Caching, Lazy Journal, Incremental State & Single-RPC Policy
 
     @MainActor
@@ -1287,7 +1396,7 @@ private func currentThreadIsMain() -> Bool {
 }
 
 private actor TeamDriveTestCalls: DriveV3Calls {
-    private let policy: ComAtprotoSpaceGetSpace.OutputPolicyUnion
+    private var policy: ComAtprotoSpaceGetSpace.OutputPolicyUnion
     private var policyBySpaceURI: [String: ComAtprotoSpaceGetSpace.OutputPolicyUnion] = [:]
     private var errorBySpaceURI: [String: any Error] = [:]
     private var getSpaceError: (any Error)?
@@ -1313,6 +1422,10 @@ private actor TeamDriveTestCalls: DriveV3Calls {
 
     func setGetSpaceError(_ error: (any Error)?) {
         self.getSpaceError = error
+    }
+
+    func setPolicy(_ policy: ComAtprotoSpaceGetSpace.OutputPolicyUnion) {
+        self.policy = policy
     }
 
     func setPolicy(_ policy: ComAtprotoSpaceGetSpace.OutputPolicyUnion, forSpaceURI spaceURI: String) {

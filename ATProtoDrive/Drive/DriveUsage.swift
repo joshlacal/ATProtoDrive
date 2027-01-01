@@ -53,7 +53,7 @@ enum DriveUsageCategory: String, CaseIterable, Identifiable, Hashable, Sendable 
         switch self {
         case .current: "Active files in this library will appear here sorted largest first."
         case .previous: "Earlier versions saved when files are updated will appear here."
-        case .trash: "Items moved to Trash will appear here until you empty Trash."
+        case .trash: "Items moved to Trash are permanently deleted after 30 days or when you empty Trash."
         }
     }
 }
@@ -283,7 +283,6 @@ struct DriveStorageLensView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selectedCategory: DriveUsageCategory = .current
-    @State private var confirmEmptyTrash = false
     @State private var confirmPruneVersions = false
     @State private var measuredFootprint: DriveLocalFootprint?
     @AccessibilityFocusState private var focusedCategory: DriveUsageCategory?
@@ -371,18 +370,22 @@ struct DriveStorageLensView: View {
         }
         .onExitCommand { close() }
         .confirmsDeletion(model)
-        .confirmationDialog("Empty Trash?", isPresented: $confirmEmptyTrash, titleVisibility: .visible) {
-            Button("Empty Trash", role: .destructive) { model.emptyTrash() }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Permanently remove \(usage.trashCount.formatted()) trashed \(usage.trashCount == 1 ? "item" : "items") (\(DriveUsage.formatSize(usage.trashBytes))) from this library. This cannot be undone. Actual disk use and server quotas can differ from logical library totals.")
-        }
         .confirmationDialog("Prune Old Versions?", isPresented: $confirmPruneVersions, titleVisibility: .visible) {
             Button("Prune Old Versions", role: .destructive) { model.prunePreviousVersions() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Permanently remove \(usage.previousCount.formatted()) earlier \(usage.previousCount == 1 ? "version" : "versions") (\(DriveUsage.formatSize(usage.previousBytes))) while keeping the current version of every file. This cannot be undone. Actual disk use and server quotas can differ from logical library totals.")
+            Text(pruneVersionsMessage)
         }
+    }
+
+    private var pruneVersionsMessage: String {
+        let countText = "\(usage.previousCount.formatted()) earlier \(usage.previousCount == 1 ? "version" : "versions") (\(DriveUsage.formatSize(usage.previousBytes)))"
+        let scopePhrase: String = switch model.deletionScope {
+        case .localMac: "permanently from this Mac"
+        case .personalCloud: "permanently on this server and on your other Macs"
+        case .teamDrive: "permanently for all team members"
+        }
+        return "Remove \(countText) \(scopePhrase) while keeping the current version of every file. You can't undo this. Actual disk use and server quotas can differ from logical library totals."
     }
 
     private var header: some View {
@@ -550,9 +553,9 @@ struct DriveStorageLensView: View {
                     .controlSize(.small)
                     .disabled(model.busy != nil)
                     .help("Remove earlier versions while keeping the current version of every file")
-                } else if category == .trash && count > 0 {
+                } else if category == .trash && count > 0, model.canDelete {
                     Button("Empty Trash…", role: .destructive) {
-                        confirmEmptyTrash = true
+                        model.deletion = model.trashDeletion
                     }
                     .controlSize(.small)
                     .disabled(model.busy != nil)

@@ -1,5 +1,12 @@
 import SwiftUI
 
+/// Which drive a destructive confirmation applies to, so warning copy matches reality.
+enum DriveDeletionScope: Equatable, Sendable {
+    case localMac
+    case personalCloud
+    case teamDrive
+}
+
 /// Something that can't be undone, waiting for a yes.
 enum DriveDeletion: Equatable, Sendable {
     case items(Set<UUID>)
@@ -18,13 +25,35 @@ enum DriveDeletion: Equatable, Sendable {
     }
 
     var message: String {
-        switch self {
-        case .items(let ids):
+        message(for: .personalCloud)
+    }
+
+    func message(for scope: DriveDeletionScope) -> String {
+        switch (self, scope) {
+        case (.items(let ids), .localMac):
+            "This also deletes \(ids.count == 1 ? "its" : "their") earlier versions permanently from this Mac. You can't undo this."
+        case (.items(let ids), .personalCloud):
             "This also deletes \(ids.count == 1 ? "its" : "their") earlier versions, \(Self.everywhere)"
-        case .trash(let shown, _): "\(Self.items(shown.count)) will be deleted permanently, \(Self.everywhere)"
-        case .version: "It will be deleted \(Self.everywhere)"
-        case .versions(_, let old):
+        case (.items(let ids), .teamDrive):
+            "This also deletes \(ids.count == 1 ? "its" : "their") earlier versions permanently for all team members. You can't undo this."
+        case (.trash(let shown, _), .localMac):
+            "\(Self.items(shown.count)) will be deleted permanently from this Mac. You can't undo this."
+        case (.trash(let shown, _), .personalCloud):
+            "\(Self.items(shown.count)) will be deleted permanently, \(Self.everywhere)"
+        case (.trash(let shown, _), .teamDrive):
+            "\(Self.items(shown.count)) will be deleted permanently for all team members. You can't undo this."
+        case (.version, .localMac):
+            "It will be deleted permanently from this Mac. You can't undo this."
+        case (.version, .personalCloud):
+            "It will be deleted \(Self.everywhere)"
+        case (.version, .teamDrive):
+            "It will be deleted permanently for all team members. You can't undo this."
+        case (.versions(_, let old), .localMac):
+            "\(Self.versions(old.count, old.bytes)) will be deleted permanently from this Mac. You can't undo this. Every file keeps its current version."
+        case (.versions(_, let old), .personalCloud):
             "\(Self.versions(old.count, old.bytes)) will be deleted permanently, \(Self.everywhere) Every file keeps its current version."
+        case (.versions(_, let old), .teamDrive):
+            "\(Self.versions(old.count, old.bytes)) will be deleted permanently for all team members. You can't undo this. Every file keeps its current version."
         }
     }
 
@@ -55,8 +84,17 @@ struct DriveOldVersions: Equatable, Sendable {
 }
 
 extension DriveBrowser {
-    /// Older cloud drives can't delete, and On My Mac doesn't offer it yet.
-    var canDelete: Bool { loaded && !readOnly && cloud is DriveV3Storage }
+    /// Writable On My Mac, Personal My Drive (v3), and Team Shared Drives support permanent deletion
+    /// and aged-version pruning; read-only drives and legacy pre-v3 servers remain blocked.
+    var canDelete: Bool {
+        loaded && !readOnly && (cloud == nil || cloud is DriveV3Storage || cloud is TeamDriveStorage)
+    }
+
+    var deletionScope: DriveDeletionScope {
+        if teamDrive != nil || cloud is TeamDriveStorage { return .teamDrive }
+        if cloud == nil { return .localMac }
+        return .personalCloud
+    }
 
     /// Items that Trash shows. What a deleted folder holds isn't counted.
     var trashCount: Int { trashed.count }
@@ -143,6 +181,6 @@ extension View {
         ) { deletion in
             Button(deletion.action, role: .destructive) { model.confirm(deletion) }
             Button("Cancel", role: .cancel) {}
-        } message: { Text($0.message) }
+        } message: { Text($0.message(for: model.deletionScope)) }
     }
 }
