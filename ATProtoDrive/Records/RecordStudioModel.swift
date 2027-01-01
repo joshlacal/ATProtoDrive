@@ -703,6 +703,7 @@ public final class RecordStudioSession {
     @ObservationIgnored private var diffTask: Task<Void, Never>?
     @ObservationIgnored private var diffGeneration: UInt64 = 0
     @ObservationIgnored private var diffDebounceNanoseconds: UInt64
+    @ObservationIgnored public var saveHandler: (@MainActor () async -> Bool)?
 
     public init(
         collection: String,
@@ -780,6 +781,27 @@ public final class RecordStudioSession {
             return false
         }
         return isEditing ? isDirty : true
+    }
+
+    public var displayTitle: String {
+        let trimmedCollection = collection.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedRKey = rkey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isEditing {
+            if !trimmedCollection.isEmpty, !trimmedRKey.isEmpty {
+                return "\(trimmedCollection)/\(trimmedRKey)"
+            }
+            if !trimmedRKey.isEmpty {
+                return trimmedRKey
+            }
+            if !trimmedCollection.isEmpty {
+                return trimmedCollection
+            }
+            return "Untitled Record"
+        }
+        if !trimmedCollection.isEmpty {
+            return "New \(trimmedCollection) Record"
+        }
+        return "New Record"
     }
 
     public var shortBaseCID: String? {
@@ -1073,6 +1095,18 @@ public final class RecordStudioSession {
             confirmTitle: "Discard Changes",
             perform: onClose
         )
+    }
+
+    /// Requests reverting the working draft to the last saved revision. If unsaved edits exist,
+    /// prompts an inline confirmation strip instead of discarding edits immediately.
+    @discardableResult
+    public func requestRevert() -> Bool {
+        requestTransition(
+            prompt: "Revert your unsaved changes in this record draft to the last saved version?",
+            confirmTitle: "Revert Changes"
+        ) { [weak self] in
+            self?.revertDraft()
+        }
     }
 
     /// Cancels a pending close/switch/navigation confirmation, preserving the current draft.

@@ -16,12 +16,14 @@ import Petrel
 ///   Space access policy and stores ciphertext.
 struct DriveV3GroupHost: DriveV3Host {
     static let teamDriveSpaceType = "blue.catbird.drive.team"
+    static let defaultPolicyCacheTTL: Duration = SpaceDriveStorage.defaultPolicyCacheTTL
     private static let pageSize = 1000
 
     let calls: any DriveV3Calls
     let space: SpaceRef
     let groupDID: String
     private let repo: DID
+    private let policyCache: SpacePolicyCache
 
     /// Creates a group-backed Storage v3 host targeting the shared group repository (`repo == groupDID`).
     /// - Parameters:
@@ -29,10 +31,12 @@ struct DriveV3GroupHost: DriveV3Host {
     ///     delegated Atmosphere Group session).
     ///   - groupDID: The Atmosphere Group DID that owns the Space authority and shared group repository.
     ///   - space: The Space reference whose authority (`spaceDID`) must equal `groupDID`.
+    ///   - policyCacheTTL: Short TTL for coalesced fail-closed `org.atgrp.policy` verification.
     init(
         calls: any DriveV3Calls,
         groupDID: String,
-        space: SpaceRef
+        space: SpaceRef,
+        policyCacheTTL: Duration = defaultPolicyCacheTTL
     ) throws {
         guard space.spaceDID == groupDID else { throw DriveError.wrongPolicy }
         let validatedGroupDID = try DID(didString: groupDID)
@@ -40,25 +44,99 @@ struct DriveV3GroupHost: DriveV3Host {
         self.space = space
         self.groupDID = groupDID
         self.repo = validatedGroupDID
+        self.policyCache = SpacePolicyCache(ttl: policyCacheTTL)
+    }
+
+    /// Validates that a `SpacePolicySummary` is a strictly private (`publicRead == false`)
+    /// `org.atgrp.policy` with at least one active role grant. Fails closed otherwise.
+    static func validateGroupPolicy(_ summary: SpacePolicySummary) throws {
+        guard case let .group(publicRead, _, grants) = summary,
+              !publicRead,
+              !grants.isEmpty,
+              grants.contains(where: { $0.read || $0.write || !$0.permissions.isEmpty })
+        else {
+            throw DriveError.wrongPolicy
+        }
     }
 
     /// Verifies that the Space still exists at `space`, is governed by `org.atgrp.policy`,
     /// is strictly private (`publicRead == false`), and declares at least one role grant.
     /// Any personal, member-list, managed, public-read, malformed, or unrecognized policy fails closed.
     func checkPolicy() async throws {
+        try await checkPolicy(forceRefresh: false)
+    }
+
+    func checkPolicy(forceRefresh: Bool) async throws {
+        _ = try await verifiedPolicySummary(forceRefresh: forceRefresh)
+    }
+
+    /// Returns the verified private `org.atgrp.policy` summary, coalescing concurrent in-flight
+    /// requests and caching valid results for `policyCacheTTL`.
+    func verifiedPolicySummary(forceRefresh: Bool = false) async throws -> SpacePolicySummary {
+        let calls = self.calls
+        let space = self.space
         do {
-            let found = try await calls.getSpace(.init(space: space))
-            guard found.space == space else { throw DriveError.wrongPolicy }
-            let summary = SpacePolicyHelper.summarizePolicy(found.policy)
-            guard case let .group(publicRead, _, grants) = summary,
-                  !publicRead,
-                  !grants.isEmpty,
-                  grants.contains(where: { $0.read || $0.write || !$0.permissions.isEmpty })
-            else {
-                throw DriveError.wrongPolicy
+            return try await policyCache.check(
+                forceRefresh: forceRefresh,
+                fetch: {
+                    do {
+                        let found = try await calls.getSpace(.init(space: space))
+                        guard found.space == space else { throw DriveError.wrongPolicy }
+                        return SpacePolicyHelper.summarizePolicy(found.policy)
+                    } catch let error as any DriveV3ServerError where error.name == "SpaceNotFound" {
+                        throw DriveError.notConfigured
+                    }
+                },
+                validate: { summary in
+                    try Self.validateGroupPolicy(summary)
+                }
+            )
+        } catch {
+            await invalidatePolicyIfNeeded(for: error)
+            throw error
+        }
+    }
+
+    /// Clears the cached policy verification immediately so the next check queries the server.
+    func invalidatePolicyCache() async {
+        await policyCache.clear()
+    }
+
+    private static func shouldInvalidatePolicyCache(for error: any Error) -> Bool {
+        if let driveError = error as? DriveError {
+            switch driveError {
+            case .wrongPolicy, .notConfigured, .accountChanged, .disconnected, .readOnly, .uploadPermissionMissing:
+                return true
+            default:
+                return false
             }
-        } catch let error as any DriveV3ServerError where error.name == "SpaceNotFound" {
-            throw DriveError.notConfigured
+        }
+        if let serverError = error as? any DriveV3ServerError {
+            if serverError.statusCode == 401 || serverError.statusCode == 403 {
+                return true
+            }
+            if [
+                "SpaceNotFound",
+                "AuthMissing",
+                "AuthenticationRequired",
+                "ExpiredToken",
+                "InvalidToken",
+                "Forbidden",
+                "Unauthorized",
+                "PolicyViolation",
+            ].contains(serverError.name) {
+                return true
+            }
+        }
+        if error is AuthError {
+            return true
+        }
+        return false
+    }
+
+    private func invalidatePolicyIfNeeded(for error: any Error) async {
+        if Self.shouldInvalidatePolicyCache(for: error) {
+            await policyCache.clear()
         }
     }
 
@@ -81,6 +159,9 @@ struct DriveV3GroupHost: DriveV3Host {
             } catch NetworkError.responseLimitExceeded where limit > 1 {
                 limit /= 2
                 continue
+            } catch {
+                await invalidatePolicyIfNeeded(for: error)
+                throw error
             }
             guard let cursor else { return found }
             guard seen.insert(cursor).inserted else { throw DriveError.invalidData }
@@ -97,6 +178,9 @@ struct DriveV3GroupHost: DriveV3Host {
             return found.value
         } catch let error as any DriveV3ServerError where ["RecordNotFound", "RepoNotFound"].contains(error.name) {
             return nil
+        } catch {
+            await invalidatePolicyIfNeeded(for: error)
+            throw error
         }
     }
 
@@ -114,6 +198,9 @@ struct DriveV3GroupHost: DriveV3Host {
                 cursor = page.cursor
             } catch let error as any DriveV3ServerError where error.isRefusal {
                 return nil
+            } catch {
+                await invalidatePolicyIfNeeded(for: error)
+                throw error
             }
             if let cursor, !seen.insert(cursor).inserted { return nil }
         } while cursor != nil
@@ -125,11 +212,19 @@ struct DriveV3GroupHost: DriveV3Host {
             return try await calls.getLatestCommit(.init(space: space, repo: repo)).commit.rev.description
         } catch let error as any DriveV3ServerError where error.name == "RepoNotFound" {
             return nil
+        } catch {
+            await invalidatePolicyIfNeeded(for: error)
+            throw error
         }
     }
 
     func apply(_ writes: [DriveV3Write]) async throws {
-        try await calls.applyWrites(DriveV3Wire.input(writes, space: space, repo: repo))
+        do {
+            try await calls.applyWrites(DriveV3Wire.input(writes, space: space, repo: repo))
+        } catch {
+            await invalidatePolicyIfNeeded(for: error)
+            throw error
+        }
     }
 
     func upload(_ bytes: Data) async throws -> Blob {
@@ -141,6 +236,9 @@ struct DriveV3GroupHost: DriveV3Host {
             throw DriveError.storageFull
         } catch let error as any DriveV3ServerError where error.statusCode == 413 || error.name == "BlobTooLarge" {
             throw DriveError.tooLarge
+        } catch {
+            await invalidatePolicyIfNeeded(for: error)
+            throw error
         }
     }
 
@@ -151,6 +249,9 @@ struct DriveV3GroupHost: DriveV3Host {
             return bytes
         } catch let error as any DriveV3ServerError where error.name == "BlobNotFound" {
             throw DriveError.invalidBlock
+        } catch {
+            await invalidatePolicyIfNeeded(for: error)
+            throw error
         }
     }
 }

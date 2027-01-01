@@ -158,6 +158,8 @@ actor TransferPersistenceActor {
 public final class TransferQueue {
     nonisolated public static let accountRemovalInterruptionMessage =
         "Interrupted because account access was removed."
+    nonisolated public static let defaultMaxFinishedHistoryCount = 200
+    nonisolated public static let defaultMaxTerminalResultCacheCount = 256
     nonisolated public static let defaultCoalesceInterval: Duration = .milliseconds(250)
 
     public private(set) var jobs: [TransferJobRecord] = []
@@ -169,11 +171,11 @@ public final class TransferQueue {
     }
 
     public var finishedCount: Int {
-        jobs.filter(\.state.isFinished).count
+        finishedCount(matching: { _ in true })
     }
 
     public var completedCount: Int {
-        jobs.filter { $0.state == .completed }.count
+        completedCount(matching: { _ in true })
     }
 
     public var attentionCount: Int {
@@ -181,12 +183,29 @@ public final class TransferQueue {
     }
 
     public var retryableCount: Int {
-        jobs.filter { canRetry(jobID: $0.id) }.count
+        retryableCount(matching: { _ in true })
     }
 
     public var aggregateBytesPerSecond: Double {
+        aggregateBytesPerSecond(matching: { _ in true })
+    }
+
+    public func finishedCount(matching predicate: (TransferJobRecord) -> Bool) -> Int {
+        jobs.filter { $0.state.isFinished && predicate($0) }.count
+    }
+
+    public func completedCount(matching predicate: (TransferJobRecord) -> Bool) -> Int {
+        jobs.filter { $0.state == .completed && predicate($0) }.count
+    }
+
+    public func retryableCount(matching predicate: (TransferJobRecord) -> Bool) -> Int {
+        jobs.filter { predicate($0) && canRetry(jobID: $0.id) }.count
+    }
+
+    public func aggregateBytesPerSecond(matching predicate: (TransferJobRecord) -> Bool) -> Double {
         jobs.reduce(0.0) { total, job in
-            guard job.state == .running || job.state == .verifying,
+            guard predicate(job),
+                  job.state == .running || job.state == .verifying,
                   let rate = telemetryByJobID[job.id]?.bytesPerSecond,
                   rate.isFinite, rate > 0 else {
                 return total
@@ -215,6 +234,7 @@ public final class TransferQueue {
     @ObservationIgnored private let store: TransferStore
     @ObservationIgnored private let persistenceActor: TransferPersistenceActor
     @ObservationIgnored private let persistChanges: Bool
+    @ObservationIgnored private let maxFinishedHistoryCount: Int
     @ObservationIgnored private let now: @Sendable () -> Date
     @ObservationIgnored private var hasCompletedInitialRestore: Bool
     @ObservationIgnored private var hasUnpersistedChangesBeforeRestore = false
@@ -225,6 +245,8 @@ public final class TransferQueue {
     @ObservationIgnored private var activeTasks: [UUID: ActiveTaskHandle] = [:]
     @ObservationIgnored private var executionGenerations: [UUID: UInt64] = [:]
     @ObservationIgnored private var progressSamples: [UUID: ProgressSample] = [:]
+    @ObservationIgnored private var terminalResults: [UUID: TransferJobRecord] = [:]
+    @ObservationIgnored private var terminalResultOrder: [UUID] = []
     // Removing an account can revoke retry/resume without changing a finished job's state.
     private var retryOperations: [UUID: TransferOperation] = [:]
     private var resumableOperations: [UUID: TransferOperation] = [:]
@@ -233,6 +255,7 @@ public final class TransferQueue {
         store: TransferStore = TransferStore(),
         restoreOnInit: Bool = true,
         persistChanges: Bool = true,
+        maxFinishedHistoryCount: Int = TransferQueue.defaultMaxFinishedHistoryCount,
         coalesceInterval: Duration = TransferQueue.defaultCoalesceInterval,
         now: @escaping @Sendable () -> Date = Date.init
     ) {
@@ -242,6 +265,7 @@ public final class TransferQueue {
             coalesceInterval: coalesceInterval
         )
         self.persistChanges = persistChanges
+        self.maxFinishedHistoryCount = max(0, maxFinishedHistoryCount)
         self.now = now
         self.hasCompletedInitialRestore = restoreOnInit || !persistChanges
         if restoreOnInit {
@@ -252,6 +276,7 @@ public final class TransferQueue {
     /// Creates an ephemeral in-memory queue that never reads from or writes to disk.
     /// Useful for SwiftUI previews, fixtures, and isolated tests.
     public static func inMemory(
+        maxFinishedHistoryCount: Int = TransferQueue.defaultMaxFinishedHistoryCount,
         now: @escaping @Sendable () -> Date = Date.init
     ) -> TransferQueue {
         TransferQueue(
@@ -261,6 +286,7 @@ public final class TransferQueue {
             ),
             restoreOnInit: false,
             persistChanges: false,
+            maxFinishedHistoryCount: maxFinishedHistoryCount,
             now: now
         )
     }
@@ -293,11 +319,12 @@ public final class TransferQueue {
         do {
             let result = try await actor.load(normalizeInFlight: true, now: timestamp)
             mergeRestoredRecords(result.records)
+            let prunedAny = pruneFinishedHistoryIfNeeded()
             hasCompletedInitialRestore = true
-            lastPersistenceError = nil
+            updatePersistenceCapacityErrorIfNeeded()
             let hadEarlyChanges = hasUnpersistedChangesBeforeRestore
             hasUnpersistedChangesBeforeRestore = false
-            if persistChanges && (result.normalizedInFlight || hadEarlyChanges) {
+            if persistChanges && (result.normalizedInFlight || prunedAny || hadEarlyChanges) {
                 schedulePersistence(immediate: true)
             }
         } catch {
@@ -312,16 +339,19 @@ public final class TransferQueue {
 
     /// Reloads persisted job records from disk in a single pass, normalizing any stale
     /// in-flight records (`queued`, `discovering`, `running`, `paused`, `verifying`) to
-    /// `.interrupted`.
+    /// `.interrupted`. Retained for synchronous test initialization; production startup
+    /// should use `restore()` off the main actor.
     public func reloadFromStore() {
         do {
             let timestamp = now()
             let result = try store.loadWithStatus(normalizeInFlight: true, now: timestamp)
             jobs = result.records
+            removeAllTerminalResults()
+            let prunedAny = pruneFinishedHistoryIfNeeded()
             hasCompletedInitialRestore = true
             hasUnpersistedChangesBeforeRestore = false
-            lastPersistenceError = nil
-            if persistChanges && result.normalizedInFlight {
+            updatePersistenceCapacityErrorIfNeeded()
+            if persistChanges && (result.normalizedInFlight || prunedAny) {
                 schedulePersistence(immediate: true)
             }
         } catch {
@@ -350,6 +380,12 @@ public final class TransferQueue {
     /// Looks up a transfer job by identifier.
     public func job(id: UUID) -> TransferJobRecord? {
         jobs.first { $0.id == id }
+    }
+
+    /// Returns the recorded terminal snapshot for `id`, even if finished-history retention
+    /// evicted the job from `jobs` to preserve retryable work.
+    public func terminalResult(for id: UUID) -> TransferJobRecord? {
+        terminalResults[id]
     }
 
     /// Enqueues a new transfer job, persists it immediately, and launches execution off the main actor.
@@ -384,6 +420,7 @@ public final class TransferQueue {
             retryOperations[record.id] = operation
             resumableOperations[record.id] = operation
         }
+        _ = pruneFinishedHistoryIfNeeded()
         schedulePersistence(immediate: true)
         startTask(for: record.id, requiredAccountDIDs: requiredAccountDIDs, operation: operation)
         return record.id
@@ -419,6 +456,8 @@ public final class TransferQueue {
         jobs[index].updatedAt = now()
         resumableOperations.removeValue(forKey: jobID)
         clearTelemetry(for: jobID)
+        recordTerminalResult(jobs[index])
+        _ = pruneFinishedHistoryIfNeeded()
         schedulePersistence(immediate: true)
 
         activeTasks[jobID]?.task.cancel()
@@ -463,6 +502,7 @@ public final class TransferQueue {
         jobs[index].errorMessage = nil
         jobs[index].updatedAt = now()
         let requiredDIDs = jobs[index].requiredAccountDIDs
+        removeTerminalResult(for: jobID)
         clearTelemetry(for: jobID)
         schedulePersistence(immediate: true)
 
@@ -543,6 +583,7 @@ public final class TransferQueue {
         jobs[index].errorMessage = nil
         jobs[index].updatedAt = now()
         resumableOperations[jobID] = operation
+        removeTerminalResult(for: jobID)
         clearTelemetry(for: jobID)
         let requiredDIDs = jobs[index].requiredAccountDIDs
         schedulePersistence(immediate: true)
@@ -570,17 +611,18 @@ public final class TransferQueue {
         jobs[index].updatedAt = now()
     }
 
-    /// Retries every job that currently has an in-memory retry closure.
-    public func retryAllRetryable() {
-        let retryIDs = jobs.filter { canRetry(jobID: $0.id) }.map(\.id)
+    /// Retries every job matching `predicate` that currently has an in-memory retry closure.
+    public func retryAllRetryable(matching predicate: (TransferJobRecord) -> Bool = { _ in true }) {
+        let retryIDs = jobs.filter { predicate($0) && canRetry(jobID: $0.id) }.map(\.id)
         for id in retryIDs {
             retry(jobID: id)
         }
     }
 
-    /// Removes only completed jobs from the queue, preserving active, failed, interrupted, and cancelled records.
-    public func clearCompleted() {
-        let completedIDs = Set(jobs.filter { $0.state == .completed }.map(\.id))
+    /// Removes only completed jobs matching `predicate` from the queue, preserving active, failed, interrupted, cancelled, and non-matching records.
+    public func clearCompleted(matching predicate: (TransferJobRecord) -> Bool = { _ in true }) {
+        removeTerminalResults(matching: { $0.state == .completed && predicate($0) })
+        let completedIDs = Set(jobs.filter { $0.state == .completed && predicate($0) }.map(\.id))
         guard !completedIDs.isEmpty else { return }
         jobs.removeAll { completedIDs.contains($0.id) }
         for id in completedIDs {
@@ -596,6 +638,7 @@ public final class TransferQueue {
 
     /// Removes a single finished job from history while leaving active jobs untouched.
     public func dismiss(jobID: UUID) {
+        removeTerminalResult(for: jobID)
         guard let index = jobs.firstIndex(where: { $0.id == jobID }),
               jobs[index].state.isFinished else { return }
         jobs.remove(at: index)
@@ -608,9 +651,10 @@ public final class TransferQueue {
         schedulePersistence(immediate: true)
     }
 
-    /// Removes all finished (non-active) jobs from the queue and persists the remaining jobs.
-    public func clearFinished() {
-        let finishedIDs = Set(jobs.filter(\.state.isFinished).map(\.id))
+    /// Removes all finished (non-active) jobs matching `predicate` from the queue and persists the remaining jobs.
+    public func clearFinished(matching predicate: (TransferJobRecord) -> Bool = { _ in true }) {
+        removeTerminalResults(matching: predicate)
+        let finishedIDs = Set(jobs.filter { $0.state.isFinished && predicate($0) }.map(\.id))
         guard !finishedIDs.isEmpty else { return }
         jobs.removeAll { finishedIDs.contains($0.id) }
         for id in finishedIDs {
@@ -663,6 +707,7 @@ public final class TransferQueue {
                 jobs[index].phaseDescription = nil
                 jobs[index].errorMessage = Self.accountRemovalInterruptionMessage
                 jobs[index].updatedAt = timestamp
+                recordTerminalResult(jobs[index])
                 parkedIDs.append(jobID)
                 mutated = true
             }
@@ -679,6 +724,7 @@ public final class TransferQueue {
         }
 
         if mutated {
+            _ = pruneFinishedHistoryIfNeeded()
             schedulePersistence(immediate: true)
         }
 
@@ -697,9 +743,11 @@ public final class TransferQueue {
         )
     }
 
-    /// Awaits the currently running task for `id`, if any, and flushes pending persistence.
-    /// Primarily useful for deterministic tests.
-    public func waitForJob(id: UUID) async {
+    /// Awaits the currently running task for `id`, if any, flushes pending persistence,
+    /// and returns the job's current or recorded terminal state even if history retention
+    /// evicted the entry from `jobs`.
+    @discardableResult
+    public func waitForJob(id: UUID) async -> TransferJobRecord? {
         while let handle = activeTasks[id] {
             await handle.task.value
             if activeTasks[id]?.generation == handle.generation {
@@ -707,6 +755,7 @@ public final class TransferQueue {
             }
         }
         await flushPersistence()
+        return job(id: id) ?? terminalResults[id]
     }
 
     private func startTask(
@@ -886,7 +935,41 @@ public final class TransferQueue {
 
         resumableOperations.removeValue(forKey: jobID)
         clearTelemetry(for: jobID)
+        recordTerminalResult(jobs[index])
+        _ = pruneFinishedHistoryIfNeeded()
         schedulePersistence(immediate: true)
+    }
+
+    private func recordTerminalResult(_ record: TransferJobRecord) {
+        if terminalResults[record.id] != nil {
+            terminalResultOrder.removeAll { $0 == record.id }
+        }
+        terminalResults[record.id] = record
+        terminalResultOrder.append(record.id)
+        let overflow = terminalResultOrder.count - Self.defaultMaxTerminalResultCacheCount
+        if overflow > 0 {
+            for evictedID in terminalResultOrder.prefix(overflow) {
+                terminalResults.removeValue(forKey: evictedID)
+            }
+            terminalResultOrder.removeFirst(overflow)
+        }
+    }
+
+    private func removeTerminalResult(for jobID: UUID) {
+        guard terminalResults.removeValue(forKey: jobID) != nil else { return }
+        terminalResultOrder.removeAll { $0 == jobID }
+    }
+
+    private func removeTerminalResults(matching predicate: (TransferJobRecord) -> Bool) {
+        let ids = Set(terminalResults.values.filter(predicate).map(\.id))
+        guard !ids.isEmpty else { return }
+        for id in ids { terminalResults.removeValue(forKey: id) }
+        terminalResultOrder.removeAll { ids.contains($0) }
+    }
+
+    private func removeAllTerminalResults() {
+        terminalResults.removeAll()
+        terminalResultOrder.removeAll()
     }
 
     private func mergeRestoredRecords(_ restored: [TransferJobRecord]) {
@@ -901,6 +984,41 @@ public final class TransferQueue {
             merged.append(record)
         }
         jobs = TransferStore.sortedRecords(merged)
+    }
+
+    @discardableResult
+    private func pruneFinishedHistoryIfNeeded() -> Bool {
+        let result = TransferStore.pruneFinishedHistory(
+            jobs,
+            maxFinishedCount: maxFinishedHistoryCount,
+            maxPersistedRecordCount: persistChanges ? store.maxPersistedRecordCount : nil
+        )
+        guard !result.prunedIDs.isEmpty else {
+            return false
+        }
+        jobs = result.records
+        for id in result.prunedIDs {
+            retryOperations.removeValue(forKey: id)
+            resumableOperations.removeValue(forKey: id)
+            clearTelemetry(for: id)
+            if activeTasks[id] == nil {
+                executionGenerations.removeValue(forKey: id)
+            }
+        }
+        return true
+    }
+
+    private func updatePersistenceCapacityErrorIfNeeded() {
+        if persistChanges && jobs.count > store.maxPersistedRecordCount {
+            lastPersistenceError = Self.redactedErrorMessage(
+                for: TransferStoreError.recordLimitExceeded(
+                    count: jobs.count,
+                    limit: store.maxPersistedRecordCount
+                )
+            )
+        } else {
+            lastPersistenceError = nil
+        }
     }
 
     private func schedulePersistence(immediate: Bool) {

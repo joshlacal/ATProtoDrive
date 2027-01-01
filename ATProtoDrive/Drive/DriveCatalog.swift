@@ -19,6 +19,8 @@ enum DriveError: LocalizedError, Equatable {
     case tooManyEditors
     case folderKeyOmitted
     case memberRemovalIncomplete
+    case quarantineFailed(path: String, reason: String)
+    case previewFormatNotAllowed(fileName: String, format: String)
 
     var errorDescription: String? {
         switch self {
@@ -42,7 +44,7 @@ enum DriveError: LocalizedError, Equatable {
         case .fileChanged: "A file changed while it was being read. Try importing it again."
         case .cannotWrite: "Choose a writable destination with a new name and enough free space."
         case .invalidArchive: "The backup is incomplete, damaged or uses a different recovery code."
-        case .invalidCode: "Enter the 40-character offline recovery code that came with this backup."
+        case .invalidCode: "That recovery code doesn’t match. Use the one saved from ATProtoDrive for this exact drive or backup. Codes for another account or for Catbird chat won’t work."
         case .unsupportedArchive: "Choose an ATProtoDrive encrypted backup in a supported format."
         case .noSelection: "Select a file or folder first."
         case .unsupportedServer: "Your account server could not complete this Space request. My Drive requires an AT Protocol Spaces host (#atproto_space_host and #atproto_kem) and Space permissions."
@@ -72,6 +74,10 @@ enum DriveError: LocalizedError, Equatable {
             "Another editor has seen a newer folder key than the host returned. Drive stopped writing to protect your files."
         case .memberRemovalIncomplete:
             "Some files from the removed editor could not be copied yet. Drive will retry automatically."
+        case .quarantineFailed(let path, let reason):
+            "Could not apply macOS quarantine protection to \(URL(fileURLWithPath: path).lastPathComponent): \(reason)."
+        case .previewFormatNotAllowed(let fileName, let format):
+            "“\(fileName)” (\(format)) cannot be previewed inline. Save a quarantined copy to Finder to open it safely."
         }
     }
 

@@ -14,14 +14,16 @@ actor DriveReplica: DriveBlockStorage {
         let lastSync: Date
         let pending: Bool
         let conflicts: [DriveConflictItem]
+        let catalogLevelConflict: Bool
 
-        init(lastSync: Date, pending: Bool, conflicts: [DriveConflictItem] = []) {
+        init(lastSync: Date, pending: Bool, conflicts: [DriveConflictItem] = [], catalogLevelConflict: Bool = false) {
             self.lastSync = lastSync
             self.pending = pending
             self.conflicts = conflicts
+            self.catalogLevelConflict = catalogLevelConflict
         }
 
-        var hasConflicts: Bool { !conflicts.isEmpty }
+        var hasConflicts: Bool { !conflicts.isEmpty || catalogLevelConflict }
         var conflictItemIDs: Set<UUID> { Set(conflicts.map(\.id)) }
 
         func catalogConflictIDs(in catalog: DriveCatalog) -> Set<UUID> {
@@ -86,13 +88,15 @@ actor DriveReplica: DriveBlockStorage {
         var sent: Sent?
         let remoteCheckpoint: DriveRemoteCommitCheckpoint?
         let conflicts: [DriveConflictItem]?
+        let catalogLevelConflict: Bool?
 
         init(schema: Int, owner: String, generation: Int, lastSync: Date,
              base: DriveCatalog, edits: DriveCatalog?, mode: SyncMode?,
              space: String? = nil, dropped: [String]? = nil,
              seen: DriveV3Mark? = nil, sent: Sent? = nil,
              remoteCheckpoint: DriveRemoteCommitCheckpoint? = nil,
-             conflicts: [DriveConflictItem]? = nil) {
+             conflicts: [DriveConflictItem]? = nil,
+             catalogLevelConflict: Bool? = nil) {
             self.schema = schema
             self.owner = owner
             self.generation = generation
@@ -106,6 +110,7 @@ actor DriveReplica: DriveBlockStorage {
             self.sent = sent
             self.remoteCheckpoint = remoteCheckpoint
             self.conflicts = conflicts
+            self.catalogLevelConflict = catalogLevelConflict
         }
 
         var isValid: Bool {
@@ -118,11 +123,17 @@ actor DriveReplica: DriveBlockStorage {
 
         var effectiveMode: SyncMode { mode ?? .fullOffline }
         var activeConflicts: [DriveConflictItem] { conflicts ?? [] }
+        var hasCatalogLevelConflict: Bool { catalogLevelConflict == true }
 
         var snapshot: Snapshot {
             Snapshot(
                 catalog: (edits ?? base).atRevision(generation),
-                status: Status(lastSync: lastSync, pending: edits != nil, conflicts: activeConflicts),
+                status: Status(
+                    lastSync: lastSync,
+                    pending: edits != nil,
+                    conflicts: activeConflicts,
+                    catalogLevelConflict: hasCatalogLevelConflict
+                ),
                 dropped: dropped ?? []
             )
         }
@@ -313,8 +324,51 @@ actor DriveReplica: DriveBlockStorage {
             edits: current.edits,
             mode: current.effectiveMode,
             remoteCheckpoint: checkpoint,
-            conflicts: current.conflicts
+            conflicts: current.conflicts,
+            catalogLevelConflict: current.catalogLevelConflict
         ))
+    }
+
+    /// Persists or clears the catalog-level conflict flag in replica metadata so
+    /// Finder extensions, background sync, and the main app share the same conflict state.
+    /// When `onlyIfLastSyncEquals` or `onlyIfBaseRevisionEquals` is supplied, the write is
+    /// skipped if a newer sync has already superseded that baseline.
+    @discardableResult
+    func setCatalogLevelConflict(
+        _ active: Bool,
+        waitForLock: Duration? = .seconds(5),
+        onlyIfLastSyncEquals expectedLastSync: Date? = nil,
+        onlyIfBaseRevisionEquals expectedBaseRevision: Int? = nil
+    ) async throws -> Snapshot? {
+        let fd = try await lock(wait: waitForLock)
+        defer { close(fd) }
+        guard let current = try state() else { return nil }
+        if let expectedLastSync, current.lastSync != expectedLastSync {
+            return current.snapshot
+        }
+        if let expectedBaseRevision, current.base.revision != expectedBaseRevision {
+            return current.snapshot
+        }
+        let nextValue: Bool? = active ? true : nil
+        guard current.catalogLevelConflict != nextValue else { return current.snapshot }
+        let updated = State(
+            schema: current.schema,
+            owner: current.owner,
+            generation: current.generation,
+            lastSync: current.lastSync,
+            base: current.base,
+            edits: current.edits,
+            mode: current.effectiveMode,
+            space: current.space,
+            dropped: current.dropped,
+            seen: current.seen,
+            sent: current.sent,
+            remoteCheckpoint: current.remoteCheckpoint,
+            conflicts: current.conflicts,
+            catalogLevelConflict: nextValue
+        )
+        try write(updated)
+        return updated.snapshot
     }
 
     func pendingItemIDs() throws -> Set<UUID> {
@@ -488,8 +542,9 @@ actor DriveReplica: DriveBlockStorage {
         return true
     }
 
-    /// Returns the IDs of non-trashed items in `catalog` whose current contents are available locally.
-    /// Folders are considered pinned when all non-trashed descendant files (if any) are cached locally.
+    /// Returns the IDs of non-trashed items in `catalog` whose current contents are cached locally on disk.
+    /// Folders are included when all non-trashed descendant files (if any) have their current blocks cached locally.
+    /// Explicit user pin intent is tracked separately in `DriveDomainStateStore.pinnedItemIDs`.
     func offlineItemAvailability(for catalog: DriveCatalog) async -> Set<UUID> {
         let hierarchy = DriveCatalogHierarchy(catalog: catalog)
         return await offlineItemAvailability(for: catalog, hierarchy: hierarchy)
@@ -874,7 +929,8 @@ actor DriveReplica: DriveBlockStorage {
         try write(State(schema: before.schema, owner: account, generation: catalog.revision, lastSync: before.lastSync,
                         base: before.base, edits: pending, mode: before.effectiveMode,
                         space: before.space, dropped: before.dropped, seen: before.seen, sent: before.sent,
-                        remoteCheckpoint: before.remoteCheckpoint, conflicts: before.conflicts))
+                        remoteCheckpoint: before.remoteCheckpoint, conflicts: before.conflicts,
+                        catalogLevelConflict: before.catalogLevelConflict))
     }
 
     private static func combineConflicts(
@@ -978,7 +1034,6 @@ actor DriveReplica: DriveBlockStorage {
         if let direct = remote as? DriveV3Storage {
             drive = direct
         } else if let team = remote as? TeamDriveStorage {
-            try await team.checkPolicy()
             drive = team.v3Storage
         } else {
             throw DriveError.unsupportedServer
@@ -1625,7 +1680,7 @@ actor DriveReplica: DriveBlockStorage {
         let fd = try await lock(wait: waitForLock)
         defer { close(fd) }
         guard let current = try state() else { throw DriveError.offline }
-        guard current.edits == nil && current.activeConflicts.isEmpty else { throw DriveError.pendingChanges }
+        guard current.edits == nil && current.activeConflicts.isEmpty && !current.hasCatalogLevelConflict else { throw DriveError.pendingChanges }
         cachedState = nil
         invalidateListCaches()
         try FileManager.default.trashItem(at: root, resultingItemURL: nil)
@@ -1645,7 +1700,7 @@ actor DriveReplica: DriveBlockStorage {
         defer { close(fd) }
         if !discardingPendingEdits,
            let current = try state(),
-           current.edits != nil || !current.activeConflicts.isEmpty {
+           current.edits != nil || !current.activeConflicts.isEmpty || current.hasCatalogLevelConflict {
             throw DriveError.pendingChanges
         }
         try await beforeRemove?()

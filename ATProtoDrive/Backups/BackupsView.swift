@@ -47,6 +47,7 @@ public struct BackupsView: View {
     @Environment(AccountStore.self) private var accountStore: AccountStore?
     @Environment(DriveLibrary.self) private var environmentDriveLibrary: DriveLibrary?
     @Environment(TransferQueue.self) private var environmentTransferQueue: TransferQueue?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let explicitDriveLibrary: DriveLibrary?
     private let explicitTransferQueue: TransferQueue?
 
@@ -57,7 +58,7 @@ public struct BackupsView: View {
     @State private var find = BackupsFind()
     @FocusState private var isSearchFocused: Bool
     @State private var browsing: BrowseRequest?
-    @State private var showingSpaceBackupSheet: Bool = false
+    @State private var showingSpaceBackupStrip = false
     @State private var packageToTrash: BackupPackageSummary?
     @State private var hoveredPackageID: UUID?
     @State private var actionError: String?
@@ -152,7 +153,7 @@ public struct BackupsView: View {
 
     private var canFocusSearch: Bool {
         browsing == nil
-            && !showingSpaceBackupSheet
+            && !showingSpaceBackupStrip
             && packageToTrash == nil
             && actionError == nil
             && encryptedExport == nil
@@ -217,16 +218,6 @@ public struct BackupsView: View {
                 )
             }
         }
-        .sheet(isPresented: $showingSpaceBackupSheet) {
-            if let account, let accountStore {
-                SpaceBackupPickerSheet(
-                    account: account,
-                    spaceModel: accountStore.spaceModel(for: account.id)
-                ) { space, repo in
-                    startSpaceBackup(space: space, repo: repo, account: account)
-                }
-            }
-        }
         .confirmationDialog(
             "Move Backup to Trash",
             isPresented: Binding(
@@ -274,6 +265,29 @@ public struct BackupsView: View {
         VStack(spacing: 0) {
             workspaceHeader
             Divider()
+
+            if showingSpaceBackupStrip, let account, let accountStore {
+                InlineSpaceBackupTargetBar(
+                    account: account,
+                    spaceModel: accountStore.spaceModel(for: account.id),
+                    isBackupInProgress: backupStore.isCreatingBackup,
+                    onCancel: {
+                        withAnimation(DriveTheme.Motion.quick(reduceMotion: reduceMotion)) {
+                            showingSpaceBackupStrip = false
+                        }
+                    },
+                    onStartBackup: { space, repo in
+                        withAnimation(DriveTheme.Motion.quick(reduceMotion: reduceMotion)) {
+                            showingSpaceBackupStrip = false
+                        }
+                        startSpaceBackup(space: space, repo: repo, account: account)
+                    }
+                )
+                .id(account.id)
+                .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                Divider()
+            }
+
             unencryptedNoticeBanner
             Divider()
 
@@ -455,7 +469,9 @@ public struct BackupsView: View {
                 .help("Create an unencrypted .atprotodrivebackup snapshot of the selected account's public repository")
 
                 Button {
-                    showingSpaceBackupSheet = true
+                    withAnimation(DriveTheme.Motion.quick(reduceMotion: reduceMotion)) {
+                        showingSpaceBackupStrip.toggle()
+                    }
                 } label: {
                     Label("Back Up Space…", systemImage: "externaldrive.badge.plus")
                 }
@@ -572,7 +588,9 @@ public struct BackupsView: View {
                     .disabled(backupStore.isCreatingBackup || effectiveAccountDID == nil)
 
                     Button("Back Up Space…") {
-                        showingSpaceBackupSheet = true
+                        withAnimation(DriveTheme.Motion.quick(reduceMotion: reduceMotion)) {
+                            showingSpaceBackupStrip = true
+                        }
                     }
                     .buttonStyle(.bordered)
                     .disabled(backupStore.isCreatingBackup || account == nil)
@@ -936,8 +954,7 @@ public struct BackupsView: View {
     }
 
     private func copyToPasteboard(_ value: String, notice: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
+        PasteboardHelper.copyString(value)
         showTransientStatus(notice)
     }
 
@@ -1032,18 +1049,18 @@ public struct BackupsView: View {
     }
 }
 
-// MARK: - Space Backup Picker Sheet
+// MARK: - Inline Space Backup Target Strip
 
-private struct SpaceBackupPickerSheet: View {
+private struct InlineSpaceBackupTargetBar: View {
     let account: AccountStore.Account
     let spaceModel: SpaceListModel
+    let isBackupInProgress: Bool
+    let onCancel: () -> Void
     let onStartBackup: (_ space: SpaceItem, _ repo: RepoEntry) -> Void
-
-    @Environment(\.dismiss) private var dismiss
 
     @State private var selectedSpaceID: SpaceItem.ID?
     @State private var detailModel = SpaceDetailModel()
-    @State private var selectedWriterDID: String = ""
+    @State private var selectedWriterDID = ""
 
     private var selectedSpace: SpaceItem? {
         guard let selectedSpaceID else { return nil }
@@ -1071,15 +1088,53 @@ private struct SpaceBackupPickerSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "externaldrive.badge.plus")
+                    .font(.callout)
+                    .foregroundStyle(DriveTheme.vaultIndigoGradient)
+
                 Text("Back Up Permissioned Space")
-                    .font(.title3.bold())
-                Text(
-                    "Choose a Space and writer repository to fetch via Space endpoints, verify its STAR archive, and save a local .atprotodrivebackup package."
-                )
-                .font(.caption)
+                    .font(.headline)
+
+                if spaceModel.isLoading {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+
+                Spacer(minLength: 8)
+
+                Button {
+                    Task {
+                        await spaceModel.load(account: account)
+                        if selectedSpaceID == nil {
+                            selectedSpaceID = spaceModel.spaces.first?.id
+                        }
+                    }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
+                .disabled(spaceModel.isLoading)
+                .help("Refresh Spaces")
+                .accessibilityLabel("Refresh Spaces")
+
+                Button("Cancel", role: .cancel) {
+                    onCancel()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .keyboardShortcut(.cancelAction)
+
+                Button("Start Backup") {
+                    guard let space = selectedSpace, let repo = selectedRepo else { return }
+                    onStartBackup(space, repo)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .keyboardShortcut(.defaultAction)
+                .disabled(isBackupInProgress || selectedSpace == nil || selectedRepo == nil)
             }
 
             if spaceModel.isLoading && spaceModel.spaces.isEmpty {
@@ -1087,102 +1142,100 @@ private struct SpaceBackupPickerSheet: View {
                     ProgressView()
                         .controlSize(.small)
                     Text("Loading Spaces for @\(account.handle)…")
+                        .font(.callout)
                         .foregroundStyle(.secondary)
                 }
-                .frame(maxWidth: .infinity, minHeight: 140)
             } else if spaceModel.spaces.isEmpty {
-                ContentUnavailableView(
-                    "No Spaces Loaded",
-                    systemImage: "square.stack.3d.up",
-                    description: Text("No permissioned Spaces were found for this account yet. Open or create a Space first, or refresh.")
-                )
-                .frame(maxWidth: .infinity, minHeight: 160)
+                HStack(spacing: 8) {
+                    Image(systemName: "square.stack.3d.up")
+                        .foregroundStyle(.secondary)
+                    Text("No permissioned Spaces were found for this account yet. Open or create a Space first, or refresh.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
             } else {
-                Divider()
-
-                Form {
-                    Picker("Space", selection: $selectedSpaceID) {
-                        ForEach(spaceModel.spaces) { space in
-                            Text("\(space.skey) — \(space.spaceType)")
-                                .tag(Optional(space.id))
+                HStack(alignment: .center, spacing: 14) {
+                    HStack(spacing: 6) {
+                        Text("Space")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Picker("Space", selection: $selectedSpaceID) {
+                            ForEach(spaceModel.spaces) { space in
+                                Text("\(space.skey) — \(space.spaceType)")
+                                    .tag(Optional(space.id))
+                            }
                         }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .frame(maxWidth: 280)
                     }
 
-                    if let space = selectedSpace {
-                        LabeledContent("Space URI") {
-                            Text(space.ref.uriString())
-                                .font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
-                        }
-
-                        if detailModel.isLoading {
-                            HStack(spacing: 6) {
-                                ProgressView()
-                                    .controlSize(.small)
-                                Text("Loading writers…")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        } else if availableWriters.count > 1 {
-                            Picker("Writer Repository", selection: $selectedWriterDID) {
-                                ForEach(availableWriters) { writer in
-                                    Text(writer.did == account.id ? "\(writer.did) (Your Repo)" : writer.did)
-                                        .tag(writer.did)
+                    if selectedSpace != nil {
+                        HStack(spacing: 6) {
+                            Text("Writer")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            if detailModel.isLoading {
+                                HStack(spacing: 5) {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                    Text("Loading writers…")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
                                 }
-                            }
-                        } else if let onlyWriter = availableWriters.first {
-                            LabeledContent("Writer Repository") {
+                            } else if availableWriters.count > 1 {
+                                Picker("Writer Repository", selection: $selectedWriterDID) {
+                                    ForEach(availableWriters) { writer in
+                                        Text(writer.did == account.id ? "\(writer.did) (Your Repo)" : writer.did)
+                                            .tag(writer.did)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                                .labelsHidden()
+                                .frame(maxWidth: 320)
+                            } else if let onlyWriter = availableWriters.first {
                                 Text(onlyWriter.did == account.id ? "\(onlyWriter.did) (Your Repo)" : onlyWriter.did)
                                     .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .textSelection(.enabled)
                             }
                         }
-
-                        if let detailError = detailModel.error {
-                            Label(detailError, systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption)
-                                .foregroundStyle(DriveTheme.conflictAmber)
-                        }
                     }
-                }
-                .formStyle(.columns)
 
-                Spacer(minLength: 0)
-                Divider()
+                    Spacer(minLength: 0)
+                }
+
+                if let space = selectedSpace {
+                    Text(space.ref.uriString())
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
             }
 
-            HStack {
-                Button("Refresh Spaces") {
-                    Task {
-                        await spaceModel.load(account: account)
-                        if selectedSpaceID == nil {
-                            selectedSpaceID = spaceModel.spaces.first?.id
-                        }
-                    }
-                }
-                .buttonStyle(.bordered)
-                .disabled(spaceModel.isLoading)
+            if let listError = spaceModel.error {
+                Label(listError, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(DriveTheme.destructiveRed)
+            }
 
-                Spacer()
-
-                Button("Cancel", role: .cancel) {
-                    dismiss()
-                }
-                .keyboardShortcut(.cancelAction)
-
-                Button("Create Space Backup") {
-                    guard let space = selectedSpace, let repo = selectedRepo else { return }
-                    dismiss()
-                    onStartBackup(space, repo)
-                }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-                .disabled(selectedSpace == nil || selectedRepo == nil)
+            if let detailError = detailModel.error {
+                Label(detailError, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(DriveTheme.conflictAmber)
             }
         }
-        .padding(20)
-        .background(DriveTheme.workspaceCanvas)
-        .frame(width: 540, height: 390)
-        .task {
+        .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
+        .padding(.vertical, 12)
+        .background(DriveTheme.subtleSurfaceFill)
+        .onExitCommand {
+            onCancel()
+        }
+        .task(id: account.id) {
             if spaceModel.spaces.isEmpty {
                 await spaceModel.load(account: account)
             }

@@ -87,8 +87,7 @@ public struct PublicRepositoryToolbar<TrailingRow2: View>: View {
                             .truncationMode(.middle)
                             .textSelection(.enabled)
                         Button {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(repository.did, forType: .string)
+                            PasteboardHelper.copyString(repository.did)
                             copiedDID = true
                             let targetDID = repository.did
                             Task {
