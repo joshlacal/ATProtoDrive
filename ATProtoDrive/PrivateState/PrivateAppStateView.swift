@@ -210,7 +210,7 @@ public struct PrivateAppStateView: View {
                 .frame(width: 172)
 
                 Button {
-                    copyToClipboard(rawJSON)
+                    PasteboardHelper.copyString(rawJSON)
                     copiedJSON = true
                     copyResetTask?.cancel()
                     copyResetTask = Task {
@@ -524,7 +524,7 @@ public struct PrivateAppStateView: View {
                                     if reduceMotion { mutate() } else { withAnimation(.easeInOut(duration: 0.16), mutate) }
                                 }
                             ),
-                            onCopyItemJSON: { copyToClipboard(item.rawItemJSON) }
+                            onCopyItemJSON: { PasteboardHelper.copyString(item.rawItemJSON) }
                         )
                     }
                 }
@@ -608,12 +608,6 @@ public struct PrivateAppStateView: View {
                 }
             }
         }
-    }
-
-    private func copyToClipboard(_ value: String) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(value, forType: .string)
     }
 }
 

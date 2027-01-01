@@ -828,6 +828,121 @@ final class DriveArchiveExplorerState {
     }
 }
 
+/// Target destination for restoring a verified `.drive` `.atdlock` archive.
+enum DriveArchiveRestoreDestination: Hashable, Identifiable, Sendable {
+    case local
+    case cloudDrive(accountDID: String, handle: String)
+    case teamDrive(accountDID: String, accountHandle: String, metadata: TeamDriveMetadata)
+
+    var id: String {
+        switch self {
+        case .local:
+            "local"
+        case .cloudDrive(let did, _):
+            "cloud|\(did)"
+        case .teamDrive(let did, _, let metadata):
+            "team|\(did)|\(metadata.spaceURI)"
+        }
+    }
+
+    var browserSource: BrowserSource {
+        switch self {
+        case .local:
+            .global(.localDrive)
+        case .cloudDrive(let did, _):
+            .account(did: did, destination: .drive)
+        case .teamDrive(let did, _, _):
+            .account(did: did, destination: .teamDrives)
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .local:
+            return "On My Mac"
+        case .cloudDrive(let did, let handle):
+            let label = handle.isEmpty ? did : "@\(handle)"
+            return "My Drive — \(label)"
+        case .teamDrive(_, _, let metadata):
+            return metadata.displayTitle
+        }
+    }
+
+    var buttonTargetName: String {
+        switch self {
+        case .local: "This Mac"
+        case .cloudDrive: "My Drive"
+        case .teamDrive: "Team Drive"
+        }
+    }
+
+    var selectiveButtonTargetName: String {
+        switch self {
+        case .local: "Mac"
+        case .cloudDrive: "My Drive"
+        case .teamDrive: "Team Drive"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .local: "internaldrive"
+        case .cloudDrive: "icloud"
+        case .teamDrive: "folder.badge.person.crop"
+        }
+    }
+
+    var accountDID: String? {
+        switch self {
+        case .local: nil
+        case .cloudDrive(let did, _): did
+        case .teamDrive(let did, _, _): did
+        }
+    }
+
+    var isCloud: Bool {
+        self != .local
+    }
+}
+
+/// Readiness state for a restore destination before committing blocks.
+enum DriveArchiveRestoreReadiness: Equatable, Sendable {
+    case ready
+    case checking
+    case locked
+    case readOnly
+    case unavailable(String)
+
+    var isReady: Bool {
+        self == .ready
+    }
+
+    var statusSuffix: String {
+        switch self {
+        case .ready: "Unlocked"
+        case .checking: "Checking…"
+        case .locked: "Locked"
+        case .readOnly: "Read-only"
+        case .unavailable: "Unavailable"
+        }
+    }
+
+    var blockingMessage: String? {
+        switch self {
+        case .ready:
+            nil
+        case .checking:
+            "Checking Labyrinth vault status and write access for this destination…"
+        case .locked:
+            "This drive’s Labyrinth vault is locked on this Mac. Unlock it in ATProtoDrive before restoring to it."
+        case .readOnly:
+            "You have read-only access to this Team Shared Drive. Choose On My Mac or a writable drive to restore."
+        case .unavailable(let reason):
+            reason
+        }
+    }
+}
+
 struct DriveArchiveSheet: View {
     private enum OperationPipeline: Equatable {
         case exportLocal
@@ -868,7 +983,7 @@ struct DriveArchiveSheet: View {
     var isSelection = false
     var attachment: DriveArchive.Attachment?
     var initialURL: URL?
-    var onRestoredFiles: (() -> Void)?
+    var onRestoredFiles: ((BrowserSource) -> Void)?
 
     @Environment(AccountStore.self) private var accountStore
     @Environment(\.dismiss) private var dismiss
@@ -877,29 +992,39 @@ struct DriveArchiveSheet: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var scratch: URL?
-    @State private var code = ""
+    @State private var generatedCode: LabyrinthRecoveryCode?
+    @State private var creationChallenge: LabyrinthRecoveryVerificationChallenge?
+    @State private var creationFirstAnswer = ""
+    @State private var creationSecondAnswer = ""
+    @State private var creationHasRecordedCard = false
+    @State private var recoveryInputCode = LabyrinthRecoveryCode()
+    @State private var recoveryValidationMessage: String?
     @State private var backupName = DriveArchive.Name()
     @State private var phase: DriveArchive.Phase?
     @State private var activePipeline: OperationPipeline?
-    @State private var savedCode = false
-    @State private var showCode = false
-    @State private var showEnteredCode = false
-    @State private var copyFeedback = DriveCodeCopyFeedback()
-    @State private var copyTickNow = Date()
     @State private var copiedFilename = false
     @State private var filenameCopyTask: Task<Void, Never>?
     @State private var input: URL?
     @State private var hovering = false
     @State private var summary: DriveArchive.Summary?
+    @State private var previewSession: DriveArchive.PreviewSession?
     @State private var explorer = DriveArchiveExplorerState()
     @FocusState private var searchFocused: Bool
     @FocusState private var codeFieldFocused: Bool
     @State private var previewURL: URL?
     @State private var previewDirectory: URL?
     @State private var previewTask: Task<Void, Never>?
+    @State private var blockedPreviewNotice: DrivePreviewTrustPolicy.PreviewBlockedNotice?
+    @State private var blockedPreviewItem: DriveItem?
     @State private var success: String?
     @State private var output: URL?
-    @State private var restoredFiles = false
+    @State private var restoredSource: BrowserSource?
+    @State private var selectedRestoreDestination: DriveArchiveRestoreDestination = .local
+    @State private var userSelectedRestoreDestination = false
+    @State private var availableTeamDrives: [TeamDrivesModel.AccountTeamDrive] = []
+    @State private var restoreReadiness: [DriveArchiveRestoreDestination: DriveArchiveRestoreReadiness] = [.local: .ready]
+    @State private var targetCatalogs: [DriveArchiveRestoreDestination: DriveCatalog] = [:]
+    @State private var destinationProbeTask: Task<Void, Never>?
     @State private var problem: String?
     @State private var job: UUID?
     @State private var task: Task<Void, Never>?
@@ -913,7 +1038,7 @@ struct DriveArchiveSheet: View {
         isSelection: Bool = false,
         attachment: DriveArchive.Attachment? = nil,
         initialURL: URL? = nil,
-        onRestoredFiles: (() -> Void)? = nil
+        onRestoredFiles: ((BrowserSource) -> Void)? = nil
     ) {
         self.source = source
         self.library = library
@@ -958,8 +1083,39 @@ struct DriveArchiveSheet: View {
     private var isVerifiedDriveTree: Bool { summary?.catalog != nil && success == nil }
     private var isSelective: Bool { explorer.isSelective }
     private var practiceCode: String? { DriveRecoveryResources.practiceCode(for: input) }
-    private var recoveryCode: String { practiceCode ?? code }
+    private var recoveryCode: String {
+        if let practiceCode { return practiceCode }
+        return recoveryInputCode.isValid ? recoveryInputCode.canonicalV2Code : ""
+    }
+    private var canExportBackup: Bool {
+        guard let challenge = creationChallenge, generatedCode != nil else { return false }
+        return creationHasRecordedCard
+            && challenge.isSatisfied(first: creationFirstAnswer, second: creationSecondAnswer)
+            && !busy
+    }
     private var busy: Bool { task != nil || job != nil }
+
+    private var selectedRestoreReadiness: DriveArchiveRestoreReadiness {
+        if selectedRestoreDestination == .local { return .ready }
+        return restoreReadiness[selectedRestoreDestination] ?? .checking
+    }
+
+    private var restoreActionTitle: String {
+        if summary?.kind == .repository {
+            return "Restore to This Mac"
+        }
+        if isSelective {
+            return "Restore Selected to \(selectedRestoreDestination.selectiveButtonTargetName)"
+        }
+        return "Restore to \(selectedRestoreDestination.buttonTargetName)"
+    }
+
+    private var canCommitRestore: Bool {
+        if summary?.kind == .repository {
+            return !busy
+        }
+        return !busy && selectedRestoreReadiness.isReady
+    }
 
     private var reportPhase: DriveArchive.PhaseHandler {
         { @MainActor step in
@@ -1014,6 +1170,33 @@ struct DriveArchiveSheet: View {
                 .scrollBounceBehavior(.basedOnSize)
             }
 
+            if let blocked = blockedPreviewNotice {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "shield.lefthalf.filled")
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 2)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(blocked.title)
+                            .font(.callout.weight(.medium))
+                        Text(blocked.message)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 8)
+                    if let blockedItem = blockedPreviewItem,
+                       let catalog = summary?.catalog,
+                       !catalog.isTrashed(blockedItem) {
+                        Button("Save to Finder…") {
+                            extract(selectionOverride: [blockedItem.id])
+                        }
+                        .controlSize(.small)
+                        .disabled(busy)
+                    }
+                }
+                .padding(10)
+                .driveRecessedSurface(cornerRadius: 8)
+            }
+
             if let problem {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -1044,8 +1227,8 @@ struct DriveArchiveSheet: View {
         .frame(
             minWidth: isVerifiedDriveTree ? 690 : 540,
             idealWidth: isVerifiedDriveTree ? 740 : 560,
-            minHeight: isVerifiedDriveTree ? 620 : (creating ? 500 : 560),
-            idealHeight: isVerifiedDriveTree ? 680 : (creating ? 516 : 568)
+            minHeight: isVerifiedDriveTree ? 620 : (creating ? 560 : 580),
+            idealHeight: isVerifiedDriveTree ? 680 : (creating ? 580 : 600)
         )
         .interactiveDismissDisabled(busy)
         .quickLookPreview($previewURL)
@@ -1056,9 +1239,8 @@ struct DriveArchiveSheet: View {
         }
         .onAppear {
             if let initialURL, !creating, input == nil { input = initialURL }
-            if creating, code.isEmpty {
-                do { code = try LabyrinthFrames.generateCode() }
-                catch { problem = DriveBrowser.describe(error) }
+            if creating, generatedCode == nil {
+                generateArchiveRecoveryCode()
             }
             if !creating && input != nil && practiceCode == nil && summary == nil {
                 codeFieldFocused = true
@@ -1067,10 +1249,15 @@ struct DriveArchiveSheet: View {
         .onDisappear {
             filenameCopyTask?.cancel()
             filenameCopyTask = nil
+            destinationProbeTask?.cancel()
+            destinationProbeTask = nil
             previewTask?.cancel()
             cleanUpPreview()
+            previewSession = nil
             task?.cancel()
-            code = ""
+            clearCreationBuffers()
+            recoveryInputCode.clear()
+            recoveryValidationMessage = nil
             if let scratch { try? FileManager.default.removeItem(at: scratch) }
         }
         .task {
@@ -1171,7 +1358,12 @@ struct DriveArchiveSheet: View {
 
     private var multiPhaseProgressPanel: some View {
         let record = job.flatMap { queue.job(id: $0) }
-        let phaseTitle = phase?.rawValue ?? record?.title ?? "Working…"
+        let phaseTitle: String = {
+            if phase == .restoring && summary?.kind == .drive {
+                return "Restoring to \(selectedRestoreDestination.shortName)"
+            }
+            return phase?.rawValue ?? record?.title ?? "Working…"
+        }()
         let total = record?.totalBytes ?? 0
         let completed = record?.bytesCompleted ?? 0
 
@@ -1273,7 +1465,7 @@ struct DriveArchiveSheet: View {
                             .monospacedDigit()
                     }
                     if !sel.canExtractToFinder && sel.trashedCount > 0 {
-                        Text("Deselect Trash items to enable Save to Finder, or use Restore to This Mac.")
+                        Text("Deselect Trash items to enable Save to Finder, or use \(restoreActionTitle).")
                             .font(.caption2)
                             .foregroundStyle(DriveTheme.conflictAmber)
                     }
@@ -1283,8 +1475,8 @@ struct DriveArchiveSheet: View {
             Spacer()
 
             if success != nil {
-                if restoredFiles, let onRestoredFiles {
-                    Button("View Files") { dismiss(); onRestoredFiles() }
+                if let restoredSource, let onRestoredFiles {
+                    Button("View Files") { dismiss(); onRestoredFiles(restoredSource) }
                         .buttonStyle(.bordered)
                 }
                 Button("Done") { dismiss() }
@@ -1301,11 +1493,11 @@ struct DriveArchiveSheet: View {
 
                 if let source {
                     Menu("Other Locations") {
-                        Button(
-                            library.isSample ? "Backups in Temporary Library" : "Backups on This Mac",
-                            systemImage: "internaldrive"
-                        ) { export(source, local: true) }
+                        Button("Save to Custom Folder…", systemImage: "folder") {
+                            export(source, local: false)
+                        }
                         if accounts.isEmpty && !accountStore.accounts.isEmpty {
+                            Divider()
                             Section("My Drive") {
                                 ForEach(accountStore.accounts) { account in
                                     Button(account.handle) { exportToDrive(source, account: account) }
@@ -1314,12 +1506,14 @@ struct DriveArchiveSheet: View {
                         }
                     }
                     .fixedSize()
-                    .disabled(!savedCode || code.isEmpty || busy)
+                    .disabled(!canExportBackup)
 
-                    Button("Save to Folder…") { export(source) }
-                        .buttonStyle(.borderedProminent)
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(!savedCode || code.isEmpty || busy)
+                    Button(library.isSample ? "Save to Temporary Library" : "Save to Backups on This Mac") {
+                        export(source, local: true)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canExportBackup)
                 } else if let summary {
                     if let catalog = summary.catalog {
                         let extractEnabled = !busy && canExtract(catalog)
@@ -1332,11 +1526,15 @@ struct DriveArchiveSheet: View {
                                     : "Save to Finder extracts active files only — deselect Trash items to enable"
                             )
                     }
-                    Button(isSelective ? "Restore Selected to Mac" : "Restore to This Mac") { restore() }
+                    Button(restoreActionTitle) { restore() }
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
-                        .disabled(busy)
-                        .help("Import files, version history, and Trash into On My Mac without overwriting existing items")
+                        .disabled(!canCommitRestore)
+                        .help(
+                            summary.kind == .repository
+                                ? "Restore verified repository package into Backups on this Mac"
+                                : "Import files, version history, and Trash into \(selectedRestoreDestination.shortName) without overwriting existing items"
+                        )
                 } else {
                     Button("Verify Backup") { verify() }
                         .buttonStyle(.borderedProminent)
@@ -1412,7 +1610,6 @@ struct DriveArchiveSheet: View {
             Text("Create an encrypted .atdlock copy of these repository records. The original local package remains unencrypted and referenced blobs are not downloaded.")
                 .font(.callout)
         }
-
         HStack(spacing: 10) {
             Text("Filename")
                 .font(.callout.weight(.medium))
@@ -1441,120 +1638,22 @@ struct DriveArchiveSheet: View {
                 .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
         )
 
-        let isCopiedOnClipboard = copyFeedback.generation != nil
-        let remainingSecs = copyFeedback.remainingSeconds(at: copyTickNow)
-
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text("Recovery Code")
-                    .font(.headline)
-                Text("40 chars")
-                    .font(.system(.caption2, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(DriveTheme.recessedFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency), in: Capsule())
-
-                Spacer()
-
-                Button {
-                    showCode.toggle()
-                } label: {
-                    Label(showCode ? "Hide" : "Reveal", systemImage: showCode ? "eye.slash" : "eye")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Button {
-                    copyCode()
-                } label: {
-                    Label(
-                        isCopiedOnClipboard ? "Copied" : "Copy Code",
-                        systemImage: isCopiedOnClipboard ? "checkmark" : "doc.on.doc"
-                    )
-                    .foregroundStyle(isCopiedOnClipboard ? DriveTheme.encryptedGreen : .primary)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .task(id: copyFeedback.generation) {
-                    guard let generation = copyFeedback.generation else { return }
-                    copyTickNow = Date()
-                    // Observe ownership only while the feedback is visible. Expiry
-                    // remains independent of the sheet’s lifetime.
-                    while copyFeedback.generation == generation {
-                        do { try await Task.sleep(for: .seconds(1)) } catch { return }
-                        copyTickNow = Date()
-                        copyFeedback.refresh(observing: generation, current: NSPasteboard.general.changeCount)
-                    }
-                }
-            }
-
-            Group {
-                if showCode {
-                    Text(code)
-                } else {
-                    Text(String(repeating: "•••• ", count: 10).trimmingCharacters(in: .whitespaces))
-                        .textSelection(.disabled)
-                        .foregroundStyle(.secondary)
-                        .accessibilityLabel("Recovery code hidden")
-                }
-            }
-            .font(.system(.body, design: .monospaced))
-            .lineSpacing(5)
-            .fixedSize(horizontal: false, vertical: true)
-            .privacySensitive()
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .driveRecessedSurface(cornerRadius: DriveTheme.Radius.control)
-
-            HStack(spacing: 6) {
-                if isCopiedOnClipboard, let remainingSecs {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.caption)
-                        .foregroundStyle(DriveTheme.encryptedGreen)
-                    Text("Copied to clipboard · auto-clears in \(remainingSecs)s")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(DriveTheme.encryptedGreen)
-                        .monospacedDigit()
-                } else {
-                    Image(systemName: "timer")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text("Drive automatically clears copied recovery codes from the clipboard after \(DriveCodeCopyFeedback.lifetime) seconds.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
+        if let generatedCode, let creationChallenge {
+            LabyrinthRecoveryCardView(
+                code: generatedCode,
+                challenge: creationChallenge,
+                archiveFilename: backupName.filename,
+                firstAnswer: $creationFirstAnswer,
+                secondAnswer: $creationSecondAnswer,
+                hasRecordedCard: $creationHasRecordedCard,
+                disabled: busy
+            )
         }
-        .padding(14)
-        .background(DriveTheme.elevatedControlFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-        .overlay(
-            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                .strokeBorder(
-                    isCopiedOnClipboard ? DriveTheme.encryptedGreen.opacity(contrast == .increased ? 0.75 : 0.45) : DriveTheme.hairlineColor(contrast: contrast),
-                    lineWidth: 1
-                )
-        )
 
-        Text("Save the recovery code under this filename in your password manager. Anyone with both the file and the code can open it, and Drive cannot replace a lost code.")
-            .font(.callout)
+        Text("Drive clears copied recovery codes from the clipboard after \(DriveCodeCopyFeedback.lifetime) seconds. Keep the recovery card separate from this file — Drive cannot replace a lost code.")
+            .font(.caption)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
-
-        let canConfirmSaved = showCode || copyFeedback.hasCopied || savedCode
-        VStack(alignment: .leading, spacing: 4) {
-            Toggle("I saved the recovery code separately", isOn: $savedCode)
-                .toggleStyle(.checkbox)
-                .font(.body.weight(.medium))
-                .disabled(busy || !canConfirmSaved)
-
-            if !canConfirmSaved {
-                Text("Copy or reveal the recovery code above before confirming.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.leading, 20)
-            }
-        }
     }
 
     // MARK: - Step 1 & 2 (Verify & Selective Restore)
@@ -1604,7 +1703,8 @@ struct DriveArchiveSheet: View {
                         return false
                     }
                     input = url
-                    code = ""
+                    recoveryInputCode.clear()
+                    recoveryValidationMessage = nil
                     problem = nil
                     clearVerification()
                     if DriveRecoveryResources.practiceCode(for: url) == nil {
@@ -1612,47 +1712,33 @@ struct DriveArchiveSheet: View {
                     }
                     return true
                 } isTargeted: { hovering = $0 && attachment == nil }
-
                 if practiceCode == nil {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             Text("Recovery Code")
                                 .font(.headline)
                             Spacer()
-                            if code.isEmpty {
-                                Button("Paste", systemImage: "doc.on.clipboard") {
-                                    if let pasted = NSPasteboard.general.string(forType: .string) {
-                                        code = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    }
-                                }
-                                .buttonStyle(.borderless)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(DriveTheme.systemAccent)
+                            Button("Import Recovery File…", systemImage: "doc.text") {
+                                importRecoveryCardForArchive()
                             }
-                            Button(showEnteredCode ? "Hide" : "Show", systemImage: showEnteredCode ? "eye.slash" : "eye") {
-                                showEnteredCode.toggle()
-                            }
-                            .buttonStyle(.borderless)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
 
-                        Group {
-                            if showEnteredCode {
-                                TextField("40-character recovery code", text: $code)
-                            } else {
-                                SecureField("40-character recovery code", text: $code)
+                        LabyrinthRecoveryCodeField(
+                            code: $recoveryInputCode,
+                            validationMessage: $recoveryValidationMessage,
+                            disabled: busy,
+                            autoFocus: input != nil,
+                            onSubmitComplete: {
+                                if input != nil && !recoveryCode.isEmpty && !busy {
+                                    verify()
+                                }
                             }
-                        }
-                        .font(.system(.body, design: .monospaced))
-                        .textFieldStyle(.roundedBorder)
-                        .focused($codeFieldFocused)
-                        .privacySensitive()
-                        .onChange(of: code) { clearVerification(); problem = nil }
-                        .onSubmit {
-                            if input != nil && !recoveryCode.isEmpty && !busy {
-                                verify()
-                            }
+                        )
+                        .onChange(of: recoveryInputCode) { _, _ in
+                            clearVerification()
+                            problem = nil
                         }
                     }
                 }
@@ -1665,6 +1751,7 @@ struct DriveArchiveSheet: View {
 
                 if let catalog = summary.catalog, let tree = explorer.archiveTree {
                     archiveTreeExplorer(catalog: catalog, tree: tree)
+                    restoreDestinationBar
                     destinationExplanationBar
                 } else {
                     HStack(spacing: 10) {
@@ -1747,7 +1834,7 @@ struct DriveArchiveSheet: View {
                     explorer.conflictsOnly.toggle()
                 } label: {
                     Label(
-                        "\(tree.conflictCount) \(tree.conflictCount == 1 ? "collision" : "collisions") with On My Mac",
+                        "\(tree.conflictCount) \(tree.conflictCount == 1 ? "collision" : "collisions") with \(selectedRestoreDestination.shortName)",
                         systemImage: "exclamationmark.triangle.fill"
                     )
                     .font(.caption.weight(.medium))
@@ -1772,18 +1859,198 @@ struct DriveArchiveSheet: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .help(explorer.conflictsOnly ? "Show all archived items" : "Filter to items that differ from On My Mac")
+                .help(explorer.conflictsOnly ? "Show all archived items" : "Filter to items that differ from \(selectedRestoreDestination.shortName)")
             }
 
             Spacer()
         }
     }
 
+    private var restoreDestinationBar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Text("Restore to:")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.secondary)
+
+                Menu {
+                    Button {
+                        selectRestoreDestination(.local)
+                    } label: {
+                        Label("On My Mac (Local Drive)", systemImage: "internaldrive")
+                    }
+
+                    if !accountStore.accounts.isEmpty {
+                        Divider()
+                        Section("Cloud Drives") {
+                            ForEach(accountStore.accounts) { account in
+                                let dest = DriveArchiveRestoreDestination.cloudDrive(
+                                    accountDID: account.id,
+                                    handle: account.handle
+                                )
+                                let status = restoreReadiness[dest] ?? .checking
+                                Button {
+                                    selectRestoreDestination(dest)
+                                } label: {
+                                    Label(
+                                        "\(dest.shortName) (\(status.statusSuffix))",
+                                        systemImage: status == .locked ? "lock.fill" : "icloud"
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if !availableTeamDrives.isEmpty {
+                        Divider()
+                        Section("Team Shared Drives") {
+                            ForEach(availableTeamDrives) { entry in
+                                let dest = DriveArchiveRestoreDestination.teamDrive(
+                                    accountDID: entry.accountDID,
+                                    accountHandle: entry.accountHandle,
+                                    metadata: entry.drive.metadata
+                                )
+                                let status = restoreReadiness[dest] ?? (entry.drive.canWrite ? .checking : .readOnly)
+                                Button {
+                                    selectRestoreDestination(dest)
+                                } label: {
+                                    Label(
+                                        teamDriveDestinationLabel(entry, status: status),
+                                        systemImage: status == .locked ? "lock.fill" : "folder.badge.person.crop"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: selectedRestoreDestinationIcon)
+                            .font(.caption)
+                            .foregroundStyle(selectedRestoreDestinationIconColor)
+                        Text(selectedRestoreDestinationLabel)
+                            .font(.callout.weight(.medium))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                .menuStyle(.button)
+                .buttonStyle(.bordered)
+                .fixedSize(horizontal: false, vertical: true)
+                .help("Choose whether to restore this archive to On My Mac, an unlocked My Drive, or a writable Team Shared Drive")
+
+                Spacer(minLength: 4)
+            }
+
+            if let blockingMessage = selectedRestoreReadiness.blockingMessage {
+                HStack(spacing: 6) {
+                    Image(systemName: selectedRestoreReadiness == .checking ? "hourglass" : "lock.fill")
+                        .font(.caption)
+                        .foregroundStyle(selectedRestoreReadiness == .checking ? Color.secondary : DriveTheme.conflictAmber)
+                    Text(blockingMessage)
+                        .font(.caption)
+                        .foregroundStyle(selectedRestoreReadiness == .checking ? Color.secondary : DriveTheme.conflictAmber)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                .strokeBorder(
+                    selectedRestoreReadiness.isReady || selectedRestoreReadiness == .checking
+                        ? DriveTheme.hairlineColor(contrast: contrast)
+                        : DriveTheme.conflictAmber.opacity(contrast == .increased ? 0.75 : 0.45),
+                    lineWidth: 1
+                )
+        )
+    }
+
+    private var selectedRestoreDestinationLabel: String {
+        if !selectedRestoreDestination.isCloud {
+            return selectedRestoreDestination.shortName
+        }
+        return "\(selectedRestoreDestination.shortName) (\(selectedRestoreReadiness.statusSuffix))"
+    }
+
+    private var selectedRestoreDestinationIcon: String {
+        if !selectedRestoreDestination.isCloud {
+            return "internaldrive"
+        }
+        switch selectedRestoreReadiness {
+        case .ready: return "lock.open"
+        case .checking: return selectedRestoreDestination.symbolName
+        case .locked: return "lock.fill"
+        case .readOnly: return "eye"
+        case .unavailable: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    private var selectedRestoreDestinationIconColor: Color {
+        if !selectedRestoreDestination.isCloud {
+            return .secondary
+        }
+        switch selectedRestoreReadiness {
+        case .ready: return .indigo
+        case .checking: return .secondary
+        case .locked, .readOnly, .unavailable: return DriveTheme.conflictAmber
+        }
+    }
+
+    private func teamDriveDestinationLabel(
+        _ entry: TeamDrivesModel.AccountTeamDrive,
+        status: DriveArchiveRestoreReadiness
+    ) -> String {
+        let base: String
+        if accountStore.accounts.count > 1 {
+            let handle = entry.accountHandle.isEmpty ? entry.accountDID : "@\(entry.accountHandle)"
+            base = "\(entry.drive.metadata.displayTitle) — \(handle)"
+        } else {
+            base = entry.drive.metadata.displayTitle
+        }
+        return "\(base) (\(status.statusSuffix))"
+    }
+
+    private func selectRestoreDestination(_ destination: DriveArchiveRestoreDestination) {
+        userSelectedRestoreDestination = true
+        selectedRestoreDestination = destination
+        problem = nil
+        if let catalog = summary?.catalog {
+            rebuildExplorerTree(archive: catalog, target: targetCatalogs[destination])
+        }
+    }
+
+    private func rebuildExplorerTree(archive: DriveCatalog, target: DriveCatalog?) {
+        let currentSelection = explorer.selection
+        let currentExpanded = explorer.expandedFolders
+        let currentFocused = explorer.focusedItemID
+        let currentSearch = explorer.search
+        let currentConflictsOnly = explorer.conflictsOnly
+        Task {
+            let tree = await Task.detached(priority: .userInitiated) {
+                DriveArchiveTree.build(archive: archive, local: target)
+            }.value
+            guard !Task.isCancelled else { return }
+            explorer.load(
+                tree: tree,
+                initialExpanded: currentExpanded,
+                initialSelection: currentSelection,
+                initialFocusedID: currentFocused
+            )
+            explorer.search = currentSearch
+            explorer.conflictsOnly = currentConflictsOnly
+        }
+    }
+
     private var destinationExplanationBar: some View {
         HStack(spacing: 12) {
-            Label("Restore to This Mac: imports files, versions & Trash (never overwrites)", systemImage: "internaldrive")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            Label(
+                "\(restoreActionTitle): imports files, versions & Trash (never overwrites)",
+                systemImage: selectedRestoreDestination.symbolName
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
             Spacer(minLength: 4)
             Label("Save to Finder: extracts current files only", systemImage: "folder")
                 .font(.caption)
@@ -1995,8 +2262,21 @@ struct DriveArchiveSheet: View {
 
     private func previewFile(_ item: DriveItem) {
         guard !item.isFolder, item.current != nil, let input, let summary, explorer.loadingPreviewID == nil else { return }
-        let secret = recoveryCode
         problem = nil
+        blockedPreviewNotice = nil
+        blockedPreviewItem = nil
+        if !DrivePreviewTrustPolicy.isSafePreviewFileName(item.name, contentType: item.contentType) {
+            cleanUpPreview()
+            blockedPreviewItem = item
+            blockedPreviewNotice = DrivePreviewTrustPolicy.blockedNotice(
+                for: item.name,
+                contentType: item.contentType,
+                origin: .archive
+            )
+            return
+        }
+        let secret = recoveryCode
+        let activeSession = previewSession
         explorer.loadingPreviewID = item.id
         previewTask?.cancel()
         previewTask = Task {
@@ -2007,13 +2287,22 @@ struct DriveArchiveSheet: View {
                     input,
                     code: secret,
                     verified: summary,
-                    itemID: item.id
+                    itemID: item.id,
+                    previewSession: activeSession
                 )
                 try Task.checkCancellation()
                 previewDirectory = prepared.directory
                 previewURL = prepared.file
             } catch is CancellationError {
                 cleanUpPreview()
+            } catch DriveError.previewFormatNotAllowed {
+                cleanUpPreview()
+                blockedPreviewItem = item
+                blockedPreviewNotice = DrivePreviewTrustPolicy.blockedNotice(
+                    for: item.name,
+                    contentType: item.contentType,
+                    origin: .archive
+                )
             } catch {
                 cleanUpPreview()
                 problem = DriveBrowser.describe(error)
@@ -2032,7 +2321,8 @@ struct DriveArchiveSheet: View {
     private func chooseBackup() {
         if let chosen = DrivePanels.archive() {
             input = chosen
-            code = ""
+            recoveryInputCode.clear()
+            recoveryValidationMessage = nil
             problem = nil
             clearVerification()
             if DriveRecoveryResources.practiceCode(for: chosen) == nil {
@@ -2041,37 +2331,65 @@ struct DriveArchiveSheet: View {
         }
     }
 
+    private func generateArchiveRecoveryCode() {
+        do {
+            let raw = try LabyrinthFrames.generateCode()
+            guard let parsed = LabyrinthRecoveryCode.parse(raw),
+                  let challenge = LabyrinthRecoveryVerificationChallenge(code: parsed)
+            else {
+                problem = DriveBrowser.describe(DriveError.invalidCode)
+                return
+            }
+            generatedCode = parsed
+            creationChallenge = challenge
+            creationFirstAnswer = ""
+            creationSecondAnswer = ""
+            creationHasRecordedCard = false
+        } catch {
+            problem = DriveBrowser.describe(error)
+        }
+    }
+
+    private func clearCreationBuffers() {
+        generatedCode = nil
+        creationChallenge = nil
+        creationFirstAnswer = ""
+        creationSecondAnswer = ""
+        creationHasRecordedCard = false
+    }
+
+    private func importRecoveryCardForArchive() {
+        guard let result = LabyrinthRecoveryFileImporter.importRecoveryCard() else { return }
+        switch result {
+        case .success(let card):
+            recoveryInputCode = card.code
+            recoveryValidationMessage = card.mismatch(with: .backup)
+            problem = nil
+            clearVerification()
+        case .failure(let error):
+            recoveryValidationMessage = error.message
+        }
+    }
+
     private func clearVerification() {
+        destinationProbeTask?.cancel()
+        destinationProbeTask = nil
         previewTask?.cancel()
         cleanUpPreview()
+        previewSession = nil
+        blockedPreviewNotice = nil
+        blockedPreviewItem = nil
         summary = nil
+        selectedRestoreDestination = .local
+        userSelectedRestoreDestination = false
+        availableTeamDrives = []
+        restoreReadiness = [.local: .ready]
+        targetCatalogs = [:]
         explorer.reset()
     }
 
-    @discardableResult
-    nonisolated static func copyRecoveryCode(
-        _ code: String,
-        clearAfter: TimeInterval = TimeInterval(DriveCodeCopyFeedback.lifetime),
-        pasteboard: any PasteboardWriting = AppKitPasteboard(),
-        schedule: SecurePasteboard.Scheduler = SecurePasteboard.defaultScheduler
-    ) -> Int? {
-        SecurePasteboard.copySecret(
-            code,
-            clearAfter: clearAfter,
-            pasteboard: pasteboard,
-            schedule: schedule
-        )
-    }
-
-    private func copyCode() {
-        let generation = Self.copyRecoveryCode(code)
-        copyTickNow = Date()
-        copyFeedback.record(generation, at: copyTickNow)
-    }
-
     private func copyFilename() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(backupName.filename, forType: .string)
+        PasteboardHelper.copyString(backupName.filename)
         copiedFilename = true
         filenameCopyTask?.cancel()
         filenameCopyTask = Task {
@@ -2084,8 +2402,6 @@ struct DriveArchiveSheet: View {
     private func run(pipeline: OperationPipeline, _ action: @escaping @MainActor () async throws -> Void) {
         guard !busy else { return }
         problem = nil
-        showCode = false
-        showEnteredCode = false
         activePipeline = pipeline
         task = Task {
             defer {
@@ -2101,9 +2417,10 @@ struct DriveArchiveSheet: View {
     }
 
     private func export(_ source: DriveArchive.Source, local: Bool = false) {
+        guard let generatedCode else { return }
         let chosen = local ? nil : DrivePanels.directory("Save Encrypted Backup")
         guard local || chosen != nil else { return }
-        let secret = code, shelf = library.backups, name = backupName, step = reportPhase
+        let secret = generatedCode.canonicalV2Code, shelf = library.backups, name = backupName, step = reportPhase
         let pipeline: OperationPipeline = {
             if case .finder = source { return .exportFinder }
             return .exportLocal
@@ -2119,21 +2436,33 @@ struct DriveArchiveSheet: View {
                     let directory: URL
                     if let chosen { directory = chosen }
                     else { directory = try await shelf.directory() }
-                    return try await DriveArchive.export(source, code: secret, to: directory, name: name, phase: step, progress: report)
+                    let exported = try await DriveArchive.exportVerified(
+                        source,
+                        code: secret,
+                        to: directory,
+                        name: name,
+                        phase: step,
+                        progress: report
+                    )
+                    if local {
+                        try? await shelf.recordVerification(for: exported.url, summary: exported.summary)
+                    }
+                    return exported.url
                 }
             )
-            code = ""
+            clearCreationBuffers()
             output = url
             library.backupsChanged()
             let reminder = local
                 ? "Copy it to another device to protect against loss of this Mac."
-                : "Keep the recovery code separate from this file."
+                : "Keep the recovery card separate from this file."
             success = "Saved and verified \(url.lastPathComponent). \(reminder)"
         }
     }
 
     private func exportToDrive(_ source: DriveArchive.Source, account: AccountStore.Account) {
-        let library = library, secret = code, planned = backupName, step = reportPhase
+        guard let generatedCode else { return }
+        let library = library, secret = generatedCode.canonicalV2Code, planned = backupName, step = reportPhase
         run(pipeline: .exportCloud) {
             let name = try await queue.driveOperation(
                 "Saving encrypted backup to My Drive",
@@ -2145,7 +2474,7 @@ struct DriveArchiveSheet: View {
                     return try await DriveArchive.exportToDrive(source, code: secret, target: target, name: planned, phase: step, progress: report)
                 }
             )
-            code = ""
+            clearCreationBuffers()
             library.changed(account.id)
             success = "Saved and verified \(name) in My Drive for \(account.handle). Open it with your recovery code to restore."
         }
@@ -2156,7 +2485,7 @@ struct DriveArchiveSheet: View {
         let secret = recoveryCode, service = store.service, disk = library.disk, shelf = library.backups
         run(pipeline: .verify) {
             phase = .verifying
-            let verified = try await queue.driveOperation(
+            let inspected = try await queue.driveOperation(
                 "Verifying backup",
                 accounts: accounts,
                 kind: .backupExport,
@@ -2165,23 +2494,161 @@ struct DriveArchiveSheet: View {
                     queue.updatePhase(DriveArchive.Phase.verifying.rawValue, for: $0)
                 },
                 perform: { report in
-                    try await DriveArchive.inspect(input, code: secret, service: service, progress: report)
+                    try await DriveArchive.inspectWithSession(input, code: secret, service: service, progress: report)
                 }
             )
+            let verified = inspected.summary
             try? await shelf.recordVerification(for: input, summary: verified)
             library.backupsChanged()
             let tree: DriveArchiveTree?
+            let localCatalog: DriveCatalog?
             if let catalog = verified.catalog {
-                let localCatalog = try? await disk.load()
+                localCatalog = try? await disk.load()
                 tree = await Task.detached(priority: .userInitiated) {
                     DriveArchiveTree.build(archive: catalog, local: localCatalog)
                 }.value
             } else {
+                localCatalog = nil
                 tree = nil
             }
             try Task.checkCancellation()
             summary = verified
+            previewSession = inspected.previewSession
+            selectedRestoreDestination = .local
+            userSelectedRestoreDestination = false
+            restoreReadiness = [.local: .ready]
+            if let localCatalog {
+                targetCatalogs = [.local: localCatalog]
+            } else {
+                targetCatalogs = [:]
+            }
             explorer.load(tree: tree)
+            if let catalog = verified.catalog {
+                startProbingRestoreDestinations(for: catalog)
+            }
+        }
+    }
+
+    private func startProbingRestoreDestinations(for archiveCatalog: DriveCatalog) {
+        destinationProbeTask?.cancel()
+        let connected = accountStore.accounts
+        guard !connected.isEmpty else { return }
+
+        let preferredSourceDID = accounts.count == 1 ? accounts.first : nil
+        for account in connected {
+            let dest = DriveArchiveRestoreDestination.cloudDrive(accountDID: account.id, handle: account.handle)
+            restoreReadiness[dest] = .checking
+        }
+
+        destinationProbeTask = Task {
+            let keyStore = KeychainDriveVaultKeyStore()
+            for account in connected {
+                guard !Task.isCancelled else { return }
+                let dest = DriveArchiveRestoreDestination.cloudDrive(accountDID: account.id, handle: account.handle)
+                do {
+                    let storage = try await library.cloudDrive(for: account)
+                    if try await storage.isEncrypted() {
+                        try keyStore.requireNotLocked(for: storage.spaceURI)
+                        guard try await storage.storedRecoveryCode() != nil else {
+                            throw DriveError.vaultLocked
+                        }
+                    }
+                    let catalog = try await storage.load()
+                    guard !Task.isCancelled else { return }
+                    targetCatalogs[dest] = catalog
+                    restoreReadiness[dest] = .ready
+                    if !userSelectedRestoreDestination, preferredSourceDID == account.id {
+                        selectedRestoreDestination = dest
+                        rebuildExplorerTree(archive: archiveCatalog, target: catalog)
+                    } else if selectedRestoreDestination == dest {
+                        rebuildExplorerTree(archive: archiveCatalog, target: catalog)
+                    }
+                } catch is CancellationError {
+                    return
+                } catch DriveError.vaultLocked {
+                    restoreReadiness[dest] = .locked
+                } catch {
+                    restoreReadiness[dest] = .unavailable(DriveBrowser.describe(error))
+                }
+            }
+
+            let discovered = await TeamDrivesModel.discoverDrives(for: connected)
+            guard !Task.isCancelled else { return }
+            availableTeamDrives = discovered
+
+            let teamModel = TeamDrivesModel()
+            for entry in discovered {
+                guard !Task.isCancelled else { return }
+                let dest = DriveArchiveRestoreDestination.teamDrive(
+                    accountDID: entry.accountDID,
+                    accountHandle: entry.accountHandle,
+                    metadata: entry.drive.metadata
+                )
+                guard entry.drive.canWrite else {
+                    restoreReadiness[dest] = .readOnly
+                    continue
+                }
+                guard let account = connected.first(where: { $0.id == entry.accountDID }) else {
+                    restoreReadiness[dest] = .unavailable("Sign in to the account that owns this Team Shared Drive.")
+                    continue
+                }
+                restoreReadiness[dest] = .checking
+                do {
+                    let storage = try teamModel.makeStorage(for: entry.drive.metadata, account: account)
+                    try keyStore.requireNotLocked(for: storage.spaceURI)
+                    guard try await storage.storedRecoveryCode() != nil else {
+                        throw DriveError.vaultLocked
+                    }
+                    let catalog = try await storage.load()
+                    guard !Task.isCancelled else { return }
+                    targetCatalogs[dest] = catalog
+                    restoreReadiness[dest] = .ready
+                    if selectedRestoreDestination == dest {
+                        rebuildExplorerTree(archive: archiveCatalog, target: catalog)
+                    }
+                } catch is CancellationError {
+                    return
+                } catch DriveError.vaultLocked {
+                    restoreReadiness[dest] = .locked
+                } catch DriveError.wrongPolicy {
+                    restoreReadiness[dest] = .readOnly
+                } catch {
+                    restoreReadiness[dest] = .unavailable(DriveBrowser.describe(error))
+                }
+            }
+        }
+    }
+
+    private func resolveRestoreStorage(for destination: DriveArchiveRestoreDestination) async throws -> any DriveStorage {
+        let keyStore = KeychainDriveVaultKeyStore()
+        switch destination {
+        case .local:
+            return library.disk
+        case .cloudDrive(let accountDID, _):
+            guard let account = accountStore.accounts.first(where: { $0.id == accountDID }) else {
+                throw DriveError.missing
+            }
+            let storage = try await library.cloudDrive(for: account)
+            if try await storage.isEncrypted() {
+                try keyStore.requireNotLocked(for: storage.spaceURI)
+                guard try await storage.storedRecoveryCode() != nil else {
+                    throw DriveError.vaultLocked
+                }
+            }
+            return storage
+        case .teamDrive(let accountDID, _, let metadata):
+            guard metadata.canWrite else {
+                throw DriveError.wrongPolicy
+            }
+            guard let account = accountStore.accounts.first(where: { $0.id == accountDID }) else {
+                throw DriveError.missing
+            }
+            let storage = try TeamDrivesModel().makeStorage(for: metadata, account: account)
+            try keyStore.requireNotLocked(for: storage.spaceURI)
+            guard try await storage.storedRecoveryCode() != nil else {
+                throw DriveError.vaultLocked
+            }
+            return storage
         }
     }
 
@@ -2193,9 +2660,9 @@ struct DriveArchiveSheet: View {
         }
     }
 
-    private func extract() {
+    private func extract(selectionOverride: Set<UUID>? = nil) {
         guard let input, let summary, let directory = DrivePanels.directory("Save Current Files") else { return }
-        let chosen = isSelective ? explorer.selection : nil
+        let chosen = selectionOverride ?? (isSelective ? explorer.selection : nil)
         let secret = recoveryCode, step = reportPhase
         run(pipeline: .extract) {
             let url = try await queue.driveOperation(
@@ -2210,25 +2677,35 @@ struct DriveArchiveSheet: View {
             )
             output = url
             success = "Saved current files to \(directory.lastPathComponent). Your library is unchanged."
-            code = ""
+            recoveryInputCode.clear()
+            recoveryValidationMessage = nil
+            previewSession = nil
         }
     }
 
     private func restore() {
         guard let input, let summary else { return }
+        if summary.kind == .drive && !selectedRestoreReadiness.isReady {
+            problem = selectedRestoreReadiness.blockingMessage
+            return
+        }
         let chosen = isSelective ? explorer.selection : nil
-        let secret = recoveryCode, disk = library.disk, root = store.rootDirectory, service = store.service, step = reportPhase
+        let destination = summary.kind == .drive ? selectedRestoreDestination : .local
+        let secret = recoveryCode, root = store.rootDirectory, service = store.service, step = reportPhase
+        let jobAccounts: Set<String> = destination.accountDID.map { accounts.union([$0]) } ?? accounts
+        let jobTitle = summary.kind == .drive ? "Restoring to \(destination.shortName)" : "Restoring backup"
         run(pipeline: .restore) {
+            let targetStorage = try await resolveRestoreStorage(for: destination)
             let result = try await queue.driveOperation(
-                "Restoring backup",
-                accounts: accounts,
+                jobTitle,
+                accounts: jobAccounts,
                 kind: .backupExport,
                 onStart: { job = $0 },
                 perform: { report in
                     try await DriveArchive.restore(
                         input,
                         code: secret,
-                        to: disk,
+                        to: targetStorage,
                         repositories: root,
                         service: service,
                         verified: summary,
@@ -2240,15 +2717,25 @@ struct DriveArchiveSheet: View {
             )
             switch result {
             case .drive:
-                library.changed()
-                restoredFiles = true
-                success = "Your files and version history are now in On My Mac. Deleted items are in Trash."
+                switch destination {
+                case .local:
+                    library.changed()
+                case .cloudDrive(let did, _):
+                    library.changed(did)
+                case .teamDrive(let did, _, let metadata):
+                    library.changed(TeamDriveMetadata.replicaKey(for: metadata.spaceURI))
+                    library.changed(did)
+                }
+                restoredSource = destination.browserSource
+                success = "Your files and version history are now in \(destination.shortName). Deleted items are in Trash."
             case .repository(let package):
                 await store.reload()
                 output = package.packageURL
                 success = "The verified repository is available in Backups on this Mac."
             }
-            code = ""
+            recoveryInputCode.clear()
+            recoveryValidationMessage = nil
+            previewSession = nil
         }
     }
 }

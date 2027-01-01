@@ -9,6 +9,8 @@ struct DriveOfflineSheet: View {
     @State private var previewDirectory: URL?
     @State private var loadingPreviewID: String?
     @State private var previewError: String?
+    @State private var blockedPreviewNotice: DrivePreviewTrustPolicy.PreviewBlockedNotice?
+    @State private var blockedPreviewTarget: (item: DriveItem, isLocal: Bool)?
 
     private var hasPerItemConflicts: Bool { !model.offlineConflicts.isEmpty }
 
@@ -343,6 +345,31 @@ struct DriveOfflineSheet: View {
         }
         .frame(maxHeight: 330)
 
+        if let blocked = blockedPreviewNotice {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "shield.lefthalf.filled")
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 2)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(blocked.title)
+                        .font(.callout.weight(.medium))
+                    Text(blocked.message)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                if let target = blockedPreviewTarget {
+                    Button("Save to Finder…") {
+                        if let directory = DrivePanels.directory("Save Here") {
+                            model.exportConflictItem(target.item, isLocal: target.isLocal, to: directory)
+                        }
+                    }
+                    .controlSize(.small)
+                }
+            }
+            .padding(10)
+            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        }
         if let previewError {
             Text(previewError)
                 .font(.callout)
@@ -585,6 +612,20 @@ struct DriveOfflineSheet: View {
 
     private func openPreview(for item: DriveItem, isLocal: Bool, key: String) {
         previewError = nil
+        blockedPreviewNotice = nil
+        blockedPreviewTarget = nil
+        let origin = model.conflictTrustOrigin(isLocal: isLocal)
+        if origin.enforcesPassivePreviewAllowlist,
+           !DrivePreviewTrustPolicy.isSafePreviewFileName(item.name, contentType: item.contentType) {
+            cleanUpPreview()
+            blockedPreviewTarget = (item: item, isLocal: isLocal)
+            blockedPreviewNotice = DrivePreviewTrustPolicy.blockedNotice(
+                for: item.name,
+                contentType: item.contentType,
+                origin: origin
+            )
+            return
+        }
         loadingPreviewID = key
         Task {
             defer { loadingPreviewID = nil }
@@ -593,6 +634,13 @@ struct DriveOfflineSheet: View {
                 let prepared = try await model.prepareConflictPreview(for: item, isLocal: isLocal)
                 previewDirectory = prepared.directory
                 previewURL = prepared.file
+            } catch DriveError.previewFormatNotAllowed {
+                blockedPreviewTarget = (item: item, isLocal: isLocal)
+                blockedPreviewNotice = DrivePreviewTrustPolicy.blockedNotice(
+                    for: item.name,
+                    contentType: item.contentType,
+                    origin: origin
+                )
             } catch {
                 previewError = DriveBrowser.describe(error)
             }
