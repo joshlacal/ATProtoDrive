@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>ATProtoDrive — macOS Menu Bar Sync Popover</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-secondary-fixed": "#1a1b1f",
+            "tertiary-fixed-dim": "#ffb691",
+            "on-tertiary-fixed-variant": "#793100",
+            "secondary-fixed-dim": "#c7c6cb",
+            "inverse-primary": "#005db8",
+            "error-container": "#93000a",
+            "tertiary-fixed": "#ffdbcb",
+            "on-tertiary-container": "#4a1b00",
+            "on-secondary": "#2f3034",
+            "primary-container": "#3e90ff",
+            "surface-container-lowest": "#0d0e11",
+            "inverse-on-surface": "#303034",
+            "on-surface": "#e3e2e6",
+            "primary": "#aac7ff",
+            "error": "#ffb4ab",
+            "on-error": "#690005",
+            "tertiary-container": "#eb6a12",
+            "background": "#121316",
+            "surface": "#121316",
+            "on-secondary-container": "#b5b4ba",
+            "primary-fixed": "#d6e3ff",
+            "on-secondary-fixed-variant": "#46464b",
+            "on-surface-variant": "#c0c6d6",
+            "outline": "#8b91a0",
+            "surface-container-high": "#292a2d",
+            "primary-fixed-dim": "#aac7ff",
+            "on-background": "#e3e2e6",
+            "secondary-fixed": "#e3e2e7",
+            "on-tertiary": "#552000",
+            "on-error-container": "#ffdad6",
+            "on-primary-container": "#002957",
+            "surface-tint": "#aac7ff",
+            "on-primary": "#003064",
+            "on-primary-fixed-variant": "#00468d",
+            "tertiary": "#ffb691",
+            "surface-container": "#1f1f23",
+            "surface-bright": "#38393c",
+            "surface-container-low": "#1b1b1f",
+            "inverse-surface": "#e3e2e6",
+            "on-tertiary-fixed": "#341100",
+            "outline-variant": "#414754",
+            "surface-dim": "#121316",
+            "surface-container-highest": "#343538",
+            "secondary-container": "#46464b",
+            "on-primary-fixed": "#001b3e",
+            "secondary": "#c7c6cb",
+            "surface-variant": "#343538"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-lg": "1rem",
+            "gutter": "0.5rem",
+            "space-xl": "1.5rem",
+            "space-sm": "0.5rem",
+            "space-md": "0.75rem",
+            "margin": "1rem",
+            "space-xs": "0.25rem"
+          },
+          "fontFamily": {
+            "body-md": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "label-md": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "label-lg": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "mono-sm": ["SF Mono", "ui-monospace", "SFMono-Regular", "monospace"],
+            "body-lg": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "headline-sm": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "headline-md": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "headline-lg": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "mono-md": ["SF Mono", "ui-monospace", "SFMono-Regular", "monospace"],
+            "body-sm": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"]
+          },
+          "fontSize": {
+            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "label-md": ["11px", { "lineHeight": "14px", "fontWeight": "500" }],
+            "label-lg": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
+            "mono-sm": ["11px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "body-lg": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "20px", "fontWeight": "600" }],
+            "headline-md": ["17px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "headline-lg": ["22px", { "lineHeight": "28px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "mono-md": ["12px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+    }
+    .material-symbols-filled {
+      font-variation-settings: 'FILL' 1, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+    }
+  </style>
+</head>
+<body class="bg-surface-container-lowest text-on-surface antialiased selection:bg-primary-container selection:text-on-surface overflow-hidden">
+<!-- macOS Sequoia 1280x800 Desktop Scene -->
+<div class="relative w-[1280px] h-[800px] mx-auto bg-surface-container-lowest overflow-hidden flex flex-col border border-outline-variant/30">
+<!-- 1. Top macOS Menu Bar (28px tall, full width) -->
+<header class="h-7 w-full bg-surface-container-low/85 backdrop-blur-xl border-b border-outline-variant/40 px-space-lg flex items-center justify-between z-30 select-none">
+<!-- Left Menu Items -->
+<div class="flex items-center gap-space-lg">
+<!-- Apple Logo -->
+<button aria-label="Apple menu" class="flex items-center justify-center text-on-surface hover:opacity-80 transition-opacity">
+<svg class="w-3.5 h-3.5 fill-current" viewbox="0 0 170 170" xmlns="http://www.w3.org/2000/svg">
+<path d="M150.37 130.25c-2.45 5.66-5.35 10.87-8.71 15.66-4.58 6.53-8.33 11.05-11.22 13.56-4.48 4.12-9.28 6.23-14.42 6.35-3.69 0-8.14-1.05-13.32-3.18-5.19-2.12-9.97-3.17-14.34-3.17-4.58 0-9.49 1.05-14.75 3.17-5.26 2.13-9.5 3.24-12.74 3.35-4.35.13-9.13-1.9-14.34-6.08-3.69-3.03-7.61-7.82-11.77-14.37-5.05-7.89-9.19-17.07-12.42-27.54-3.23-10.47-4.84-20.53-4.84-30.18 0-11.4 2.86-21.02 8.58-28.86 5.72-7.84 13.07-11.88 22.06-12.11 4.48 0 9.81 1.38 15.99 4.13 6.18 2.75 10.17 4.16 11.98 4.24 1.59 0 5.95-1.63 13.07-4.88 7.12-3.25 13.03-4.63 17.73-4.13 13.32 1.07 23.33 6.31 30.03 15.72-11.9 7.22-17.77 17.27-17.61 30.15.16 10.05 3.85 18.42 11.07 25.11 4.86 4.5 10.51 7.45 16.95 8.85-1.36 4.12-2.85 8.07-4.47 11.85zM119.22 31.01c0 7.91-2.89 15.27-8.67 22.08-6.97 8.16-15.4 12.87-24.53 12.14-.14-.96-.21-1.99-.21-3.09 0-7.61 3.24-15.75 9.07-22.41 2.91-3.33 6.59-6.1 11.04-8.31 4.45-2.21 8.66-3.44 12.63-3.69.45 1.12.67 2.21.67 3.28z"></path>
+</svg>
+</button>
+<span class="font-label-lg text-label-lg font-semibold text-on-surface tracking-tight">ATProtoDrive</span>
+<span class="font-label-lg text-label-lg text-on-surface-variant hover:text-on-surface cursor-default">File</span>
+<span class="font-label-lg text-label-lg text-on-surface-variant hover:text-on-surface cursor-default">Edit</span>
+<span class="font-label-lg text-label-lg text-on-surface-variant hover:text-on-surface cursor-default">View</span>
+</div>
+<!-- Right Status Icons & Clock -->
+<div class="flex items-center gap-space-md">
+<!-- Highlighted ATProtoDrive Cloud-Shield Menu Bar Icon -->
+<button aria-label="ATProtoDrive Menu" class="h-5 px-2 rounded-lg bg-surface-container-highest/90 text-on-surface flex items-center justify-center border border-outline-variant/40 transition-colors" id="menubar-trigger">
+<span class="material-symbols-outlined text-[16px] text-on-surface">cloud_done</span>
+</button>
+<!-- Wi-Fi Icon -->
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant">wifi</span>
+<!-- Control Center Icon -->
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant">tune</span>
+<!-- Clock -->
+<span class="font-label-lg text-label-lg text-on-surface tabular-nums">Wed Dec 30 10:42 AM</span>
+</div>
+</header>
+<!-- 2. Background Desktop Workspace (Subtly Dimmed ATProtoDrive Desktop Window) -->
+<main class="relative flex-1 w-full bg-surface-container-lowest p-space-xl flex items-center justify-center">
+<!-- Subtle desktop window frame, dimmed for spatial framing -->
+<div class="w-full h-full max-w-[1160px] max-h-[690px] rounded-xl bg-surface border border-outline-variant/40 flex overflow-hidden opacity-45 brightness-75 select-none pointer-events-none">
+<!-- SideNavBar (Docked Left) -->
+<aside class="w-60 h-full bg-surface-container-low border-r border-outline-variant/50 px-space-sm py-space-md flex flex-col justify-between shrink-0">
+<div>
+<!-- macOS Traffic Lights -->
+<div class="flex items-center gap-2 px-space-sm mb-space-lg">
+<span class="w-3 h-3 rounded-full bg-surface-container-highest border border-outline-variant/60"></span>
+<span class="w-3 h-3 rounded-full bg-surface-container-highest border border-outline-variant/60"></span>
+<span class="w-3 h-3 rounded-full bg-surface-container-highest border border-outline-variant/60"></span>
+</div>
+<!-- Brand Header -->
+<div class="px-space-sm mb-space-md">
+<div class="font-headline-sm text-headline-sm text-on-surface">ATProtoDrive</div>
+<div class="font-mono-sm text-mono-sm text-outline">@alice.bsky.social</div>
+</div>
+<!-- Nav Tabs -->
+<nav class="space-y-space-xs">
+<div class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant font-label-md text-label-md">
+<span class="material-symbols-outlined text-[16px]">computer</span>
+<span>On My Mac</span>
+</div>
+<div class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg bg-surface-container-high text-primary font-label-lg text-label-lg">
+<span class="material-symbols-outlined text-[16px]">cloud_sync</span>
+<span>ATProto Account</span>
+</div>
+<div class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant font-label-md text-label-md">
+<span class="material-symbols-outlined text-[16px]">folder_shared</span>
+<span>Shared Drives</span>
+</div>
+<div class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant font-label-md text-label-md">
+<span class="material-symbols-outlined text-[16px]">history</span>
+<span>Recent</span>
+</div>
+</nav>
+</div>
+<!-- Footer Tabs -->
+<div class="space-y-space-xs border-t border-outline-variant/40 pt-space-sm">
+<div class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant font-label-md text-label-md">
+<span class="material-symbols-outlined text-[16px]">lock</span>
+<span>Encrypted</span>
+</div>
+<div class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant font-label-md text-label-md">
+<span class="material-symbols-outlined text-[16px]">settings</span>
+<span>Settings</span>
+</div>
+</div>
+</aside>
+<!-- Main Workspace Pane -->
+<div class="flex-1 flex flex-col bg-surface">
+<!-- TopNavBar -->
+<div class="h-12 border-b border-outline-variant/40 bg-surface-container-low px-space-lg flex items-center justify-between">
+<div class="flex items-center gap-space-lg">
+<span class="font-label-lg text-label-lg text-primary">Files</span>
+<span class="font-label-lg text-label-lg text-on-surface-variant">Revisions</span>
+<span class="font-label-lg text-label-lg text-on-surface-variant">Sync Status</span>
+</div>
+<div class="flex items-center gap-space-md">
+<div class="w-48 h-7 rounded-lg bg-surface-container-lowest border border-outline-variant/50 px-space-sm flex items-center gap-space-xs">
+<span class="material-symbols-outlined text-[14px] text-outline">search</span>
+<span class="font-body-sm text-body-sm text-outline">Search repository…</span>
+</div>
+<span class="material-symbols-outlined text-[18px] text-on-surface-variant">view_column</span>
+<span class="material-symbols-outlined text-[18px] text-on-surface-variant">history</span>
+<span class="material-symbols-outlined text-[18px] text-on-surface-variant">more_horiz</span>
+</div>
+</div>
+<!-- File List Table -->
+<div class="flex-1 p-space-lg">
+<div class="border border-outline-variant/30 rounded-lg overflow-hidden">
+<div class="grid grid-cols-12 px-space-md py-2 bg-surface-container-low border-b border-outline-variant/40 font-label-md text-label-md text-outline">
+<div class="col-span-6">Name</div>
+<div class="col-span-3">Modified</div>
+<div class="col-span-3 text-right">Size</div>
+</div>
+<div class="divide-y divide-outline-variant/25 font-body-md text-body-md">
+<div class="grid grid-cols-12 px-space-md py-2.5 items-center bg-surface-container-lowest">
+<div class="col-span-6 flex items-center gap-space-sm text-on-surface">
+<span class="material-symbols-outlined text-[16px] text-primary">folder</span>
+<span>Design Team</span>
+</div>
+<div class="col-span-3 font-mono-sm text-mono-sm text-outline">Today, 10:15 AM</div>
+<div class="col-span-3 text-right font-mono-sm text-mono-sm text-outline tabular-nums">--</div>
+</div>
+<div class="grid grid-cols-12 px-space-md py-2.5 items-center bg-surface">
+<div class="col-span-6 flex items-center gap-space-sm text-on-surface">
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant">description</span>
+<span>Quarter-Notes.md</span>
+</div>
+<div class="col-span-3 font-mono-sm text-mono-sm text-outline">Today, 10:42 AM</div>
+<div class="col-span-3 text-right font-mono-sm text-mono-sm text-outline tabular-nums">6.2 KB</div>
+</div>
+<div class="grid grid-cols-12 px-space-md py-2.5 items-center bg-surface-container-lowest">
+<div class="col-span-6 flex items-center gap-space-sm text-on-surface">
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant">picture_as_pdf</span>
+<span>Architecture-Spec.pdf</span>
+</div>
+<div class="col-span-3 font-mono-sm text-mono-sm text-outline">Today, 10:38 AM</div>
+<div class="col-span-3 text-right font-mono-sm text-mono-sm text-outline tabular-nums">2.4 MB</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<!-- 3. Anchored 356px-wide DriveMenuBarView Popover -->
+<div class="absolute top-2.5 right-[136px] w-[356px] bg-surface-container-low/95 backdrop-blur-xl border border-outline-variant/70 rounded-xl shadow-[0_18px_48px_rgba(0,0,0,0.65)] z-40" id="drive-popover">
+<!-- Subtle Top Pointer Caret -->
+<div class="absolute -top-[6px] right-[52px] w-3 h-3 rotate-45 bg-surface-container-low border-l border-t border-outline-variant/70"></div>
+<!-- Header Row -->
+<div class="px-space-lg py-space-md flex items-center justify-between border-b border-outline-variant/50">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined material-symbols-filled text-[16px]" style="color: #30d158;">check_circle</span>
+<span class="font-label-lg text-label-lg text-on-surface" id="sync-status-text">ATProtoDrive · Up to date</span>
+</div>
+<button class="px-2.5 py-1 rounded-lg bg-surface-container-high hover:bg-surface-container-highest border border-outline-variant/70 font-label-md text-label-md text-on-surface transition-colors active:scale-95" id="sync-all-btn">
+            Sync All Now
+          </button>
+</div>
+<!-- Mounted Drives Section -->
+<div class="py-space-sm border-b border-outline-variant/50">
+<div class="px-space-lg py-1 font-label-md text-label-md text-outline tracking-wider">DRIVES IN FINDER</div>
+<!-- Drive 1: My Drive -->
+<div class="px-space-lg py-2 flex items-center justify-between hover:bg-surface-container-high/60 transition-colors">
+<div class="flex items-center gap-space-md min-w-0">
+<div class="w-7 h-7 rounded-lg bg-surface-container-high border border-outline-variant/50 flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined material-symbols-filled text-[17px]" style="color: #5e5ce6;">shield_lock</span>
+</div>
+<div class="min-w-0">
+<div class="font-body-md text-body-md text-on-surface truncate">
+                  My Drive · <span class="font-mono-sm text-mono-sm text-on-surface-variant">@alice.bsky.social</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-outline tabular-nums">Synced · Today, 10:42 AM</div>
+</div>
+</div>
+<button class="w-7 h-7 rounded-lg hover:bg-surface-container-highest text-on-surface-variant hover:text-on-surface flex items-center justify-center shrink-0 transition-colors" title="Reveal in Finder">
+<span class="material-symbols-outlined text-[16px]">folder_open</span>
+</button>
+</div>
+<!-- Drive 2: Design Team -->
+<div class="px-space-lg py-2 flex items-center justify-between hover:bg-surface-container-high/60 transition-colors">
+<div class="flex items-center gap-space-md min-w-0">
+<div class="w-7 h-7 rounded-lg bg-surface-container-high border border-outline-variant/50 flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined material-symbols-filled text-[17px]" style="color: #64d2ff;">folder</span>
+</div>
+<div class="min-w-0">
+<div class="font-body-md text-body-md text-on-surface truncate">Design Team</div>
+<div class="font-mono-sm text-mono-sm text-outline">Team Drive · Synced</div>
+</div>
+</div>
+<button class="w-7 h-7 rounded-lg hover:bg-surface-container-highest text-on-surface-variant hover:text-on-surface flex items-center justify-center shrink-0 transition-colors" title="Reveal in Finder">
+<span class="material-symbols-outlined text-[16px]">folder_open</span>
+</button>
+</div>
+<!-- Drive 3: On My Mac -->
+<div class="px-space-lg py-2 flex items-center justify-between hover:bg-surface-container-high/60 transition-colors">
+<div class="flex items-center gap-space-md min-w-0">
+<div class="w-7 h-7 rounded-lg bg-surface-container-high border border-outline-variant/50 flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-[17px] text-on-surface-variant">laptop_mac</span>
+</div>
+<div class="min-w-0">
+<div class="font-body-md text-body-md text-on-surface truncate">On My Mac</div>
+<div class="font-mono-sm text-mono-sm text-outline tabular-nums">Local Library · 24 items</div>
+</div>
+</div>
+<button class="w-7 h-7 rounded-lg hover:bg-surface-container-highest text-on-surface-variant hover:text-on-surface flex items-center justify-center shrink-0 transition-colors" title="Reveal in Finder">
+<span class="material-symbols-outlined text-[16px]">folder_open</span>
+</button>
+</div>
+</div>
+<!-- Recent Activity Section -->
+<div class="py-space-sm border-b border-outline-variant/50">
+<div class="px-space-lg py-1 font-label-md text-label-md text-outline tracking-wider">RECENT TRANSFERS</div>
+<div class="px-space-lg py-1.5 flex items-center justify-between hover:bg-surface-container-high/60 transition-colors">
+<div class="flex items-center gap-space-sm min-w-0">
+<span class="material-symbols-outlined text-[15px] text-on-surface-variant">arrow_upward</span>
+<span class="font-mono-sm text-mono-sm text-on-surface truncate tabular-nums">Quarter-Notes.md · Uploaded · 6.2 KB · 10:42 AM</span>
+</div>
+</div>
+<div class="px-space-lg py-1.5 flex items-center justify-between hover:bg-surface-container-high/60 transition-colors">
+<div class="flex items-center gap-space-sm min-w-0">
+<span class="material-symbols-outlined text-[15px] text-on-surface-variant">verified</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant truncate tabular-nums">Architecture-Spec.pdf · Verified · 2.4 MB · 10:38 AM</span>
+</div>
+</div>
+</div>
+<!-- Bottom Footer -->
+<div class="px-space-lg py-2.5 flex items-center justify-between">
+<div class="flex items-center gap-space-md">
+<button class="font-label-lg text-label-lg text-on-surface-variant hover:text-on-surface transition-colors">Finder Sync Settings…</button>
+<button class="font-label-lg text-label-lg text-on-surface-variant hover:text-on-surface transition-colors">Settings…</button>
+</div>
+<button class="font-label-lg text-label-lg text-on-surface-variant hover:text-on-surface transition-colors">Quit</button>
+</div>
+</div>
+</main>
+</div>
+<script>
+    const syncBtn = document.getElementById('sync-all-btn');
+    const statusText = document.getElementById('sync-status-text');
+
+    syncBtn.addEventListener('click', () => {
+      syncBtn.textContent = 'Syncing…';
+      syncBtn.disabled = true;
+      statusText.textContent = 'ATProtoDrive · Syncing…';
+
+      setTimeout(() => {
+        syncBtn.textContent = 'Sync All Now';
+        syncBtn.disabled = false;
+        statusText.textContent = 'ATProtoDrive · Up to date';
+      }, 900);
+    });
+  </script>
+</body></html>

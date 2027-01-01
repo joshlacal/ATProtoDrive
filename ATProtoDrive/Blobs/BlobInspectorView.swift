@@ -19,7 +19,7 @@ enum BlobDownloadFeedback: Equatable {
     @MainActor
     func resolved(in queue: TransferQueue?) -> Self {
         guard case .tracking(let id) = self else { return self }
-        guard let job = queue?.job(id: id) else { return .cleared }
+        guard let job = queue?.job(id: id) ?? queue?.terminalResult(for: id) else { return .cleared }
         switch job.state {
         case .completed:
             guard let file = job.destinationURL else { return .cleared }
@@ -715,9 +715,9 @@ public struct BlobInspectorView: View {
                 }
                 let tracking = BlobDownloadFeedback.tracking(jobID)
                 downloadFeedback = tracking
-                await queue.waitForJob(id: jobID)
+                let finishedJob = await queue.waitForJob(id: jobID)
                 guard inspectionID == request else { return }
-                let result = tracking.resolved(in: queue)
+                let result = tracking.resolved(for: finishedJob)
                 downloadFeedback = result
                 switch result {
                 case .saved:
@@ -750,8 +750,7 @@ public struct BlobInspectorView: View {
     }
 
     private func copyValue(_ value: String, fieldKey: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
+        PasteboardHelper.copyString(value)
         copiedField = fieldKey
         let request = inspectionID
         Task {
@@ -957,5 +956,21 @@ public struct BlobInspectorView: View {
                 .truncationMode(.middle)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+extension BlobDownloadFeedback {
+    func resolved(for job: TransferJobRecord?) -> Self {
+        guard case .tracking = self else { return self }
+        guard let job else { return .cleared }
+        switch job.state {
+        case .completed:
+            guard let file = job.destinationURL else { return .cleared }
+            return .saved(file.lastPathComponent)
+        case .cancelled: return .cancelled
+        case .failed: return .failed(job.errorMessage ?? "Try again.")
+        case .interrupted: return .failed(job.errorMessage ?? "The transfer was interrupted.")
+        default: return self
+        }
     }
 }

@@ -492,8 +492,7 @@ public struct BrowserInspectorView: View {
     }
 
     private func copyValue(_ value: String, fieldKey: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
+        PasteboardHelper.copyString(value)
         copiedField = fieldKey
         Task {
             try? await Task.sleep(for: .seconds(1.5))
