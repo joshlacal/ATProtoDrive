@@ -873,9 +873,9 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
             query[kSecAttrAccessGroup as String] = accessGroup
         }
         #if os(macOS)
-        if dataProtection {
-            query[kSecUseDataProtectionKeychain as String] = true
-        }
+        // Always say which Keychain. Without this key macOS searches both, so deleting a legacy copy
+        // would also delete the Data Protection item that was just saved.
+        query[kSecUseDataProtectionKeychain as String] = dataProtection
         #endif
         return query
     }
@@ -899,6 +899,10 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
         #if os(macOS)
         try? deleteSingle(baseQuery(for: spaceURI, service: Self.service, dataProtection: false))
         #endif
+        // A code that was not kept would only be missed at the next launch.
+        guard try recoveryCode(for: spaceURI) == normalized else {
+            throw DriveKeychainError.unexpectedStatus(errSecItemNotFound)
+        }
     }
 
     func removeRecoveryCode(for spaceURI: String) throws {
