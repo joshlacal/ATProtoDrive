@@ -766,7 +766,13 @@ struct DriveWorkspaceLensTests {
         #expect(state.totalPinnedCount == 0)
         #expect(state.totalCachedCount == 0)
         #expect(state.totalCloudOnlyCount == 0)
-        #expect(!state.syncFilter(pinnedIDs: pinnedIDsAfterToggle, cachedIDs: cachedIDsAfterToggle, availability: .all, query: "a"))
+        let filteredAfterClear = state.syncFilter(
+            pinnedIDs: pinnedIDsAfterToggle,
+            cachedIDs: cachedIDsAfterToggle,
+            availability: .all,
+            query: "a"
+        )
+        #expect(!filteredAfterClear)
     }
 
     @MainActor @Test func finderUpdateReviewModelTracksCategoriesBreadcrumbsAndHiddenSelections() async throws {
