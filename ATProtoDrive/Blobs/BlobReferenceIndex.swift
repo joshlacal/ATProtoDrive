@@ -91,6 +91,7 @@ public actor BlobReferenceIndex {
         }
     }
 
+#if DEBUG
     public func removeSpace(spaceURI: String, accountDID: String) {
         let matchingRecords = blobsByRecord.keys.filter { key in
             guard case .permissionedSpace(let candidateSpace, _, let candidateAccount) = key.scope else {
@@ -102,4 +103,5 @@ public actor BlobReferenceIndex {
             removeRecord(key: key)
         }
     }
+#endif
 }

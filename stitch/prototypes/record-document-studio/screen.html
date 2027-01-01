@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>ATProtoDrive — Record Document Studio</title>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "outline-variant": "#414754",
+            "on-tertiary-fixed": "#341100",
+            "on-primary-fixed-variant": "#00468d",
+            "tertiary-container": "#eb6a12",
+            "secondary-container": "#46464b",
+            "secondary-fixed": "#e3e2e7",
+            "inverse-primary": "#005db8",
+            "on-error": "#690005",
+            "on-background": "#e3e2e6",
+            "tertiary-fixed-dim": "#ffb691",
+            "error": "#ffb4ab",
+            "primary-container": "#3e90ff",
+            "primary": "#aac7ff",
+            "on-primary-fixed": "#001b3e",
+            "on-secondary": "#2f3034",
+            "on-secondary-container": "#b5b4ba",
+            "surface-container-high": "#292a2d",
+            "background": "#121316",
+            "on-primary": "#003064",
+            "surface-tint": "#aac7ff",
+            "on-surface-variant": "#c0c6d6",
+            "on-secondary-fixed-variant": "#46464b",
+            "on-primary-container": "#002957",
+            "on-tertiary-fixed-variant": "#793100",
+            "secondary": "#c7c6cb",
+            "surface": "#121316",
+            "surface-container-low": "#1b1b1f",
+            "surface-container": "#1f1f23",
+            "surface-bright": "#38393c",
+            "surface-container-highest": "#343538",
+            "on-surface": "#e3e2e6",
+            "primary-fixed": "#d6e3ff",
+            "surface-dim": "#121316",
+            "primary-fixed-dim": "#aac7ff",
+            "on-secondary-fixed": "#1a1b1f",
+            "secondary-fixed-dim": "#c7c6cb",
+            "tertiary": "#ffb691",
+            "tertiary-fixed": "#ffdbcb",
+            "on-error-container": "#ffdad6",
+            "surface-variant": "#343538",
+            "on-tertiary-container": "#4a1b00",
+            "inverse-surface": "#e3e2e6",
+            "error-container": "#93000a",
+            "inverse-on-surface": "#303034",
+            "surface-container-lowest": "#0d0e11",
+            "on-tertiary": "#552000",
+            "outline": "#8b91a0"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-lg": "1rem",
+            "space-xs": "0.25rem",
+            "space-md": "0.75rem",
+            "space-sm": "0.5rem",
+            "gutter": "0.5rem",
+            "margin": "1rem",
+            "space-xl": "1.5rem"
+          },
+          "fontFamily": {
+            "mono-sm": [
+              "SF Mono"
+            ],
+            "headline-md": [
+              "SF Pro"
+            ],
+            "body-lg": [
+              "SF Pro"
+            ],
+            "headline-lg": [
+              "SF Pro"
+            ],
+            "label-md": [
+              "SF Pro"
+            ],
+            "body-sm": [
+              "SF Pro"
+            ],
+            "headline-sm": [
+              "SF Pro"
+            ],
+            "label-lg": [
+              "SF Pro"
+            ],
+            "mono-md": [
+              "SF Mono"
+            ],
+            "body-md": [
+              "SF Pro"
+            ]
+          },
+          "fontSize": {
+            "mono-sm": [
+              "11px",
+              {
+                "lineHeight": "16px",
+                "fontWeight": "400"
+              }
+            ],
+            "headline-md": [
+              "17px",
+              {
+                "lineHeight": "22px",
+                "letterSpacing": "-0.01em",
+                "fontWeight": "600"
+              }
+            ],
+            "body-lg": [
+              "14px",
+              {
+                "lineHeight": "20px",
+                "fontWeight": "400"
+              }
+            ],
+            "headline-lg": [
+              "22px",
+              {
+                "lineHeight": "28px",
+                "letterSpacing": "-0.02em",
+                "fontWeight": "600"
+              }
+            ],
+            "label-md": [
+              "11px",
+              {
+                "lineHeight": "14px",
+                "fontWeight": "500"
+              }
+            ],
+            "body-sm": [
+              "12px",
+              {
+                "lineHeight": "16px",
+                "fontWeight": "400"
+              }
+            ],
+            "headline-sm": [
+              "15px",
+              {
+                "lineHeight": "20px",
+                "fontWeight": "600"
+              }
+            ],
+            "label-lg": [
+              "12px",
+              {
+                "lineHeight": "16px",
+                "fontWeight": "500"
+              }
+            ],
+            "mono-md": [
+              "12px",
+              {
+                "lineHeight": "18px",
+                "fontWeight": "400"
+              }
+            ],
+            "body-md": [
+              "13px",
+              {
+                "lineHeight": "18px",
+                "fontWeight": "400"
+              }
+            ]
+          }
+        },
+      },
+    }
+  </script>
+<style>
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+    }
+    ::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #292a2d;
+      border-radius: 4px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #414754;
+    }
+  </style>
+</head>
+<body class="bg-surface-container-lowest text-on-surface flex items-center justify-center min-h-screen p-space-lg antialiased selection:bg-primary-container selection:text-on-primary-fixed">
+<!-- Native macOS Window Frame (1280 x 800) -->
+<div class="w-[1280px] h-[800px] bg-surface border border-outline-variant rounded-xl flex flex-col overflow-hidden shadow-2xl">
+<!-- 1. Native macOS Window Titlebar -->
+<header class="h-10 bg-surface-container-low backdrop-blur-xl border-b border-outline-variant flex items-center justify-between px-space-lg shrink-0 select-none">
+<!-- Traffic Lights -->
+<div class="flex items-center gap-space-sm w-48">
+<span class="w-3 h-3 rounded-full bg-error border border-outline-variant inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-tertiary-container border border-outline-variant inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-primary-container border border-outline-variant inline-block"></span>
+</div>
+<!-- Window Title -->
+<div class="flex items-center gap-space-xs text-on-surface">
+<span class="material-symbols-outlined text-on-surface-variant" style="font-size: 16px;">cloud_sync</span>
+<span class="font-headline-sm text-headline-sm tracking-tight">ATProtoDrive</span>
+<span class="font-body-sm text-body-sm text-on-surface-variant">— RecordDocumentStudio</span>
+</div>
+<!-- Right Chrome Spacer / Account -->
+<div class="w-48 flex items-center justify-end gap-space-xs text-on-surface-variant">
+<span class="font-mono-sm text-mono-sm tabular-nums">@alice.bsky.social</span>
+</div>
+</header>
+<!-- 2. RecordDocumentStudio Header Toolbar -->
+<div class="h-12 bg-surface-container-low backdrop-blur-xl border-b border-outline-variant px-space-lg flex items-center justify-between shrink-0">
+<!-- Left: Back button, Breadcrumb, Edited label -->
+<div class="flex items-center gap-space-md min-w-0">
+<button class="h-7 px-space-sm bg-surface-container border border-outline-variant rounded-lg flex items-center gap-space-xs text-on-surface hover:bg-surface-container-high active:scale-95 transition-all duration-150" type="button">
+<span class="material-symbols-outlined" style="font-size: 15px;">chevron_left</span>
+<span class="font-label-lg text-label-lg">Back</span>
+</button>
+<nav aria-label="Breadcrumb" class="flex items-center gap-space-xs text-on-surface-variant truncate">
+<span class="font-body-md text-body-md text-on-surface-variant">Public Repository</span>
+<span class="font-body-md text-body-md text-outline">›</span>
+<span class="font-mono-md text-mono-md text-on-surface">app.bsky.feed.post</span>
+<span class="font-body-md text-body-md text-outline">›</span>
+<span class="font-mono-md text-mono-md text-on-surface tabular-nums">3lk4m8p2q9s2a</span>
+</nav>
+<span class="font-label-md text-label-md text-on-surface-variant italic" id="edited-indicator">Edited</span>
+</div>
+<!-- Center: Segmented Control for Studio Mode -->
+<div aria-label="Studio Mode" class="bg-surface-container-lowest border border-outline-variant rounded-lg p-0.5 flex items-center shrink-0" role="tablist">
+<button class="mode-tab px-space-md py-1 rounded font-label-lg text-label-lg text-on-surface-variant hover:text-on-surface transition-colors" data-mode="form" type="button">
+          Form
+        </button>
+<button class="mode-tab px-space-md py-1 rounded font-label-lg text-label-lg bg-primary-container text-on-primary-fixed transition-colors" data-mode="split" type="button">
+          Split
+        </button>
+<button class="mode-tab px-space-md py-1 rounded font-label-lg text-label-lg text-on-surface-variant hover:text-on-surface transition-colors" data-mode="raw" type="button">
+          Raw JSON
+        </button>
+</div>
+<!-- Right: Revert & Save Record -->
+<div class="flex items-center gap-space-sm shrink-0">
+<button class="h-7 px-space-md bg-surface-container border border-outline-variant rounded-lg font-label-lg text-label-lg text-on-surface hover:bg-surface-container-high active:scale-95 transition-all duration-150" id="revert-btn" type="button">
+          Revert
+        </button>
+<button class="h-7 px-space-md bg-primary-container rounded-lg font-label-lg text-label-lg text-on-primary-fixed hover:brightness-110 active:scale-95 transition-all duration-150" id="save-btn" type="button">
+          Save Record
+        </button>
+</div>
+</div>
+<!-- 3. Compact Recessed Record Metadata Bar -->
+<div class="bg-surface-container border-b border-outline-variant px-space-lg py-space-sm flex items-center gap-space-xl shrink-0">
+<div class="flex items-center gap-space-sm flex-1 max-w-md">
+<label class="font-label-md text-label-md text-on-surface-variant whitespace-nowrap" for="nsid-input">Collection (NSID)</label>
+<input class="w-full h-7 px-space-sm bg-surface-container-lowest border border-outline-variant rounded-lg font-mono-md text-mono-md text-on-surface focus:outline-none focus:border-primary-container" id="nsid-input" readonly="" type="text" value="app.bsky.feed.post"/>
+</div>
+<div class="flex items-center gap-space-sm flex-1 max-w-md">
+<label class="font-label-md text-label-md text-on-surface-variant whitespace-nowrap" for="rkey-input">Record Key (Optional)</label>
+<input class="w-full h-7 px-space-sm bg-surface-container-lowest border border-outline-variant rounded-lg font-mono-md text-mono-md text-on-surface tabular-nums focus:outline-none focus:border-primary-container" id="rkey-input" readonly="" type="text" value="3lk4m8p2q9s2a"/>
+</div>
+</div>
+<!-- 4. Main Split Body -->
+<main class="flex-1 flex min-h-0 bg-surface">
+<!-- Left Pane: Form Editor -->
+<section class="flex-1 border-r border-outline-variant p-space-xl overflow-y-auto" id="form-pane">
+<div class="max-w-xl mx-auto flex flex-col gap-space-lg">
+<!-- Text Field -->
+<div class="flex flex-col gap-space-xs">
+<div class="flex items-center justify-between">
+<label class="font-label-lg text-label-lg text-on-surface" for="record-text">Text</label>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums" id="grapheme-counter">142 / 300</span>
+</div>
+<textarea class="w-full p-space-md bg-surface-container-lowest border border-outline-variant rounded-lg font-body-md text-body-md text-on-surface leading-relaxed resize-none focus:outline-none focus:border-primary-container focus:ring-1 focus:ring-primary-container" id="record-text" rows="5">Shipping ATProtoDrive v2.4 with verified Labyrinth E2EE backups, side-by-side Version History diffs, and native Finder File Provider sync.</textarea>
+</div>
+<!-- Created At Field -->
+<div class="flex flex-col gap-space-xs">
+<label class="font-label-lg text-label-lg text-on-surface" for="created-at">Created At</label>
+<input class="w-full h-8 px-space-md bg-surface-container-lowest border border-outline-variant rounded-lg font-mono-md text-mono-md text-on-surface tabular-nums focus:outline-none focus:border-primary-container focus:ring-1 focus:ring-primary-container" id="created-at" type="text" value="2026-12-30T18:42:11.420Z"/>
+</div>
+<!-- Languages Field -->
+<div class="flex flex-col gap-space-xs">
+<label class="font-label-lg text-label-lg text-on-surface" for="languages">Languages</label>
+<input class="w-full h-8 px-space-md bg-surface-container-lowest border border-outline-variant rounded-lg font-mono-md text-mono-md text-on-surface focus:outline-none focus:border-primary-container focus:ring-1 focus:ring-primary-container" id="languages" type="text" value="en"/>
+</div>
+<!-- Attachments Row -->
+<div class="pt-space-sm border-t border-outline-variant flex items-center justify-between">
+<span class="font-label-lg text-label-lg text-on-surface">Attachments</span>
+<button class="h-7 px-space-md bg-surface-container border border-outline-variant rounded-lg flex items-center gap-space-xs font-label-lg text-label-lg text-on-surface hover:bg-surface-container-high active:scale-95 transition-all duration-150" type="button">
+<span class="material-symbols-outlined" style="font-size: 15px;">attach_file</span>
+<span>Add Blob…</span>
+</button>
+</div>
+</div>
+</section>
+<!-- Right Pane: Raw JSON Preview -->
+<section class="flex-1 bg-surface-container-lowest p-space-xl overflow-y-auto" id="json-pane">
+<div class="flex flex-col gap-space-sm">
+<div class="flex items-center justify-between pb-space-sm border-b border-outline-variant">
+<span class="font-label-md text-label-md text-on-surface-variant">RAW RECORD JSON</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">application/json</span>
+</div>
+<div class="pt-space-sm font-mono-md text-mono-md leading-relaxed select-text" id="json-preview">
+<!-- Rendered by JS -->
+</div>
+</div>
+</section>
+</main>
+<!-- 5. Bottom Status Bar -->
+<footer class="h-7 bg-surface-container-low border-t border-outline-variant px-space-lg flex items-center justify-between shrink-0 select-none">
+<div class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums">
+        Repo: did:plc:alice42 · Valid Lexicon Schema
+      </div>
+<div class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums" id="byte-counter">
+        312 bytes · Public Repository
+      </div>
+</footer>
+</div>
+<script>
+    const defaultText = "Shipping ATProtoDrive v2.4 with verified Labyrinth E2EE backups, side-by-side Version History diffs, and native Finder File Provider sync.";
+    const textArea = document.getElementById("record-text");
+    const createdAtInput = document.getElementById("created-at");
+    const langsInput = document.getElementById("languages");
+    const graphemeCounter = document.getElementById("grapheme-counter");
+    const jsonPreview = document.getElementById("json-preview");
+    const revertBtn = document.getElementById("revert-btn");
+    const formPane = document.getElementById("form-pane");
+    const jsonPane = document.getElementById("json-pane");
+    const modeTabs = document.querySelectorAll(".mode-tab");
+
+    function escapeHtml(str) {
+      return str
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function renderJson() {
+      const record = {
+        "$type": "app.bsky.feed.post",
+        "text": textArea.value,
+        "createdAt": createdAtInput.value,
+        "langs": langsInput.value.split(",").map(s => s.trim()).filter(Boolean)
+      };
+
+      const formatted = JSON.stringify(record, null, 2);
+      const lines = formatted.split("\n");
+
+      jsonPreview.innerHTML = lines.map((line, idx) => {
+        const lineNum = String(idx + 1).padStart(2, " ");
+        const highlighted = escapeHtml(line)
+          .replace(/^(\s*)"([^"]+)":/, '$1<span class="text-primary">"$2"</span>:')
+          .replace(/: "([^"]*)"(,?)$/, ': <span class="text-tertiary">"$1"</span>$2')
+          .replace(/^(\s*)"([^"]+)"(,?)$/, '$1<span class="text-tertiary">"$2"</span>$3');
+
+        return `<div class="flex"><span class="w-8 shrink-0 text-outline select-none tabular-nums">${lineNum}</span><pre class="whitespace-pre-wrap break-words text-on-surface">${highlighted}</pre></div>`;
+      }).join("");
+
+      const len = [...textArea.value].length;
+      graphemeCounter.textContent = `${len} / 300`;
+    }
+
+    textArea.addEventListener("input", renderJson);
+    createdAtInput.addEventListener("input", renderJson);
+    langsInput.addEventListener("input", renderJson);
+
+    revertBtn.addEventListener("click", () => {
+      textArea.value = defaultText;
+      createdAtInput.value = "2026-12-30T18:42:11.420Z";
+      langsInput.value = "en";
+      renderJson();
+    });
+
+    modeTabs.forEach(tab => {
+      tab.addEventListener("click", () => {
+        const mode = tab.dataset.mode;
+        modeTabs.forEach(t => {
+          t.classList.remove("bg-primary-container", "text-on-primary-fixed");
+          t.classList.add("text-on-surface-variant");
+        });
+        tab.classList.add("bg-primary-container", "text-on-primary-fixed");
+        tab.classList.remove("text-on-surface-variant");
+
+        if (mode === "form") {
+          formPane.classList.remove("hidden");
+          formPane.classList.remove("border-r");
+          jsonPane.classList.add("hidden");
+        } else if (mode === "raw") {
+          formPane.classList.add("hidden");
+          jsonPane.classList.remove("hidden");
+        } else {
+          formPane.classList.remove("hidden");
+          formPane.classList.add("border-r");
+          jsonPane.classList.remove("hidden");
+        }
+      });
+    });
+
+    renderJson();
+  </script>
+</body></html>

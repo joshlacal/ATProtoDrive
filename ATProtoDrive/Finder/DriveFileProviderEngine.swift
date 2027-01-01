@@ -160,6 +160,7 @@ actor DriveFileProviderEngine {
     let stateStore: DriveDomainStateStore
     let configStore: DriveSharedConfigStore
     let vaultStore: any DriveVaultKeyStore
+    let applyQuarantine: DriveQuarantine.Applier
     let onNotifyChange: @Sendable (_ domainID: String, _ signalWorkingSet: Bool) -> Void
     let onOpenURL: @Sendable (URL) async -> Bool
     let onCopyString: @Sendable (String) async -> Bool
@@ -206,6 +207,7 @@ actor DriveFileProviderEngine {
         stateStore: DriveDomainStateStore,
         configStore: DriveSharedConfigStore,
         vaultStore: any DriveVaultKeyStore = KeychainDriveVaultKeyStore(),
+        applyQuarantine: @escaping DriveQuarantine.Applier = DriveQuarantine.applyAttribute(to:),
         workingSetSignalCoalesceDelay: Duration = .milliseconds(150),
         onNotifyChange: @escaping @Sendable (_ domainID: String, _ signalWorkingSet: Bool) -> Void = { _, _ in },
         onOpenURL: @escaping @Sendable (URL) async -> Bool = { _ in false },
@@ -217,6 +219,7 @@ actor DriveFileProviderEngine {
         self.stateStore = stateStore
         self.configStore = configStore
         self.vaultStore = vaultStore
+        self.applyQuarantine = applyQuarantine
         self.workingSetSignalCoalesceDelay = workingSetSignalCoalesceDelay
         self.onNotifyChange = onNotifyChange
         self.onOpenURL = onOpenURL
@@ -226,6 +229,15 @@ actor DriveFileProviderEngine {
     var accountDID: String? {
         if case .cloud(let did, _, _, _) = backend { return did }
         return nil
+    }
+
+    nonisolated var trustOrigin: DriveTrustOrigin {
+        switch backend {
+        case .local:
+            return .localPersonal
+        case .cloud(_, let replica, _, _):
+            return replica.ownerKey.hasPrefix("team|") ? .teamSharedDrive : .cloudFileProvider
+        }
     }
 
     var isCloudDomain: Bool {
@@ -256,9 +268,27 @@ actor DriveFileProviderEngine {
     }
 
     private func requireVaultUnlocked(for accountDID: String) async throws {
+        #if os(iOS)
+        guard !accountDID.isEmpty, DriveSharedContainer.mobileRoot != nil,
+              configStore.personalAccount(for: domainID) == accountDID
+        else {
+            thumbnailCache.clear()
+            await invalidateRemoteStorage()
+            throw NSFileProviderError(.notAuthenticated)
+        }
+        let spaceURI: String
+        do {
+            spaceURI = try DriveDomainDescriptor.unlockedSpace(for: accountDID, vault: vaultStore)
+        } catch {
+            thumbnailCache.clear()
+            await invalidateRemoteStorage()
+            throw error
+        }
+        #else
         guard let spaceURI = vaultSpaceURI(for: accountDID) else {
             return
         }
+        #endif
         do {
             try vaultStore.requireNotLocked(for: spaceURI)
         } catch {
@@ -429,7 +459,10 @@ actor DriveFileProviderEngine {
         switch backend {
         case .local(let disk):
             try await disk.commit(catalog, replacing: revision, waitForLock: .seconds(10))
-        case .cloud(_, let replica, _, _):
+        case .cloud(let did, let replica, _, _):
+            #if os(iOS)
+            try await requireVaultUnlocked(for: did)
+            #endif
             try await replica.commit(catalog, replacing: revision, waitForLock: .seconds(10))
         }
     }
@@ -675,6 +708,9 @@ actor DriveFileProviderEngine {
     // MARK: - Item Lookup
 
     func item(for identifier: NSFileProviderItemIdentifier) async throws -> ItemBox {
+        #if os(iOS)
+        if case .cloud(let did, _, _, _) = backend { try await requireVaultUnlocked(for: did) }
+        #endif
         if identifier == .rootContainer { return ItemBox(value: DriveRootFileProviderItem(displayName: displayName)) }
         if identifier == .trashContainer { return ItemBox(value: DriveTrashFileProviderItem()) }
         guard let uuid = UUID(uuidString: identifier.rawValue) else {
@@ -974,7 +1010,11 @@ actor DriveFileProviderEngine {
         if let requestedVersion, !requestedVersion.contentVersion.isEmpty {
             let currentContentVersion = DriveFileProviderItem.contentVersion(for: item)
             if requestedVersion.contentVersion != currentContentVersion {
+                #if os(iOS)
+                throw NSFileProviderError(.noSuchItem)
+                #else
                 throw NSFileProviderError(.versionNoLongerAvailable)
+                #endif
             }
         }
 
@@ -997,6 +1037,9 @@ actor DriveFileProviderEngine {
             if !succeeded { try? FileManager.default.removeItem(at: tempURL) }
         }
 
+        #if os(iOS)
+        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: tempURL.path)
+        #endif
         progress.totalUnitCount = max(version.size, 1)
         progress.completedUnitCount = 0
 
@@ -1092,8 +1135,14 @@ actor DriveFileProviderEngine {
             try? await replica.remember(parts.map(\.key), of: version)
         }
 
+        #if os(iOS)
+        try Task.checkCancellation()
+        if progress.isCancelled { throw CancellationError() }
+        if case .cloud(let did, _, _, _) = backend { try await requireVaultUnlocked(for: did) }
+        #endif
         try handle.close()
         try? FileManager.default.setAttributes([.modificationDate: version.date], ofItemAtPath: tempURL.path)
+        try DriveQuarantine.applyIfRequired(for: trustOrigin, to: tempURL, applier: applyQuarantine)
         progress.completedUnitCount = progress.totalUnitCount
         succeeded = true
 
@@ -2032,7 +2081,13 @@ actor DriveFileProviderEngine {
                 }
             }
             if !evictedIDs.isEmpty {
-                let unpinned = try await stateStore.setPinned(evictedIDs, pinned: false)
+                var idsToUnpin = evictedIDs
+                for item in targetItems where evictedIDs.contains(item.id) && item.isFolder {
+                    idsToUnpin.formUnion(
+                        DriveDomainStateStore.descendantItemIDs(of: item, in: snapshot.catalog, includeFolders: true)
+                    )
+                }
+                let unpinned = try await stateStore.setPinned(idsToUnpin, pinned: false)
                 if !unpinned {
                     try? await stateStore.bumpStateVersion()
                 }
@@ -2358,18 +2413,25 @@ actor DriveFileProviderEngine {
                         try? await replica.recordRemoteCheckpoint(updatedCheckpoint, waitForLock: .seconds(5))
                     }
                     let conflictIDs = beforeSnap.status.catalogConflictIDs(in: beforeSnap.catalog)
-                    let conflictsChanged = (try? await stateStore.setConflictItemIDs(conflictIDs)) ?? false
+                    let conflictsChanged = (try? await stateStore.setConflicts(
+                        itemIDs: conflictIDs,
+                        catalogLevel: beforeSnap.status.catalogLevelConflict
+                    )) ?? false
                     if beforeSnap.status.hasConflicts {
+                        let reportedIDs = conflictIDs.isEmpty ? pendingBefore : conflictIDs
+                        let reportedCount = beforeSnap.status.conflicts.isEmpty
+                            ? pendingBefore.count
+                            : beforeSnap.status.conflicts.count
                         let conflictItems = Self.makeTransferItems(
                             from: beforeSnap.catalog,
-                            pendingIDs: conflictIDs,
+                            pendingIDs: reportedIDs,
                             state: .conflict,
                             errorMessage: DriveError.offlineConflict.localizedDescription
                         )
                         try? recordStatus(
                             state: .conflict,
                             lastCheckedAt: Date(),
-                            pendingCount: beforeSnap.status.conflicts.count,
+                            pendingCount: reportedCount,
                             remoteRevision: remoteRev,
                             localGeneration: beforeSnap.catalog.revision,
                             lastError: DriveError.offlineConflict.localizedDescription,
@@ -2417,7 +2479,10 @@ actor DriveFileProviderEngine {
                 )
                 lastRemoteCheckAt = Date()
                 let conflictIDs = result.status.catalogConflictIDs(in: result.catalog)
-                let conflictsChanged = (try? await stateStore.setConflictItemIDs(conflictIDs)) ?? false
+                let conflictsChanged = (try? await stateStore.setConflicts(
+                    itemIDs: conflictIDs,
+                    catalogLevel: result.status.catalogLevelConflict
+                )) ?? false
                 let revisionChanged = beforeSnap?.catalog.revision != result.catalog.revision
                 let catalogChanged = revisionChanged
                     || beforeSnap?.catalog.items != result.catalog.items
@@ -2486,8 +2551,26 @@ actor DriveFileProviderEngine {
                     )
                 }
                 lastRemoteCheckAt = Date()
+                var updatedSnap: DriveReplica.Snapshot?
+                do {
+                    updatedSnap = try await replica.setCatalogLevelConflict(true, waitForLock: .seconds(5))
+                } catch {
+                    DriveConflictStateReconciler.scheduleSafeCatalogConflictRetry(
+                        replica: replica,
+                        domainID: domainID,
+                        syncStateRoot: configStore.root,
+                        expectedLastSync: beforeSnap?.status.lastSync,
+                        expectedBaseRevision: beforeBaseRev
+                    )
+                }
+                let conflictSnap = updatedSnap ?? beforeSnap
+                let conflictIDs = conflictSnap.map { $0.status.catalogConflictIDs(in: $0.catalog) } ?? []
+                let conflictsChanged = (try? await stateStore.setConflicts(
+                    itemIDs: conflictIDs,
+                    catalogLevel: true
+                )) ?? false
                 let conflictItems = Self.makeTransferItems(
-                    from: beforeSnap?.catalog,
+                    from: conflictSnap?.catalog,
                     pendingIDs: pendingBefore,
                     state: .conflict,
                     errorMessage: DriveError.offlineConflict.localizedDescription
@@ -2497,10 +2580,13 @@ actor DriveFileProviderEngine {
                     lastCheckedAt: Date(),
                     pendingCount: pendingBefore.count,
                     remoteRevision: beforeBaseRev,
-                    localGeneration: beforeSnap?.catalog.revision,
+                    localGeneration: conflictSnap?.catalog.revision,
                     lastError: DriveError.offlineConflict.localizedDescription,
                     transferItems: conflictItems
                 )
+                if conflictsChanged {
+                    onNotifyChange(domainID, true)
+                }
                 throw DriveError.offlineConflict
             } catch {
                 if !pendingBefore.isEmpty {

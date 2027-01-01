@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>ATProtoDrive — Resolve Sync Conflicts</title>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "primary-fixed-dim": "#aac7ff",
+            "on-background": "#e3e2e6",
+            "background": "#121316",
+            "on-primary-fixed-variant": "#00468d",
+            "surface-dim": "#121316",
+            "on-tertiary-fixed": "#341100",
+            "on-primary-container": "#002957",
+            "tertiary": "#ffb691",
+            "on-secondary": "#2f3034",
+            "surface-container-high": "#292a2d",
+            "surface-tint": "#aac7ff",
+            "on-error": "#690005",
+            "inverse-surface": "#e3e2e6",
+            "outline-variant": "#414754",
+            "surface-variant": "#343538",
+            "primary": "#aac7ff",
+            "primary-fixed": "#d6e3ff",
+            "secondary-container": "#46464b",
+            "error": "#ffb4ab",
+            "inverse-primary": "#005db8",
+            "on-secondary-fixed": "#1a1b1f",
+            "on-secondary-fixed-variant": "#46464b",
+            "surface-container-highest": "#343538",
+            "on-surface-variant": "#c0c6d6",
+            "secondary-fixed": "#e3e2e7",
+            "on-tertiary-fixed-variant": "#793100",
+            "primary-container": "#3e90ff",
+            "tertiary-fixed-dim": "#ffb691",
+            "on-tertiary-container": "#4a1b00",
+            "tertiary-container": "#eb6a12",
+            "secondary-fixed-dim": "#c7c6cb",
+            "error-container": "#93000a",
+            "surface-container-low": "#1b1b1f",
+            "surface-container-lowest": "#0d0e11",
+            "on-secondary-container": "#b5b4ba",
+            "surface-bright": "#38393c",
+            "outline": "#8b91a0",
+            "on-tertiary": "#552000",
+            "on-surface": "#e3e2e6",
+            "inverse-on-surface": "#303034",
+            "secondary": "#c7c6cb",
+            "tertiary-fixed": "#ffdbcb",
+            "on-error-container": "#ffdad6",
+            "on-primary": "#003064",
+            "on-primary-fixed": "#001b3e",
+            "surface": "#121316",
+            "surface-container": "#1f1f23"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xl": "1.5rem",
+            "space-lg": "1rem",
+            "space-md": "0.75rem",
+            "gutter": "0.5rem",
+            "space-xs": "0.25rem",
+            "margin": "1rem",
+            "space-sm": "0.5rem"
+          },
+          "fontFamily": {
+            "headline-md": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "label-md": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "mono-sm": ["SF Mono", "ui-monospace", "SFMono-Regular", "Menlo", "monospace"],
+            "label-lg": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "body-lg": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "headline-lg": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "mono-md": ["SF Mono", "ui-monospace", "SFMono-Regular", "Menlo", "monospace"],
+            "body-md": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "headline-sm": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "body-sm": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"]
+          },
+          "fontSize": {
+            "headline-md": ["17px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "label-md": ["11px", { "lineHeight": "14px", "fontWeight": "500" }],
+            "mono-sm": ["11px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "label-lg": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
+            "body-lg": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
+            "headline-lg": ["22px", { "lineHeight": "28px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "mono-md": ["12px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "20px", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+    }
+  </style>
+</head>
+<body class="bg-surface-container-lowest text-on-background min-h-screen flex items-center justify-center p-space-lg antialiased selection:bg-primary-container selection:text-on-surface">
+<!-- macOS Desktop Window Frame (1280 x 800) -->
+<div class="relative w-[1280px] h-[800px] bg-background rounded-xl border border-outline-variant overflow-hidden flex flex-col shadow-2xl">
+<!-- Background Workspace (Subtly Dimmed behind modal sheet) -->
+<div class="flex-1 flex flex-col opacity-40 pointer-events-none select-none">
+<!-- TopNavBar -->
+<header class="bg-surface-container-low dark:bg-surface-container-low backdrop-blur-xl border-b border-outline-variant dark:border-outline-variant flex justify-between items-center w-full px-space-lg py-space-sm shrink-0">
+<div class="flex items-center gap-space-lg">
+<!-- macOS Traffic Lights -->
+<div class="flex items-center gap-2 pr-space-sm">
+<span class="w-3 h-3 rounded-full bg-error/80 inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-tertiary/80 inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-primary/80 inline-block"></span>
+</div>
+<span class="font-headline-sm text-headline-sm text-on-surface dark:text-on-surface tracking-tight">ATProtoDrive</span>
+<nav class="hidden md:flex items-center gap-space-xs ml-space-md">
+<a class="px-space-sm py-space-xs rounded-lg text-primary dark:text-primary font-label-lg text-label-lg bg-surface-container-high" href="#">Files</a>
+<a class="px-space-sm py-space-xs rounded-lg text-on-surface-variant dark:text-on-surface-variant font-label-lg text-label-lg" href="#">Revisions</a>
+<a class="px-space-sm py-space-xs rounded-lg text-on-surface-variant dark:text-on-surface-variant font-label-lg text-label-lg" href="#">Sync Status</a>
+</nav>
+</div>
+<div class="flex items-center gap-space-sm">
+<div class="flex items-center bg-surface-container-lowest border border-outline-variant rounded-lg px-space-sm py-space-xs w-56">
+<span class="material-symbols-outlined text-on-surface-variant text-[16px] mr-space-xs">search</span>
+<span class="font-body-sm text-body-sm text-on-surface-variant">Search repository…</span>
+</div>
+<div class="flex items-center gap-space-xs pl-space-xs">
+<button class="p-space-xs rounded-lg text-on-surface-variant"><span class="material-symbols-outlined text-[18px]">view_column</span></button>
+<button class="p-space-xs rounded-lg text-on-surface-variant"><span class="material-symbols-outlined text-[18px]">history</span></button>
+<button class="p-space-xs rounded-lg text-on-surface-variant"><span class="material-symbols-outlined text-[18px]">more_horiz</span></button>
+</div>
+<button class="ml-space-xs px-space-md py-space-xs rounded-lg bg-surface-container-high border border-outline-variant font-label-lg text-label-lg text-on-surface">Done</button>
+</div>
+</header>
+<!-- Main Split-Pane Workspace -->
+<div class="flex-1 flex overflow-hidden">
+<!-- SideNavBar -->
+<aside class="bg-surface-container-low dark:bg-surface-container-low backdrop-blur-xl border-r border-outline-variant dark:border-outline-variant flex flex-col justify-between w-60 h-full px-space-sm py-space-md shrink-0">
+<div class="flex flex-col gap-space-md">
+<div class="px-space-sm py-space-xs flex items-center gap-space-sm">
+<div class="w-7 h-7 rounded-lg bg-surface-container-high border border-outline-variant flex items-center justify-center text-primary font-label-lg text-label-lg">A</div>
+<div class="flex flex-col min-w-0">
+<span class="font-headline-sm text-headline-sm text-on-surface truncate">ATProtoDrive</span>
+<span class="font-label-md text-label-md text-on-surface-variant truncate">@alice.bsky.social</span>
+</div>
+</div>
+<nav class="flex flex-col gap-space-xs">
+<a class="flex items-center gap-space-sm px-space-sm py-space-xs rounded-lg text-on-surface-variant font-label-lg text-label-lg" href="#">
+<span class="material-symbols-outlined text-[18px]">computer</span>
+<span>On My Mac</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-space-xs rounded-lg bg-surface-container-high text-primary font-label-lg text-label-lg" href="#">
+<span class="material-symbols-outlined text-[18px]">cloud_sync</span>
+<span>ATProto Account</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-space-xs rounded-lg text-on-surface-variant font-label-lg text-label-lg" href="#">
+<span class="material-symbols-outlined text-[18px]">folder_shared</span>
+<span>Shared Drives</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-space-xs rounded-lg text-on-surface-variant font-label-lg text-label-lg" href="#">
+<span class="material-symbols-outlined text-[18px]">history</span>
+<span>Recent</span>
+</a>
+</nav>
+</div>
+<div class="flex flex-col gap-space-xs border-t border-outline-variant pt-space-sm">
+<a class="flex items-center gap-space-sm px-space-sm py-space-xs rounded-lg text-on-surface-variant font-label-lg text-label-lg" href="#">
+<span class="material-symbols-outlined text-[18px]">lock</span>
+<span>Encrypted</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-space-xs rounded-lg text-on-surface-variant font-label-lg text-label-lg" href="#">
+<span class="material-symbols-outlined text-[18px]">settings</span>
+<span>Settings</span>
+</a>
+</div>
+</aside>
+<!-- File List Canvas -->
+<main class="flex-1 bg-surface-container-lowest flex flex-col">
+<div class="px-space-lg py-space-sm border-b border-outline-variant flex items-center justify-between bg-background">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">/atproto/alice.bsky.social/</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums">14 items · 42.8 MB</span>
+</div>
+<div class="divide-y divide-outline-variant/50">
+<div class="px-space-lg py-space-sm flex items-center justify-between font-label-md text-label-md text-on-surface-variant bg-surface-container-low/50">
+<span>Name</span>
+<div class="flex gap-16">
+<span>Modified</span>
+<span class="w-16 text-right">Size</span>
+</div>
+</div>
+<div class="px-space-lg py-space-sm flex items-center justify-between font-body-md text-body-md text-on-surface">
+<div class="flex items-center gap-space-sm"><span class="material-symbols-outlined text-[18px] text-primary">folder</span><span>docs</span></div>
+<div class="flex gap-16 font-mono-sm text-mono-sm text-on-surface-variant tabular-nums"><span>Today, 10:42 AM</span><span class="w-16 text-right">13.6 KB</span></div>
+</div>
+<div class="px-space-lg py-space-sm flex items-center justify-between font-body-md text-body-md text-on-surface bg-surface-container-low/30">
+<div class="flex items-center gap-space-sm"><span class="material-symbols-outlined text-[18px] text-primary">folder</span><span>config</span></div>
+<div class="flex gap-16 font-mono-sm text-mono-sm text-on-surface-variant tabular-nums"><span>Today, 10:38 AM</span><span class="w-16 text-right">4.8 KB</span></div>
+</div>
+<div class="px-space-lg py-space-sm flex items-center justify-between font-body-md text-body-md text-on-surface">
+<div class="flex items-center gap-space-sm"><span class="material-symbols-outlined text-[18px] text-on-surface-variant">description</span><span>README.md</span></div>
+<div class="flex gap-16 font-mono-sm text-mono-sm text-on-surface-variant tabular-nums"><span>Yesterday, 4:15 PM</span><span class="w-16 text-right">2.1 KB</span></div>
+</div>
+<div class="px-space-lg py-space-sm flex items-center justify-between font-body-md text-body-md text-on-surface bg-surface-container-low/30">
+<div class="flex items-center gap-space-sm"><span class="material-symbols-outlined text-[18px] text-on-surface-variant">data_object</span><span>atproto-manifest.json</span></div>
+<div class="flex gap-16 font-mono-sm text-mono-sm text-on-surface-variant tabular-nums"><span>Oct 18, 2024</span><span class="w-16 text-right">1.4 KB</span></div>
+</div>
+</div>
+</main>
+</div>
+</div>
+<!-- Centered DriveOfflineSheet Modal (650pt wide) -->
+<div class="absolute inset-0 flex items-center justify-center bg-surface-container-lowest/55 backdrop-blur-[2px] p-space-lg">
+<section aria-labelledby="sheet-title" aria-modal="true" class="w-[650px] bg-surface-container-low border border-outline-variant rounded-xl shadow-2xl overflow-hidden flex flex-col" role="dialog">
+<!-- Header -->
+<div class="px-space-xl py-space-lg flex items-center gap-space-md bg-surface-container">
+<div class="w-10 h-10 rounded-xl bg-tertiary-container/20 border border-tertiary/40 flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-tertiary text-[22px]">cloud_off</span>
+</div>
+<div class="flex flex-col">
+<h1 class="font-headline-md text-headline-md text-on-surface" id="sheet-title">Resolve Sync Conflicts</h1>
+<p class="font-body-sm text-body-sm text-on-surface-variant tabular-nums">@alice.bsky.social · Last synced Today, 10:42 AM</p>
+</div>
+</div>
+<!-- Restrained Amber Notice Strip -->
+<div class="px-space-xl py-space-sm border-y border-outline-variant bg-tertiary-container/10 flex items-center justify-between gap-space-md">
+<p class="font-body-sm text-body-sm text-tertiary">Sync paused to protect both copies — Choose which version to keep for each conflicted file</p>
+<a class="font-label-lg text-label-lg text-primary hover:underline shrink-0" href="#">Compare Side by Side…</a>
+</div>
+<!-- Bulk Resolution Bar -->
+<div class="px-space-xl py-space-md border-b border-outline-variant bg-surface-container-low flex items-center justify-between">
+<span class="font-label-lg text-label-lg text-on-surface-variant">Resolve all 3 conflicts:</span>
+<div class="flex items-center gap-space-xs">
+<button class="bulk-btn px-space-sm py-space-xs rounded-lg bg-surface-container border border-outline-variant hover:bg-surface-container-high font-label-lg text-label-lg text-on-surface transition-colors" data-bulk="mac" type="button">Keep This Mac</button>
+<button class="bulk-btn px-space-sm py-space-xs rounded-lg bg-surface-container border border-outline-variant hover:bg-surface-container-high font-label-lg text-label-lg text-on-surface transition-colors" data-bulk="server" type="button">Keep Server</button>
+<button class="bulk-btn px-space-sm py-space-xs rounded-lg bg-surface-container border border-outline-variant hover:bg-surface-container-high font-label-lg text-label-lg text-on-surface transition-colors" data-bulk="both" type="button">Keep Both Copies</button>
+</div>
+</div>
+<!-- Hairline-Divided List of 3 Conflicted Items -->
+<div class="divide-y divide-outline-variant bg-surface-container-lowest">
+<!-- Item 1 -->
+<div class="conflict-row px-space-xl py-space-md flex flex-col gap-space-sm" data-row="0">
+<div class="flex items-center justify-between gap-space-md">
+<div class="flex flex-col min-w-0">
+<span class="font-body-md text-body-md text-on-surface font-medium truncate">docs / Quarter-Notes.md</span>
+<div class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums mt-0.5">
+<span>This Mac: 6.2 KB · +412 B · Newer</span>
+<span class="mx-1.5 text-outline">vs</span>
+<span>Server: 5.8 KB</span>
+</div>
+</div>
+<div class="inline-flex rounded-lg bg-surface-container-low border border-outline-variant p-0.5 shrink-0" role="group">
+<button class="seg-btn px-space-sm py-space-xs rounded-[3px] font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-colors" data-choice="mac" type="button">Keep This Mac</button>
+<button class="seg-btn px-space-sm py-space-xs rounded-[3px] font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-colors" data-choice="server" type="button">Keep Server</button>
+<button class="seg-btn px-space-sm py-space-xs rounded-[3px] font-label-md text-label-md bg-primary-container text-on-surface transition-colors" data-choice="both" type="button">Keep Both Copies</button>
+</div>
+</div>
+<p class="both-caption font-body-sm text-body-sm text-on-surface-variant">Keep Both saves local copy as "Quarter-Notes (Conflicted Copy).md"</p>
+</div>
+<!-- Item 2 -->
+<div class="conflict-row px-space-xl py-space-md flex items-center justify-between gap-space-md" data-row="1">
+<div class="flex flex-col min-w-0">
+<span class="font-body-md text-body-md text-on-surface font-medium truncate">config / Sync-Policy.json</span>
+<div class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums mt-0.5">
+<span>This Mac: 4.8 KB · +128 B</span>
+<span class="mx-1.5 text-outline">vs</span>
+<span>Server: 4.7 KB</span>
+</div>
+</div>
+<div class="inline-flex rounded-lg bg-surface-container-low border border-outline-variant p-0.5 shrink-0" role="group">
+<button class="seg-btn px-space-sm py-space-xs rounded-[3px] font-label-md text-label-md bg-primary-container text-on-surface transition-colors" data-choice="mac" type="button">Keep This Mac</button>
+<button class="seg-btn px-space-sm py-space-xs rounded-[3px] font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-colors" data-choice="server" type="button">Keep Server</button>
+<button class="seg-btn px-space-sm py-space-xs rounded-[3px] font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-colors" data-choice="both" type="button">Keep Both Copies</button>
+</div>
+</div>
+<!-- Item 3 -->
+<div class="conflict-row px-space-xl py-space-md flex items-center justify-between gap-space-md" data-row="2">
+<div class="flex flex-col min-w-0">
+<span class="font-body-md text-body-md text-on-surface font-medium truncate">docs / Release-Checklist.md</span>
+<div class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums mt-0.5">
+<span>This Mac: 7.4 KB</span>
+<span class="mx-1.5 text-outline">vs</span>
+<span>Server: 7.6 KB · Newer</span>
+</div>
+</div>
+<div class="inline-flex rounded-lg bg-surface-container-low border border-outline-variant p-0.5 shrink-0" role="group">
+<button class="seg-btn px-space-sm py-space-xs rounded-[3px] font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-colors" data-choice="mac" type="button">Keep This Mac</button>
+<button class="seg-btn px-space-sm py-space-xs rounded-[3px] font-label-md text-label-md bg-primary-container text-on-surface transition-colors" data-choice="server" type="button">Keep Server</button>
+<button class="seg-btn px-space-sm py-space-xs rounded-[3px] font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-colors" data-choice="both" type="button">Keep Both Copies</button>
+</div>
+</div>
+</div>
+<!-- Bottom Footer -->
+<div class="px-space-xl py-space-md border-t border-outline-variant bg-surface-container flex items-center justify-between">
+<span class="font-body-sm text-body-sm text-on-surface-variant tabular-nums" id="resolved-status">3 of 3 conflicts resolved</span>
+<div class="flex items-center gap-space-sm">
+<button class="px-space-md py-space-xs rounded-lg bg-surface-container-high border border-outline-variant hover:bg-surface-variant font-label-lg text-label-lg text-on-surface transition-colors" type="button">Cancel</button>
+<button class="px-space-md py-space-xs rounded-lg bg-primary-container hover:bg-primary-container/90 font-label-lg text-label-lg text-on-surface transition-colors" type="button">Resolve &amp; Sync</button>
+</div>
+</div>
+</section>
+</div>
+</div>
+<script>
+    (function () {
+      const rows = document.querySelectorAll('.conflict-row');
+      const bulkBtns = document.querySelectorAll('.bulk-btn');
+
+      function setRowChoice(row, choice) {
+        const buttons = row.querySelectorAll('.seg-btn');
+        buttons.forEach((btn) => {
+          const isSelected = btn.getAttribute('data-choice') === choice;
+          if (isSelected) {
+            btn.classList.add('bg-primary-container', 'text-on-surface');
+            btn.classList.remove('text-on-surface-variant');
+          } else {
+            btn.classList.remove('bg-primary-container', 'text-on-surface');
+            btn.classList.add('text-on-surface-variant');
+          }
+        });
+        const caption = row.querySelector('.both-caption');
+        if (caption) {
+          caption.style.display = choice === 'both' ? 'block' : 'none';
+        }
+      }
+
+      rows.forEach((row) => {
+        row.querySelectorAll('.seg-btn').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            setRowChoice(row, btn.getAttribute('data-choice'));
+          });
+        });
+      });
+
+      bulkBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const choice = btn.getAttribute('data-bulk');
+          rows.forEach((row) => setRowChoice(row, choice));
+        });
+      });
+    })();
+  </script>
+</body></html>
