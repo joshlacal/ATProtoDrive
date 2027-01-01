@@ -449,10 +449,8 @@ struct DriveFinderStatusPopover: View {
                                 .help(path)
                             Spacer(minLength: 4)
                             Button {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(
-                                    finderController.domainRootURLs[domainID]?.path ?? path,
-                                    forType: .string
+                                PasteboardHelper.copyString(
+                                    finderController.domainRootURLs[domainID]?.path ?? path
                                 )
                                 copiedPath = true
                                 Task {
@@ -525,7 +523,7 @@ struct DriveFinderStatusPopover: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .disabled(isBusy)
-                        .help("Remove locally cached copies of synced cloud files while keeping unsynced edits")
+                        .help("Remove locally cached copies of unpinned synced cloud files while keeping pinned files and unsynced edits")
                     }
                 }
 
@@ -653,7 +651,7 @@ struct DriveFinderStatusPopover: View {
                 return
             }
             await refreshCacheFootprint()
-            if result.evictedItemCount == 0 && result.skippedPendingCount == 0 {
+            if result.evictedItemCount == 0 && result.skippedPendingCount == 0 && result.skippedPinnedCount == 0 {
                 maintenanceNotice = "No downloaded cloud copies needed eviction."
             } else {
                 var parts: [String] = []
@@ -663,6 +661,9 @@ struct DriveFinderStatusPopover: View {
                 }
                 if result.reclaimedBytes > 0 {
                     parts.append("Freed \(ByteCountFormatter.string(fromByteCount: result.reclaimedBytes, countStyle: .file))")
+                }
+                if result.skippedPinnedCount > 0 {
+                    parts.append("Kept \(result.skippedPinnedCount) pinned")
                 }
                 if result.skippedPendingCount > 0 {
                     let word = result.skippedPendingCount == 1 ? "pending edit" : "pending edits"
