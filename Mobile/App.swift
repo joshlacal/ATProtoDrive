@@ -10,17 +10,6 @@ struct DriveMobileApp: App {
     }
 }
 
-private struct WindowReader: UIViewRepresentable {
-    final class Reader: UIView {
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            ASWebAuthenticationSessionCoordinator.shared.presentingWindow = window
-        }
-    }
-    func makeUIView(context: Context) -> Reader { Reader() }
-    func updateUIView(_ view: Reader, context: Context) {}
-}
-
 /// Files can have edits that have not reached our replica. Keep the domain
 /// registered even after successful logout so a racing save is never discarded.
 @MainActor
@@ -83,7 +72,11 @@ private final class MobileDrive {
             message = "The recovery code didn’t match this drive."
         } catch is CancellationError {
         } catch DriveOAuthError.userCancelled {
+        } catch let error as DriveOAuthError {
+            message = AccountStore.userFacingErrorMessage(for: error)
         } catch {
+            Logger(subsystem: "blue.catbird.atprotodrive.mobile", category: "Setup")
+                .error("Action failed: \(String(describing: type(of: error)), privacy: .public)")
             message = "Couldn’t finish. Check your connection, sign-in and recovery code, then try again. Pending changes stay on this device."
         }
         await reload()
@@ -287,7 +280,6 @@ private struct DriveHome: View {
             .toolbar { if drive.busy { ProgressView().accessibilityLabel("Working") } }
             .disabled(drive.busy)
             .refreshable { await drive.refresh() }
-            .background(WindowReader())
             .task {
                 Logger(subsystem: "blue.catbird.atprotodrive.mobile", category: "Lifecycle").info("Opening personal drive setup")
                 await drive.refresh()
