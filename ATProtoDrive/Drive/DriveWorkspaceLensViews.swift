@@ -829,7 +829,7 @@ struct DriveOfflineSyncRowView: View {
     let lastSync: Date
     let itemSize: Int64
     let reveal: () -> Void
-    let setPinned: (Bool) -> Void
+    let setPinned: @MainActor @Sendable (Bool) -> Void
 
     @State private var isHovered = false
 
