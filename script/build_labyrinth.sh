@@ -35,10 +35,13 @@ libraries=()
 targets=()
 depfiles=()
 for arch in $ARCHS; do
-    case "$arch" in
-        arm64) target=aarch64-apple-darwin ;;
-        x86_64) target=x86_64-apple-darwin ;;
-        *) echo "error: Unsupported macOS architecture $arch" >&2; exit 1 ;;
+    case "${PLATFORM_NAME:-macosx}:$arch" in
+        macosx:arm64) target=aarch64-apple-darwin ;;
+        macosx:x86_64) target=x86_64-apple-darwin ;;
+        iphoneos:arm64) target=aarch64-apple-ios ;;
+        iphonesimulator:arm64) target=aarch64-apple-ios-sim ;;
+        iphonesimulator:x86_64) target=x86_64-apple-ios ;;
+        *) echo "error: Unsupported platform/architecture ${PLATFORM_NAME:-macosx}:$arch" >&2; exit 1 ;;
     esac
     "${runner[@]}" "${cargo_args[@]}" --target "$target"
     library="$CARGO_TARGET_DIR/$target/$profile/libdrive_labyrinth.a"

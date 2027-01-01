@@ -12,6 +12,10 @@ from pathlib import Path
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 DECL_PATTERN_TEMPLATE = r"(?m)^\s*(?:(?:public|internal|private|fileprivate|open|final|indirect)\s+)*(?:struct|class|actor|enum|typealias)\s+{name}\b"
+VALID_SURFACE_CATEGORIES = frozenset(
+    {"core", "lens", "studio", "stage", "settings", "overlay"}
+)
+COVERAGE_RE = re.compile(r"^(\d+)/(\d+)$")
 
 
 def read_png_size(path: Path) -> tuple[int, int]:
@@ -70,6 +74,7 @@ def validate_manifest(repo_root: Path, manifest_path: Path) -> list[str]:
         return errors
 
     seen_slugs: set[str] = set()
+    seen_core_views: set[str] = set()
     for idx, entry in enumerate(screens):
         prefix = f"screens[{idx}]"
         if not isinstance(entry, dict):
@@ -84,6 +89,35 @@ def validate_manifest(repo_root: Path, manifest_path: Path) -> list[str]:
         else:
             seen_slugs.add(slug)
             prefix = f"screens[{slug}]"
+
+        surface_category = entry.get("surfaceCategory")
+        if (
+            not isinstance(surface_category, str)
+            or surface_category not in VALID_SURFACE_CATEGORIES
+        ):
+            errors.append(
+                f"{prefix}: surfaceCategory must be one of "
+                f"{sorted(VALID_SURFACE_CATEGORIES)} (got {surface_category!r})"
+            )
+
+        tracked_core_view = entry.get("trackedCoreView")
+        if tracked_core_view is not None:
+            if not isinstance(tracked_core_view, str) or not tracked_core_view.strip():
+                errors.append(
+                    f"{prefix}: trackedCoreView must be null or a non-empty string "
+                    f"(got {tracked_core_view!r})"
+                )
+            elif tracked_core_view in seen_core_views:
+                errors.append(
+                    f"{prefix}: duplicate trackedCoreView {tracked_core_view!r}"
+                )
+            else:
+                seen_core_views.add(tracked_core_view)
+
+        for required_field in ("swiftSourceCommit", "route", "stitchUrl"):
+            val = entry.get(required_field)
+            if not isinstance(val, str) or not val.strip():
+                errors.append(f"{prefix}: missing non-empty {required_field}")
 
         source_rel = entry.get("sourceFile")
         view_name = entry.get("view")
@@ -135,6 +169,22 @@ def validate_manifest(repo_root: Path, manifest_path: Path) -> list[str]:
                             f"{prefix}: PNG size {actual_size[0]}x{actual_size[1]} "
                             f"does not match recorded imageSize {expected_size[0]}x{expected_size[1]}"
                         )
+
+    coverage = manifest.get("coreViewCoverage")
+    if not isinstance(coverage, str) or not COVERAGE_RE.match(coverage):
+        errors.append(
+            f"coreViewCoverage must be '<covered>/<total>' (got {coverage!r})"
+        )
+    else:
+        covered_str, total_str = COVERAGE_RE.match(coverage).groups()  # type: ignore[union-attr]
+        covered, total = int(covered_str), int(total_str)
+        if covered != len(seen_core_views):
+            errors.append(
+                f"coreViewCoverage claims {covered}/{total} but manifest has "
+                f"{len(seen_core_views)} verified trackedCoreView entries"
+            )
+        if covered > total or total <= 0:
+            errors.append(f"coreViewCoverage has invalid ratio: {coverage!r}")
 
     return errors
 
