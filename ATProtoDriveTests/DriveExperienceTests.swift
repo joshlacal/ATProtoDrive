@@ -130,7 +130,7 @@ struct DriveExperienceTests {
         #expect(try catalog.resolveFolder("/archive", from: nil) == restoredName)
     }
 
-    @Test func moveRejectsConflictingRootNamesEvenWhenDestinationIsEmpty() throws {
+    @Test func moveAllowsConflictingRootNamesToChooseDestinationForSheetResolution() throws {
         for (first, second) in [("Notes.txt", "Notes.txt"), ("Notes.txt", "NOTES.TXT"), ("Café.txt", "Cafe\u{301}.txt")] {
             var catalog = DriveCatalog()
             let left = try catalog.createFolder(named: "Left", parent: nil)
@@ -142,8 +142,11 @@ struct DriveExperienceTests {
             try catalog.insert(a)
             try catalog.insert(b)
             let choices = DriveMoveTarget.choices(in: catalog, selection: [a.id, b.id], root: "My Drive")
-            #expect(choices.targets.isEmpty)
-            #expect(choices.conflictingName.map(DriveFormat.nameKey) == DriveFormat.nameKey(first))
+            #expect(choices.conflictingName == nil)
+            #expect(choices.targets.contains { $0.folder == empty })
+            let tree = DriveMoveTreeBuild.build(in: catalog, selection: [a.id, b.id], rootName: "My Drive")
+            #expect(tree.conflictingName == nil)
+            #expect(tree.selectableCount > 0)
             #expect(throws: DriveError.duplicateName) { try catalog.move([a.id, b.id], into: empty) }
 
             // Moving the parent and its selected child together only moves one root.

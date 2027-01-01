@@ -223,6 +223,7 @@ enum DriveDialog: Identifiable {
     case safetyNumber(did: String, handle: String?, localKey: DriveSharingPublicKey, remoteKey: DriveSharingPublicKey)
     case backup, backupSelection(DriveCatalog), recover, openBackup(DriveItem), offline, encryption
     case finderUpdate(DriveFinderUpdate), repair
+    case resolveCollisions(DriveCollisionPlan)
     var id: String {
         switch self {
         case .newFolder: "newFolder"
@@ -246,6 +247,7 @@ enum DriveDialog: Identifiable {
         case .recover: "recover"
         case .repair: "repair"
         case .openBackup: "openBackup"
+        case .resolveCollisions(let plan): "resolveCollisions-\(plan.id.uuidString)"
         }
     }
 }
@@ -821,7 +823,16 @@ final class DriveBrowser {
     var dialog: DriveDialog? {
         didSet {
             sheetProblem = nil
+            if case .resolveCollisions(let previousPlan) = oldValue, dialog?.id != oldValue?.id {
+                previousPlan.releaseSecurityScopes()
+            }
         }
+    }
+
+    var rootFolderName: String {
+        if let teamDrive { return teamDrive.displayTitle }
+        if account != nil { return "My Drive" }
+        return library.isSample ? "On My Mac · Sample" : "On My Mac"
     }
     var deletion: DriveDeletion?
     var activeLens: DriveWorkspaceLens?
@@ -3079,6 +3090,11 @@ final class DriveBrowser {
 
     func moveItems(_ ids: Set<UUID>, into destination: UUID?) {
         guard canMutateActiveItems, DriveDropPolicy.canMoveItems(ids, into: destination, in: catalog) else { return }
+        let plan = DriveCollisionPlan.forMove(ids: ids, into: destination, in: catalog, rootName: rootFolderName)
+        if plan.hasCollisions {
+            dialog = .resolveCollisions(plan)
+            return
+        }
         update("Moving files", affectedIDs: ids, undoActionName: "Move") { catalog in
             try catalog.move(ids, into: destination)
             return []
@@ -3095,6 +3111,13 @@ final class DriveBrowser {
 
     func trashOrRestore() {
         let ids = selection, restore = !isShowingStorageLens && query.section == .trash
+        if restore {
+            let plan = DriveCollisionPlan.forRestore(ids: ids, in: catalog, rootName: rootFolderName)
+            if plan.hasCollisions {
+                dialog = .resolveCollisions(plan)
+                return
+            }
+        }
         update(
             restore ? "Restoring" : "Moving to Trash",
             affectedIDs: ids,
@@ -3177,6 +3200,11 @@ final class DriveBrowser {
 
     func pasteItems(_ ids: Set<UUID>, into destination: UUID?) {
         guard canAdd, !ids.isEmpty else { return }
+        let plan = DriveCollisionPlan.forPaste(ids: ids, into: destination, in: catalog, rootName: rootFolderName)
+        if plan.hasCollisions {
+            dialog = .resolveCollisions(plan)
+            return
+        }
         update("Pasting", affectedIDs: ids, undoActionName: "Paste", reveal: .added) { catalog in
             try catalog.pasteCopies(of: ids, into: destination)
         }
@@ -3300,24 +3328,165 @@ final class DriveBrowser {
     func importFiles(_ urls: [URL], replacing id: UUID? = nil, intoFolder folder: UUID?, starImported: Bool = false, allowFromAnySection: Bool = false) {
         let canImportToExplicitDestination = !readOnly && loaded && !hasModalOperation && (query.section != .trash)
         guard canAdd || (id != nil && !readOnly && loaded && !hasModalOperation) || (canImportToExplicitDestination && (starImported || allowFromAnySection || folder != query.folder)) else { return }
+        if id == nil {
+            let scope = DriveScopedURLAccess(urls: urls)
+            let plan = DriveCollisionPlan.forImport(
+                urls: urls,
+                into: folder,
+                starImported: starImported,
+                scope: scope,
+                in: catalog,
+                rootName: rootFolderName
+            )
+            if plan.hasCollisions {
+                dialog = .resolveCollisions(plan)
+                return
+            }
+            let activeScope = plan.takeSecurityScope()
+            performImportFiles(
+                urls,
+                replacing: nil,
+                intoFolder: folder,
+                starImported: starImported,
+                resolutions: [:],
+                expectedRevision: nil,
+                securityScope: activeScope
+            )
+            return
+        }
+        performImportFiles(
+            urls,
+            replacing: id,
+            intoFolder: folder,
+            starImported: starImported,
+            resolutions: [:],
+            expectedRevision: nil,
+            securityScope: nil
+        )
+    }
+
+    func cancelCollisionResolution(_ plan: DriveCollisionPlan) {
+        plan.releaseSecurityScopes()
+        if case .resolveCollisions(let active) = dialog, active.id == plan.id {
+            dialog = nil
+        }
+    }
+
+    func applyCollisionResolution(_ plan: DriveCollisionPlan, resolutions: [UUID: DriveCollisionResolution]) {
+        guard catalog.revision == plan.baseRevision else {
+            plan.releaseSecurityScopes()
+            dialog = nil
+            pendingReload = true
+            recordError(DriveError.conflict.localizedDescription, in: .workspace)
+            Task { await refreshIfNeeded() }
+            return
+        }
+        let activeScope = plan.takeSecurityScope()
+        dialog = nil
+        let expectedRevision = plan.baseRevision
+
+        switch plan.operation {
+        case .move(let ids, let destination):
+            let mapped = plan.catalogResolutions(from: resolutions)
+            if let roots = try? catalog.roots(of: ids),
+               roots.allSatisfy({ $0.parent == destination || mapped[$0.id] == .skip }) {
+                return
+            }
+            update("Moving files", affectedIDs: ids, undoActionName: "Move") { catalog in
+                guard catalog.revision == expectedRevision else { throw DriveError.conflict }
+                _ = try catalog.move(ids, into: destination, resolutions: mapped)
+                return []
+            }
+
+        case .paste(let ids, let destination):
+            let mapped = plan.catalogResolutions(from: resolutions)
+            if let roots = try? catalog.roots(of: ids),
+               roots.allSatisfy({ mapped[$0.id] == .skip }) {
+                return
+            }
+            update("Pasting", affectedIDs: ids, undoActionName: "Paste", reveal: .added) { catalog in
+                guard catalog.revision == expectedRevision else { throw DriveError.conflict }
+                return try catalog.pasteCopies(of: ids, into: destination, resolutions: mapped)
+            }
+
+        case .restore(let ids):
+            let mapped = plan.catalogResolutions(from: resolutions)
+            if let roots = try? catalog.roots(of: ids),
+               roots.allSatisfy({ mapped[$0.id] == .skip }) {
+                return
+            }
+            update("Restoring", affectedIDs: ids, undoActionName: "Restore", reveal: .restored) { catalog in
+                guard catalog.revision == expectedRevision else { throw DriveError.conflict }
+                return try catalog.restore(ids, resolutions: mapped)
+            }
+
+        case .importFiles(let urls, let destination, let starImported, _):
+            let mapped = plan.importResolutions(from: resolutions)
+            if urls.indices.allSatisfy({ mapped[$0] == .skip }) {
+                activeScope?.release()
+                return
+            }
+            performImportFiles(
+                urls,
+                replacing: nil,
+                intoFolder: destination,
+                starImported: starImported,
+                resolutions: mapped,
+                expectedRevision: expectedRevision,
+                securityScope: activeScope
+            )
+        }
+    }
+
+    private func performImportFiles(
+        _ urls: [URL],
+        replacing id: UUID?,
+        intoFolder folder: UUID?,
+        starImported: Bool,
+        resolutions: [Int: DriveCollisionResolution],
+        expectedRevision: Int?,
+        securityScope: DriveScopedURLAccess?
+    ) {
         let snapshot = catalog, target = storage
         let pending = id == nil ? (ResultKind.added, interaction) : nil
         let label = id != nil ? "Uploading new version" : (account == nil ? "Importing files" : "Uploading files")
         runTransfer(label) { trackJob in
-            var result = try await self.queue.driveOperation(label, accounts: self.accounts, onStart: trackJob) { report in
-                try await DriveFiles.importItems(urls, into: folder, catalog: snapshot, storage: target, replacing: id, progress: report)
+            defer { securityScope?.release() }
+            if let expectedRevision, snapshot.revision != expectedRevision {
+                self.pendingReload = true
+                throw DriveError.conflict
             }
-            if starImported && !result.selection.isEmpty {
-                var starredCatalog = result.catalog
-                try starredCatalog.star(result.selection, value: true)
-                let saved = try await target.save(starredCatalog, replacing: result.catalog)
-                result = DriveChange(saved, result.selection)
+            do {
+                var result = try await self.queue.driveOperation(label, accounts: self.accounts, onStart: trackJob) { report in
+                    try await DriveFiles.importItems(
+                        urls,
+                        into: folder,
+                        catalog: snapshot,
+                        storage: target,
+                        replacing: id,
+                        resolutions: resolutions,
+                        progress: report
+                    )
+                }
+                if starImported && !result.selection.isEmpty {
+                    var starredCatalog = result.catalog
+                    try starredCatalog.star(result.selection, value: true)
+                    let saved = try await target.save(starredCatalog, replacing: result.catalog)
+                    result = DriveChange(saved, result.selection)
+                }
+                let builtIndex = await Self.buildIndex(for: result.catalog)
+                self.expectedUndoRevision = nil
+                self.apply(result, index: builtIndex, reveal: pending)
+                guard self.hiddenResult == nil else { return }
+                if id != nil {
+                    self.notice = "Version saved"
+                } else if !result.selection.isEmpty {
+                    self.notice = "Added \(result.selection.count) \(result.selection.count == 1 ? "item" : "items")"
+                }
+            } catch DriveError.conflict {
+                self.pendingReload = true
+                throw DriveError.conflict
             }
-            let builtIndex = await Self.buildIndex(for: result.catalog)
-            self.expectedUndoRevision = nil
-            self.apply(result, index: builtIndex, reveal: pending)
-            guard self.hiddenResult == nil else { return }
-            self.notice = id == nil ? "Added \(result.selection.count) \(result.selection.count == 1 ? "item" : "items")" : "Version saved"
         }
     }
 
