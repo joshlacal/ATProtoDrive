@@ -187,7 +187,7 @@ struct DriveV3ContentsTests {
         }
         let clock = ClockBox(start)
         let ttlFile = folder.appending(path: "ttl.json")
-        let blob = Blob(type: "blob", ref: nil, mimeType: "application/octet-stream", size: 16)
+        let blob = try await host.upload(Data(repeating: 0xA5, count: 16))
         let keyA = Data(repeating: 0x11, count: 32)
         let keyB = Data(repeating: 0x22, count: 32)
 
@@ -198,7 +198,11 @@ struct DriveV3ContentsTests {
         )
         #expect(await journal.uploads(for: versionA, keys: keys).count == 1)
 
-        // Advance past TTL: reloaded journal prunes on init.
+        // Prove a fresh reader can recover the entry before testing expiry.
+        let fresh = try DriveV3Journal(file: ttlFile, ttl: 60, now: { clock.now() })
+        #expect(await fresh.uploads(for: versionA, keys: keys).first?.blob == blob)
+
+        // A reloaded journal prunes on first access.
         clock.advance(by: 61)
         let reloaded = try DriveV3Journal(file: ttlFile, ttl: 60, now: { clock.now() })
         #expect(await reloaded.uploads(for: versionA, keys: keys).isEmpty)
@@ -614,7 +618,7 @@ struct DriveV3ContentsTests {
         let version = UUID()
         let partKey = Data(repeating: 0x5A, count: 32)
         let sealedKey = try keys.sealJournal(partKey, version: version)
-        let blob = Blob(type: "blob", ref: nil, mimeType: "application/octet-stream", size: 64)
+        let blob = try await host.upload(Data(repeating: 0xA5, count: 64))
         struct LegacyEntry: Encodable {
             let schema: Int
             let version: UUID
@@ -644,11 +648,15 @@ struct DriveV3ContentsTests {
         #expect(await journal.compactionCountForTesting == 1)
         #expect(loaded.count == 1)
         #expect(loaded.first?.key == partKey)
+        #expect(loaded.first?.blob == blob)
 
         let compacted = try Data(contentsOf: legacyFile)
         #expect(compacted.first != UInt8(ascii: "["))
         #expect(compacted.last == 0x0A)
-        #expect(try await DriveV3Journal(file: legacyFile).uploads(for: version, keys: keys).count == 1)
+        let reopened = try await DriveV3Journal(file: legacyFile).uploads(for: version, keys: keys)
+        #expect(reopened.count == 1)
+        #expect(reopened.first?.key == partKey)
+        #expect(reopened.first?.blob == blob)
     }
 
     @Test func journalCachesUnwrappedKeysAcrossPrepareRetriesAndClearsOnCacheReset() async throws {
