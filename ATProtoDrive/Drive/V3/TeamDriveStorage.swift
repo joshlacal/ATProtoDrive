@@ -116,9 +116,15 @@ actor TeamDriveStorage: DriveCloudStorage {
         replica: DriveReplica? = nil,
         journal: DriveV3Journal? = nil,
         known: DriveV3StateFile? = nil,
-        lockRegistry: SpaceVaultLockRegistry = .shared
+        lockRegistry: SpaceVaultLockRegistry = .shared,
+        policyCacheTTL: Duration = DriveV3GroupHost.defaultPolicyCacheTTL
     ) throws {
-        let host = try DriveV3GroupHost(calls: calls, groupDID: groupDID, space: space)
+        let host = try DriveV3GroupHost(
+            calls: calls,
+            groupDID: groupDID,
+            space: space,
+            policyCacheTTL: policyCacheTTL
+        )
         let uri = space.uriString()
         let store = DriveV3Store(
             space: uri,
@@ -156,8 +162,18 @@ actor TeamDriveStorage: DriveCloudStorage {
 
     // MARK: - Policy & Vault Lifecycle
 
-    func checkPolicy() async throws {
-        try await store.host.checkPolicy()
+    func checkPolicy(forceRefresh: Bool = false) async throws {
+        if let groupHost = store.host as? DriveV3GroupHost {
+            try await groupHost.checkPolicy(forceRefresh: forceRefresh)
+        } else {
+            try await store.host.checkPolicy()
+        }
+    }
+
+    func invalidatePolicyCache() async {
+        if let groupHost = store.host as? DriveV3GroupHost {
+            await groupHost.invalidatePolicyCache()
+        }
     }
 
     func isEncrypted() async throws -> Bool {
@@ -169,9 +185,9 @@ actor TeamDriveStorage: DriveCloudStorage {
     }
 
     /// Initializes the Labyrinth vault and empty sequence-1 head for a newly created Team Shared Drive Space.
+    /// Policy verification is enforced inside `DriveV3Store.create(recoveryCode:)`.
     func initializeVault(recoveryCode: String) async throws -> DriveCatalog {
-        try await store.host.checkPolicy()
-        return try await v3Storage.create(recoveryCode: recoveryCode)
+        try await v3Storage.create(recoveryCode: recoveryCode)
     }
 
     func unlock(with recoveryCode: String) async throws {
@@ -224,7 +240,6 @@ actor TeamDriveStorage: DriveCloudStorage {
         progress: @escaping DriveProgress
     ) async throws -> DriveCatalog {
         try Task.checkCancellation()
-        try await store.host.checkPolicy()
         return try await v3Storage.commit(catalog, replacing: before, from: source, progress: progress)
     }
 }

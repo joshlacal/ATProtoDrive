@@ -33,7 +33,7 @@ enum DriveArchive {
         case encrypting = "Encrypting backup"
         case verifying = "Verifying encrypted backup"
         case uploading = "Uploading and checking encrypted files"
-        case restoring = "Restoring to this Mac"
+        case restoring = "Restoring backup"
         case extracting = "Saving current files to Finder"
     }
 
@@ -64,6 +64,36 @@ enum DriveArchive {
         fileprivate let identity: Data
     }
 
+    struct BlockFrameLocation: Equatable, Sendable {
+        let offset: UInt64
+        let frameIndex: UInt64
+        let size: Int
+    }
+
+    /// Scoped, in-memory preview handle retaining the derived archive key and verified
+    /// block frame locations from an inspection pass. Never serialize, log, or persist;
+    /// releasing the reference zeroizes the underlying Rust session key.
+    final class PreviewSession: Sendable {
+        let summary: Summary
+        fileprivate let session: LabyrinthFrames.Session
+        let blockLocations: [String: BlockFrameLocation]
+
+        fileprivate init(
+            summary: Summary,
+            session: LabyrinthFrames.Session,
+            blockLocations: [String: BlockFrameLocation]
+        ) {
+            self.summary = summary
+            self.session = session
+            self.blockLocations = blockLocations
+        }
+    }
+
+    struct Inspection: Sendable {
+        let summary: Summary
+        let previewSession: PreviewSession?
+    }
+
     private enum Contents {
         case drive(DriveCatalog)
         case repository(BackupManifest, Data, VerifiedCARSnapshot)
@@ -91,6 +121,22 @@ enum DriveArchive {
         expected: Data? = nil
     ) throws -> OpenedArchive {
         var reader = try LabyrinthFrames.Reader(file: file, code: code)
+        return try readIndex(with: &reader, expected: expected)
+    }
+
+    private static func openAndReadIndex(
+        _ file: FileHandle,
+        session: LabyrinthFrames.Session,
+        expected: Data
+    ) throws -> OpenedArchive {
+        var reader = try LabyrinthFrames.Reader(file: file, session: session)
+        return try readIndex(with: &reader, expected: expected)
+    }
+
+    private static func readIndex(
+        with reader: inout LabyrinthFrames.Reader,
+        expected: Data?
+    ) throws -> OpenedArchive {
         let header = try reader.read(.descriptor)
         guard let info = try? JSONDecoder().decode(Descriptor.self, from: header),
               (1...DriveFormat.maximumIndexBytes).contains(info.indexLength) else { throw DriveError.invalidArchive }
@@ -202,9 +248,27 @@ enum DriveArchive {
         return try catalog.projection(of: ids, currentOnly: false)
     }
 
+    private struct StagedBlockReader: DriveReadable {
+        let directory: URL
+
+        func get(_ block: DriveBlock) async throws -> Data {
+            guard DriveFormat.isDigest(block.key) else { throw DriveError.invalidBlock }
+            return try DiskDriveStorage.readBounded(
+                directory.appendingPathComponent(block.key),
+                maximum: DriveFormat.blockSize
+            )
+        }
+    }
+
     static func export(_ source: Source, code: String, to directory: URL, name: Name = Name(),
                        phase: PhaseHandler = { _ in },
                        progress: DriveProgress = { _, _ in }) async throws -> URL {
+        try await exportVerified(source, code: code, to: directory, name: name, phase: phase, progress: progress).url
+    }
+
+    static func exportVerified(_ source: Source, code: String, to directory: URL, name: Name = Name(),
+                               phase: PhaseHandler = { _ in },
+                               progress: DriveProgress = { _, _ in }) async throws -> (url: URL, summary: Summary) {
         let access = directory.startAccessingSecurityScopedResource()
         defer { if access { directory.stopAccessingSecurityScopedResource() } }
         let scoped: [URL]
@@ -269,23 +333,40 @@ enum DriveArchive {
         try writer.finish()
         // Read back the completed ciphertext, including the terminator, before publishing.
         await phase(.verifying)
-        _ = try await inspect(stage, code: code, service: service, progress: progress)
+        let summary = try await inspect(stage, code: code, service: service, progress: progress)
         try Task.checkCancellation()
         try manager.moveItem(at: stage, to: destination)
-        return destination
+        return (url: destination, summary: summary)
     }
 
     static func inspect(_ url: URL, code: String, service: BackupService = BackupService(),
                         progress: DriveProgress = { _, _ in }) async throws -> Summary {
-        let (contents, identity) = try await read(url, code: code, service: service, progress: progress)
-        return contents.summary(identity: identity)
+        try await inspectWithSession(url, code: code, service: service, progress: progress).summary
     }
 
-    /// Always restore into the local library. A cloud upload is a separate explicit action.
-    static func restore(_ url: URL, code: String, to disk: DiskDriveStorage,
+    static func inspectWithSession(_ url: URL, code: String, service: BackupService = BackupService(),
+                                   progress: DriveProgress = { _, _ in }) async throws -> Inspection {
+        let result = try await read(url, code: code, service: service, progress: progress)
+        let summary = result.contents.summary(identity: result.identity)
+        let previewSession: PreviewSession?
+        if summary.kind == .drive {
+            previewSession = PreviewSession(
+                summary: summary,
+                session: result.session,
+                blockLocations: result.blockLocations
+            )
+        } else {
+            previewSession = nil
+        }
+        return Inspection(summary: summary, previewSession: previewSession)
+    }
+
+    /// Restores a verified `.atdlock` archive into any `DriveStorage` target (Local Drive,
+    /// personal My Drive, or Team Shared Drive) or restores a repository snapshot into `repositories`.
+    static func restore(_ url: URL, code: String, to target: any DriveStorage,
                         repositories: URL, service: BackupService = BackupService(), verified: Summary? = nil,
                         selection: Set<UUID>? = nil, phase: PhaseHandler = { _ in },
-                        progress: DriveProgress = { _, _ in }) async throws -> Result {
+                        progress: @escaping DriveProgress = { _, _ in }) async throws -> Result {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         await phase(.verifying)
@@ -295,14 +376,15 @@ enum DriveArchive {
         switch opened.kind {
         case .drive:
             let recovered = try DriveCatalog.decode(opened.index)
-            var current = try await disk.load()
+            let current = try await target.load()
+            var draft = current
             let subset = try selection.map { try recovered.recoverySelection($0) } ?? recovered
-            let added = try current.append(subset, into: nil)
+            let added = try draft.append(subset, into: nil)
             let keys = Set(try subset.blocks().keys)
-            _ = try current.encoded()
+            _ = try draft.encoded()
 
             // Stage verified blocks in a private 0o700 directory during the single streaming pass;
-            // no plaintext reaches local storage until every frame and the terminator authenticate.
+            // no plaintext reaches local or cloud storage until every frame and the terminator authenticate.
             let stage = try scratchDirectory()
             defer { try? FileManager.default.removeItem(at: stage) }
             let blocks = try recovered.blocks().values.sorted { $0.key < $1.key }
@@ -323,16 +405,8 @@ enum DriveArchive {
             try Task.checkCancellation()
 
             await phase(.restoring)
-            for key in keys.sorted() {
-                try Task.checkCancellation()
-                let data = try DiskDriveStorage.readBounded(
-                    stage.appendingPathComponent(key),
-                    maximum: DriveFormat.blockSize
-                )
-                try await disk.put(data, key: key)
-            }
-            let restored = try current.nextRevision()
-            try await disk.commit(restored, replacing: current.revision, waitForLock: nil)
+            let stagedReader = StagedBlockReader(directory: stage)
+            let restored = try await target.save(draft, replacing: current, from: stagedReader, progress: progress)
             return .drive(DriveChange(restored, added))
         case .repository:
             guard selection == nil,
@@ -360,7 +434,9 @@ enum DriveArchive {
     /// pass. Blocks are staged in a private 0o700 directory and published atomically only
     /// after every frame, content hash, and the end marker authenticate.
     static func extract(_ url: URL, code: String, verified: Summary, selection: Set<UUID>? = nil,
-                        to directory: URL, phase: PhaseHandler = { _ in },
+                        to directory: URL,
+                        applyQuarantine: DriveQuarantine.Applier = DriveQuarantine.applyAttribute(to:),
+                        phase: PhaseHandler = { _ in },
                         progress: DriveProgress = { _, _ in }) async throws -> URL {
         guard verified.kind == .drive else { throw DriveError.invalidArchive }
         let scoped = url.startAccessingSecurityScopedResource()
@@ -456,6 +532,8 @@ enum DriveArchive {
             try Task.checkCancellation()
             guard let outputURL = paths[item.id] else { throw DriveError.invalidLocation }
             try manager.setAttributes([.modificationDate: item.current?.date ?? item.modified], ofItemAtPath: outputURL.path)
+            // Bundles such as .app are folders, so tag those as well as files.
+            try DriveQuarantine.applyIfRequired(for: .archive, to: outputURL, applier: applyQuarantine)
         }
         let rootItems = current.items.values.filter { $0.parent == nil }
         let name = rootItems.count == 1 ? rootItems[0].name : "Drive files"
@@ -467,21 +545,39 @@ enum DriveArchive {
     }
 
     /// Decrypts a single verified archive file's current version into a private `0o700`
-    /// scratch directory for Quick Look preview in one streaming pass. The caller owns cleanup of `directory`.
+    /// scratch directory for Quick Look preview. When `previewSession` is provided, seeks
+    /// directly to the target file's `.content` frames without re-deriving keys or reading
+    /// unrelated blocks. Enforces the passive-format allowlist and fail-closed
+    /// `com.apple.quarantine` tagging on both paths. The caller owns cleanup of `directory`.
     static func extractPreviewFile(_ url: URL, code: String, verified: Summary, itemID: UUID,
+                                   previewSession: PreviewSession? = nil,
+                                   applyQuarantine: DriveQuarantine.Applier = DriveQuarantine.applyAttribute(to:),
                                    progress: DriveProgress = { _, _ in }) async throws -> (directory: URL, file: URL) {
         guard verified.kind == .drive else { throw DriveError.invalidArchive }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let file = try DiskDriveStorage.openRegularFile(url)
         defer { try? file.close() }
-        var opened = try openAndReadIndex(file, code: code, expected: verified.identity)
+        var opened: OpenedArchive
+        if let previewSession {
+            guard previewSession.summary.identity == verified.identity else {
+                throw DriveError.fileChanged
+            }
+            opened = try openAndReadIndex(file, session: previewSession.session, expected: verified.identity)
+        } else {
+            opened = try openAndReadIndex(file, code: code, expected: verified.identity)
+        }
         guard opened.kind == .drive else { throw DriveError.invalidArchive }
         let catalog = try DriveCatalog.decode(opened.index)
         guard let item = catalog.items[itemID], !item.isFolder, let version = item.current else {
             throw DriveError.missing
         }
         guard version.size <= DriveFormat.maximumQuickLookBytes else { throw DriveError.previewTooLarge }
+        try DrivePreviewTrustPolicy.validatePreview(
+            fileName: item.name,
+            contentType: item.contentType,
+            origin: .archive
+        )
         try version.validate()
         let blockKeys = version.blocks ?? []
         try version.validate(list: blockKeys)
@@ -498,26 +594,67 @@ enum DriveArchive {
             var fdOpen = true
             defer { if fdOpen { close(fd) } }
 
-            let allBlocks = try catalog.blocks().values.sorted { $0.key < $1.key }
-            let total = allBlocks.reduce(Int64(0)) { $0 + Int64($1.size) }
-            var done: Int64 = 0
-            progress(0, total)
-            for block in allBlocks {
-                try Task.checkCancellation()
-                let data = try opened.reader.read(.content, expected: block.size)
-                guard DriveFormat.digest(data) == block.key else { throw DriveError.invalidBlock }
-                if let offsets = offsetsByKey[block.key] {
-                    for offset in offsets {
-                        try pwriteAll(data, to: fd, at: offset)
+            if let previewSession {
+                var targetBlocks: [(key: String, location: BlockFrameLocation)] = []
+                targetBlocks.reserveCapacity(offsetsByKey.count)
+                for key in offsetsByKey.keys {
+                    guard let location = previewSession.blockLocations[key] else {
+                        throw DriveError.invalidArchive
                     }
+                    targetBlocks.append((key: key, location: location))
                 }
-                done += Int64(data.count)
-                progress(done, total)
+                targetBlocks.sort { $0.location.offset < $1.location.offset }
+
+                let total = targetBlocks.reduce(Int64(0)) { $0 + Int64($1.location.size) }
+                var done: Int64 = 0
+                progress(0, total)
+                for target in targetBlocks {
+                    try Task.checkCancellation()
+                    let data = try opened.reader.readFrame(
+                        atOffset: target.location.offset,
+                        index: target.location.frameIndex,
+                        kind: .content,
+                        expected: target.location.size
+                    )
+                    guard DriveFormat.digest(data) == target.key else { throw DriveError.invalidBlock }
+                    if let offsets = offsetsByKey[target.key] {
+                        for offset in offsets {
+                            try pwriteAll(data, to: fd, at: offset)
+                        }
+                    }
+                    done += Int64(data.count)
+                    progress(done, total)
+                }
+            } else {
+                let allBlocks = try catalog.blocks().values.sorted { $0.key < $1.key }
+                let total = allBlocks.reduce(Int64(0)) { $0 + Int64($1.size) }
+                var done: Int64 = 0
+                progress(0, total)
+                for block in allBlocks {
+                    try Task.checkCancellation()
+                    let data = try opened.reader.read(.content, expected: block.size)
+                    guard DriveFormat.digest(data) == block.key else { throw DriveError.invalidBlock }
+                    if let offsets = offsetsByKey[block.key] {
+                        for offset in offsets {
+                            try pwriteAll(data, to: fd, at: offset)
+                        }
+                    }
+                    done += Int64(data.count)
+                    progress(done, total)
+                }
+                try opened.reader.finish()
             }
-            try opened.reader.finish()
+
             close(fd)
             fdOpen = false
             try? FileManager.default.setAttributes([.modificationDate: version.date], ofItemAtPath: outputURL.path)
+            try DrivePreviewTrustPolicy.validatePreview(
+                fileName: item.name,
+                contentType: item.contentType,
+                origin: .archive,
+                fileURL: outputURL
+            )
+            try DriveQuarantine.applyIfRequired(for: .archive, to: outputURL, applier: applyQuarantine)
             return (directory: directory, file: outputURL)
         } catch {
             try? FileManager.default.removeItem(at: directory)
@@ -525,9 +662,16 @@ enum DriveArchive {
         }
     }
 
+    private struct ReadResult {
+        let contents: Contents
+        let identity: Data
+        let session: LabyrinthFrames.Session
+        let blockLocations: [String: BlockFrameLocation]
+    }
+
     private static func read(_ url: URL, code: String, service: BackupService,
                              expected: Data? = nil,
-                             progress: DriveProgress = { _, _ in }) async throws -> (Contents, Data) {
+                             progress: DriveProgress = { _, _ in }) async throws -> ReadResult {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let file = try DiskDriveStorage.openRegularFile(url)
@@ -539,16 +683,30 @@ enum DriveArchive {
             let blocks = try catalog.blocks().values.sorted { $0.key < $1.key }
             let total = blocks.reduce(Int64(0)) { $0 + Int64($1.size) }
             var done: Int64 = 0
+            var blockLocations: [String: BlockFrameLocation] = [:]
+            blockLocations.reserveCapacity(blocks.count)
             progress(0, total)
             for block in blocks {
                 let key = block.key
+                let frameOffset = opened.reader.offset
+                let frameIndex = opened.reader.index
                 let data = try opened.reader.read(.content, expected: block.size)
                 guard DriveFormat.digest(data) == key else { throw DriveError.invalidBlock }
+                blockLocations[key] = BlockFrameLocation(
+                    offset: frameOffset,
+                    frameIndex: frameIndex,
+                    size: block.size
+                )
                 done += Int64(data.count)
                 progress(done, total)
             }
             try opened.reader.finish()
-            return (.drive(catalog), opened.identity)
+            return ReadResult(
+                contents: .drive(catalog),
+                identity: opened.identity,
+                session: opened.reader.session,
+                blockLocations: blockLocations
+            )
         case .repository:
             guard let manifest = try? BackupCoding.makeDecoder().decode(BackupManifest.self, from: opened.index),
                   manifest.carByteCount > 0, manifest.carByteCount <= BackupService.defaultMaximumPublicCARBytes else {
@@ -559,7 +717,12 @@ enum DriveArchive {
             try opened.reader.finish()
             let snapshot = try verifyRepository(manifest, payload: bytes, service: service)
             progress(manifest.carByteCount, manifest.carByteCount)
-            return (.repository(manifest, bytes, snapshot), opened.identity)
+            return ReadResult(
+                contents: .repository(manifest, bytes, snapshot),
+                identity: opened.identity,
+                session: opened.reader.session,
+                blockLocations: [:]
+            )
         }
     }
 
