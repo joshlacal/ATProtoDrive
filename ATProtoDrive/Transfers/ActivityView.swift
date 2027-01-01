@@ -495,8 +495,13 @@ public struct ActivityView: View {
     }
 
     private func toolbarBar(queue: TransferQueue, results: ActivityResults) -> some View {
-        let nonActiveCount = queue.finishedCount
-        let hasOtherFinished = nonActiveCount > queue.completedCount
+        let scope = selectedAccountScope
+        let scopeName = accountScopeDisplayName(scope)
+        let isScoped = scope != .allAccounts
+        let completedCount = queue.completedCount(matching: scope.matches)
+        let retryableCount = queue.retryableCount(matching: scope.matches)
+        let nonActiveCount = queue.finishedCount(matching: scope.matches)
+        let hasOtherFinished = nonActiveCount > completedCount
 
         return HStack(spacing: 10) {
             ViewThatFits(in: .horizontal) {
@@ -528,32 +533,34 @@ public struct ActivityView: View {
             .help("Sort transfers (\(sortOrder.rawValue))")
             .accessibilityLabel("Sort transfers")
 
-            if queue.completedCount > 0 {
+            if completedCount > 0 {
                 Button("Clear Completed") {
-                    let count = queue.completedCount
-                    queue.clearCompleted()
-                    showTransientNotice("Cleared \(count) completed \(count == 1 ? "transfer" : "transfers")")
+                    clearCompletedTransfers(in: queue, scope: scope)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .fixedSize()
-                .help("Remove completed transfers from history. Files stay on disk.")
+                .help(
+                    isScoped
+                        ? "Remove completed transfers for \(scopeName) from history. Files stay on disk."
+                        : "Remove completed transfers from history. Files stay on disk."
+                )
             }
 
-            if queue.retryableCount > 0 || hasOtherFinished {
+            if retryableCount > 0 || hasOtherFinished {
                 Menu {
-                    if queue.retryableCount > 0 {
-                        Button("Retry All (\(queue.retryableCount))", systemImage: "arrow.clockwise") {
-                            queue.retryAllRetryable()
+                    if retryableCount > 0 {
+                        Button("Retry All (\(retryableCount))", systemImage: "arrow.clockwise") {
+                            queue.retryAllRetryable(matching: scope.matches)
                         }
                     }
-                    if queue.completedCount > 0 {
-                        Button("Clear Completed (\(queue.completedCount))", systemImage: "checkmark.circle") {
-                            queue.clearCompleted()
+                    if completedCount > 0 {
+                        Button("Clear Completed (\(completedCount))", systemImage: "checkmark.circle") {
+                            clearCompletedTransfers(in: queue, scope: scope)
                         }
                     }
                     if nonActiveCount > 0 {
-                        if queue.retryableCount > 0 || queue.completedCount > 0 {
+                        if retryableCount > 0 || completedCount > 0 {
                             Divider()
                         }
                         Button("Clear All Finished…", systemImage: "trash", role: .destructive) {
@@ -580,11 +587,44 @@ public struct ActivityView: View {
             guard !confirmingClear else { return }
             searching = true
         }
-        .confirmationDialog("Clear finished transfer history?", isPresented: $confirmingClear) {
-            Button("Clear All Finished", role: .destructive) { queue.clearFinished() }
+        .confirmationDialog(
+            isScoped ? "Clear finished transfers for \(scopeName)?" : "Clear finished transfer history?",
+            isPresented: $confirmingClear
+        ) {
+            Button(isScoped ? "Clear Finished for \(scopeName)" : "Clear All Finished", role: .destructive) {
+                clearFinishedTransfers(in: queue, scope: scope)
+            }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This removes all finished transfers, including failed, interrupted, and cancelled ones. You’ll lose their retry options. Files stay on disk.")
+            Text(
+                isScoped
+                    ? "This removes finished transfers for \(scopeName), including failed, interrupted, and cancelled ones. You’ll lose their retry options. Transfers outside \(scopeName) remain untouched, and files stay on disk."
+                    : "This removes all finished transfers, including failed, interrupted, and cancelled ones. You’ll lose their retry options. Files stay on disk."
+            )
+        }
+    }
+
+    private func clearCompletedTransfers(in queue: TransferQueue, scope: ActivityAccountScope) {
+        let count = queue.completedCount(matching: scope.matches)
+        guard count > 0 else { return }
+        queue.clearCompleted(matching: scope.matches)
+        let noun = count == 1 ? "transfer" : "transfers"
+        if scope == .allAccounts {
+            showTransientNotice("Cleared \(count) completed \(noun)")
+        } else {
+            showTransientNotice("Cleared \(count) completed \(noun) in \(accountScopeDisplayName(scope))")
+        }
+    }
+
+    private func clearFinishedTransfers(in queue: TransferQueue, scope: ActivityAccountScope) {
+        let count = queue.finishedCount(matching: scope.matches)
+        guard count > 0 else { return }
+        queue.clearFinished(matching: scope.matches)
+        let noun = count == 1 ? "transfer" : "transfers"
+        if scope == .allAccounts {
+            showTransientNotice("Cleared \(count) finished \(noun)")
+        } else {
+            showTransientNotice("Cleared \(count) finished \(noun) in \(accountScopeDisplayName(scope))")
         }
     }
 
@@ -706,13 +746,14 @@ public struct ActivityView: View {
     }
 
     private func statusBar(queue: TransferQueue, results: ActivityResults) -> some View {
-        let rate = queue.aggregateBytesPerSecond
+        let scope = selectedAccountScope
+        let rate = queue.aggregateBytesPerSecond(matching: scope.matches)
         let rateLabel = rate > 0
             ? TransferTelemetry(bytesPerSecond: rate).formattedThroughput
             : nil
-        let scopedTotal = selectedAccountScope == .allAccounts
+        let scopedTotal = scope == .allAccounts
             ? queue.jobs.count
-            : queue.jobs.filter { selectedAccountScope.matches($0) }.count
+            : queue.jobs.filter { scope.matches($0) }.count
 
         return HStack(spacing: 10) {
             HStack(spacing: 6) {
@@ -820,8 +861,7 @@ public struct ActivityView: View {
     }
 
     private func copyToPasteboard(_ value: String, notice: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
+        PasteboardHelper.copyString(value)
         showTransientNotice(notice)
     }
 

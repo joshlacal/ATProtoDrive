@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 import Observation
 import SwiftUI
@@ -122,6 +121,7 @@ struct DriveSidebarDropTarget {
 @MainActor
 @Observable
 public final class BrowserSession {
+    public let windowID = UUID()
     public var selectedSource: BrowserSource?
     public var path: BrowserPath?
     public var recoverySection: BrowserRecoverySection
@@ -131,10 +131,81 @@ public final class BrowserSession {
     public private(set) var selectedReferences: [String: ResourceReference]
     public var inspectedSpaceRecord: SpaceRecordInspection?
     public var pendingStudioRecord: RecordLocator?
-    @ObservationIgnored public private(set) weak var activeStudioSession: RecordStudioSession?
-    @ObservationIgnored private var onCloseActiveStudio: (@MainActor () -> Void)?
-    @ObservationIgnored private var onSaveActiveStudio: (@MainActor () async -> Bool)?
-    private var activeStudioRegistrationToken = 0
+
+    @MainActor
+    public struct DirtyEditorDescriptor {
+        public enum Kind: Equatable, Sendable {
+            case driveDocument
+            case recordDocument
+        }
+
+        public let kind: Kind
+        public let displayName: String
+        public let canSave: Bool
+        public let save: @MainActor () async -> Bool
+        public let discard: @MainActor () -> Void
+    }
+
+    @MainActor
+    private struct RecordStudioHandle {
+        weak var studio: RecordStudioSession?
+        let onClose: @MainActor () -> Void
+    }
+
+    @MainActor
+    private struct DriveEditorHandle {
+        let ownerID: UUID
+        weak var browser: DriveBrowser?
+    }
+
+    private var recordStudioHandle: RecordStudioHandle?
+    private var driveEditorHandle: DriveEditorHandle?
+
+    public var activeStudioSession: RecordStudioSession? {
+        recordStudioHandle?.studio
+    }
+
+    /// Unified observable dirty-editor state across both `DriveDocumentStudio` and
+    /// `RecordDocumentStudio` for window-level lifecycle chrome and close/quit guards.
+    public var activeDirtyEditor: DirtyEditorDescriptor? {
+        if let browser = driveEditorHandle?.browser,
+           browser.stage?.isDirty == true,
+           let draft = browser.stage?.draft {
+            return DirtyEditorDescriptor(
+                kind: .driveDocument,
+                displayName: draft.filename,
+                canSave: draft.canSave && !browser.readOnly && !browser.hasModalOperation && !browser.isSavingDocument,
+                save: { [weak browser] in
+                    guard let browser else { return false }
+                    return await browser.saveActiveDocumentDraft()
+                },
+                discard: { [weak browser] in
+                    browser?.discardActiveDocumentDraft()
+                }
+            )
+        }
+        if let studio = recordStudioHandle?.studio, studio.isDirty {
+            return DirtyEditorDescriptor(
+                kind: .recordDocument,
+                displayName: studio.displayTitle,
+                canSave: studio.canSave && studio.saveHandler != nil,
+                save: { [weak studio] in
+                    guard let studio, let saveHandler = studio.saveHandler else { return false }
+                    return await saveHandler()
+                },
+                discard: { [weak self, weak studio] in
+                    studio?.revertDraft()
+                    self?.closeActiveStudio()
+                }
+            )
+        }
+        return nil
+    }
+
+    public var hasUnsavedChanges: Bool {
+        activeDirtyEditor != nil
+    }
+
     public var history: [BrowserPath]
     public private(set) var historyIndex: Int?
     public var openedPublicRepositories: [OpenedRepositorySummary]
@@ -154,58 +225,6 @@ public final class BrowserSession {
     struct NavigationGuard {
         let ownerID: UUID
         let shouldAllow: @MainActor (NavigationTransition) -> Bool
-    }
-
-    public enum UnsavedEditsCloseReason: Equatable, Sendable {
-        case closeWindow
-        case terminateApplication
-    }
-
-    public enum UnsavedEditsPromptChoice: Equatable, Sendable {
-        case save
-        case discard
-        case cancel
-    }
-
-    public enum UnsavedEditsDecisionOutcome: Equatable, Sendable {
-        case proceed
-        case cancelled
-    }
-
-    public struct UnsavedStudioDraftDescriptor: Equatable, Sendable {
-        public let title: String
-        public let isNewDocument: Bool
-        public let canSave: Bool
-        public let isRecordStudio: Bool
-
-        public init(
-            title: String,
-            isNewDocument: Bool,
-            canSave: Bool,
-            isRecordStudio: Bool
-        ) {
-            self.title = title
-            self.isNewDocument = isNewDocument
-            self.canSave = canSave
-            self.isRecordStudio = isRecordStudio
-        }
-    }
-
-    public typealias UnsavedEditsPromptHandler = @MainActor (
-        UnsavedStudioDraftDescriptor,
-        UnsavedEditsCloseReason,
-        NSWindow?
-    ) async -> UnsavedEditsPromptChoice
-
-    @MainActor
-    struct DocumentStudioHook {
-        let ownerID: UUID
-        let isDirty: @MainActor () -> Bool
-        let canSave: @MainActor () -> Bool
-        let displayTitle: @MainActor () -> String
-        let isNewDocument: @MainActor () -> Bool
-        let save: @MainActor () async -> Bool
-        let discard: @MainActor () -> Void
     }
 
     struct DrivePendingAction: Equatable, Sendable {
@@ -234,7 +253,8 @@ public final class BrowserSession {
             case .global(let dest) where BrowserSource.global(dest).isLocalDrive:
                 return accountDID == nil && teamSpaceURI == nil && currentTeamURI == nil
             case .account(let did, .drive), .account(let did, .driveRecent),
-                 .account(let did, .driveStarred), .account(let did, .driveTrash):
+                 .account(let did, .driveStarred), .account(let did, .driveTrash),
+                 .account(let did, .syncAndVault):
                 return accountDID == did && teamSpaceURI == nil && currentTeamURI == nil
             case .account(let did, .teamDrives):
                 guard let teamSpaceURI else { return false }
@@ -251,7 +271,6 @@ public final class BrowserSession {
     var isOpenSpaceSheetPresented = false
     var activeDriveDropTarget: DriveSidebarDropTarget?
     var navigationGuard: NavigationGuard?
-    var documentStudioHook: DocumentStudioHook?
     var activeDriveLens: DriveWorkspaceLens?
     var requestedDriveLens: DriveWorkspaceLens?
     private(set) var requestedDriveLensToken = 0
@@ -259,10 +278,34 @@ public final class BrowserSession {
     private(set) var pendingDriveActionToken = 0
 
     func requestDriveLens(_ lens: DriveWorkspaceLens, for accountDID: String) {
-        if selectedSource?.accountDriveDID != accountDID {
-            goToLocation(.account(did: accountDID, destination: .drive))
+        if lens == .storage {
+            if selectedSource?.accountDriveDID != accountDID {
+                goToLocation(.account(did: accountDID, destination: .drive))
+            }
+            guard selectedSource?.accountDriveDID == accountDID else { return }
+            requestedDriveLens = lens
+            requestedDriveLensToken &+= 1
+            return
         }
-        guard selectedSource?.accountDriveDID == accountDID else { return }
+
+        let targetSource = BrowserSource.account(did: accountDID, destination: .syncAndVault)
+        var targetPath = BrowserPath(source: targetSource)
+        if lens == .vault {
+            targetPath.driveLens = DriveWorkspaceLens.vault.rawValue
+        }
+
+        if selectedSource?.accountDriveDID == accountDID {
+            navigate(to: targetPath)
+        } else {
+            goToLocation(targetSource)
+            guard selectedSource == targetSource else { return }
+            if lens == .vault {
+                path = targetPath
+                history = [targetPath]
+                historyIndex = 0
+            }
+        }
+        guard selectedSource == targetSource else { return }
         requestedDriveLens = lens
         requestedDriveLensToken &+= 1
     }
@@ -537,7 +580,7 @@ public final class BrowserSession {
         guard let currentPath = path else {
             return false
         }
-        if newPath.driveFolder != currentPath.driveFolder {
+        if newPath.driveFolder != currentPath.driveFolder || newPath.driveLens != currentPath.driveLens {
             return true
         }
         return effectiveDriveSection(for: newPath) != effectiveDriveSection(for: currentPath)
@@ -613,204 +656,31 @@ public final class BrowserSession {
         return migration.source
     }
 
+    func registerDriveBrowser(_ browser: DriveBrowser) {
+        driveEditorHandle = DriveEditorHandle(ownerID: browser.windowID, browser: browser)
+    }
+
+    func unregisterDriveBrowser(ownerID: UUID) {
+        guard driveEditorHandle?.ownerID == ownerID else { return }
+        driveEditorHandle = nil
+    }
+
     public func registerActiveStudio(
         _ studioSession: RecordStudioSession,
-        onSave: (@MainActor () async -> Bool)? = nil,
         onClose: @escaping @MainActor () -> Void
     ) {
-        activeStudioSession = studioSession
-        onSaveActiveStudio = onSave
-        onCloseActiveStudio = onClose
-        activeStudioRegistrationToken &+= 1
+        recordStudioHandle = RecordStudioHandle(studio: studioSession, onClose: onClose)
     }
 
     public func unregisterActiveStudio(_ studioSession: RecordStudioSession) {
-        guard activeStudioSession === studioSession else { return }
-        activeStudioSession = nil
-        onSaveActiveStudio = nil
-        onCloseActiveStudio = nil
-        activeStudioRegistrationToken &+= 1
+        guard recordStudioHandle?.studio === studioSession else { return }
+        recordStudioHandle = nil
     }
 
     public func closeActiveStudio() {
-        let close = onCloseActiveStudio
-        activeStudioSession = nil
-        onSaveActiveStudio = nil
-        onCloseActiveStudio = nil
-        activeStudioRegistrationToken &+= 1
+        let close = recordStudioHandle?.onClose
+        recordStudioHandle = nil
         close?()
-    }
-
-    /// Unified dirty-state signal across both Record Studio and Document Studio
-    /// for synchronizing `NSWindow.isDocumentEdited` and close/quit guards.
-    public var hasUnsavedStudioEdits: Bool {
-        _ = activeStudioRegistrationToken
-        if let studio = activeStudioSession, studio.isDirty {
-            return true
-        }
-        if let hook = documentStudioHook, hook.isDirty() {
-            return true
-        }
-        return false
-    }
-
-    /// Resolves any pending debounced Record Studio diff and returns a descriptor
-    /// for the currently dirty studio draft, or `nil` if the window is clean.
-    public func unsavedStudioDraftDescriptor() -> UnsavedStudioDraftDescriptor? {
-        _ = activeStudioRegistrationToken
-        if let studio = activeStudioSession {
-            studio.flushPendingDiffIfNeeded()
-            if studio.isDirty {
-                let hasSavePath = onSaveActiveStudio != nil || studio.saveHandler != nil
-                return UnsavedStudioDraftDescriptor(
-                    title: studio.displayTitle,
-                    isNewDocument: !studio.isEditing,
-                    canSave: studio.canSave && hasSavePath,
-                    isRecordStudio: true
-                )
-            }
-        }
-        if let hook = documentStudioHook, hook.isDirty() {
-            return UnsavedStudioDraftDescriptor(
-                title: hook.displayTitle(),
-                isNewDocument: hook.isNewDocument(),
-                canSave: hook.canSave(),
-                isRecordStudio: false
-            )
-        }
-        return nil
-    }
-
-    /// Coordinates an unsaved-changes Save / Cancel / Discard decision for window close
-    /// or application termination across both Record Studio and Document Studio.
-    public func requestUnsavedEditsDecision(
-        reason: UnsavedEditsCloseReason,
-        window: NSWindow? = nil,
-        prompt: UnsavedEditsPromptHandler? = nil,
-        onProceed: @escaping @MainActor () -> Void,
-        onCancel: @escaping @MainActor () -> Void = {}
-    ) {
-        Task { @MainActor in
-            let outcome = await requestUnsavedEditsDecision(
-                reason: reason,
-                window: window,
-                prompt: prompt
-            )
-            switch outcome {
-            case .proceed:
-                onProceed()
-            case .cancelled:
-                onCancel()
-            }
-        }
-    }
-
-    public func requestUnsavedEditsDecision(
-        reason: UnsavedEditsCloseReason,
-        window: NSWindow? = nil,
-        prompt: UnsavedEditsPromptHandler? = nil
-    ) async -> UnsavedEditsDecisionOutcome {
-        guard let descriptor = unsavedStudioDraftDescriptor() else {
-            return .proceed
-        }
-
-        let promptHandler = prompt ?? Self.presentUnsavedEditsAlert
-        let choice = await promptHandler(descriptor, reason, window)
-
-        switch choice {
-        case .cancel:
-            return .cancelled
-
-        case .discard:
-            if descriptor.isRecordStudio {
-                activeStudioSession?.revertDraft()
-                closeActiveStudio()
-            } else {
-                documentStudioHook?.discard()
-            }
-            return .proceed
-
-        case .save:
-            guard descriptor.canSave else {
-                return .cancelled
-            }
-            let saved: Bool
-            if descriptor.isRecordStudio {
-                if let handler = onSaveActiveStudio ?? activeStudioSession?.saveHandler {
-                    saved = await handler()
-                } else {
-                    saved = false
-                }
-            } else if let hook = documentStudioHook {
-                saved = await hook.save()
-            } else {
-                saved = false
-            }
-            guard saved, unsavedStudioDraftDescriptor() == nil else {
-                return .cancelled
-            }
-            return .proceed
-        }
-    }
-
-    private static func presentUnsavedEditsAlert(
-        _ descriptor: UnsavedStudioDraftDescriptor,
-        reason: UnsavedEditsCloseReason,
-        window: NSWindow?
-    ) async -> UnsavedEditsPromptChoice {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "Do you want to save the changes made to “\(descriptor.title)”?"
-        switch reason {
-        case .closeWindow:
-            alert.informativeText = descriptor.canSave
-                ? "Your changes will be lost if you close this window without saving."
-                : "This draft cannot be saved right now. Keep editing to fix any validation issues, or discard your unsaved changes."
-        case .terminateApplication:
-            alert.informativeText = descriptor.canSave
-                ? "Your changes will be lost if you quit ATProtoDrive without saving."
-                : "This draft cannot be saved right now. Cancel quitting to keep editing, or discard your unsaved changes."
-        }
-
-        if descriptor.canSave {
-            alert.addButton(withTitle: "Save")
-            alert.addButton(withTitle: "Cancel")
-            let discardButton = alert.addButton(withTitle: "Discard Changes")
-            discardButton.hasDestructiveAction = true
-        } else {
-            alert.addButton(withTitle: "Keep Editing")
-            let discardButton = alert.addButton(withTitle: "Discard Changes")
-            discardButton.hasDestructiveAction = true
-        }
-
-        let response: NSApplication.ModalResponse
-        if let window {
-            response = await withCheckedContinuation { continuation in
-                alert.beginSheetModal(for: window) { modalResponse in
-                    continuation.resume(returning: modalResponse)
-                }
-            }
-        } else {
-            response = alert.runModal()
-        }
-
-        if descriptor.canSave {
-            switch response {
-            case .alertFirstButtonReturn:
-                return .save
-            case .alertThirdButtonReturn:
-                return .discard
-            default:
-                return .cancel
-            }
-        } else {
-            switch response {
-            case .alertSecondButtonReturn:
-                return .discard
-            default:
-                return .cancel
-            }
-        }
     }
 
     /// Routes navigation out of an active inline RecordDocumentStudio through its
@@ -1069,9 +939,67 @@ public final class BrowserSession {
             }
         }
     }
+
+    /// Computes a deterministic fallback source after an account is removed:
+    /// prefer another connected account's Drive, else a remaining disconnected
+    /// account's Server & Account view, else On My Mac (`.global(.localDrive)`).
+    public static func fallbackSourceAfterAccountRemoval(
+        removedDID: String,
+        remainingAccountDIDs: [String],
+        remainingDisconnectedDIDs: [String]
+    ) -> BrowserSource {
+        if let nextConnected = remainingAccountDIDs.first(where: { $0 != removedDID }) {
+            return .account(did: nextConnected, destination: .drive)
+        }
+        if let nextDisconnected = remainingDisconnectedDIDs.first(where: { $0 != removedDID }) {
+            return .account(did: nextDisconnected, destination: .serverAndAccount)
+        }
+        return .global(.localDrive)
+    }
+
+    /// Reconciles `selectedSource` after an account removal so the detail pane
+    /// never remains stranded on a deleted DID or `nil`.
+    @discardableResult
+    public func reconcileSelectedSourceAfterAccountRemoval(
+        removedDID: String? = nil,
+        remainingAccountDIDs: [String],
+        remainingDisconnectedDIDs: [String]
+    ) -> Bool {
+        guard case .account(let selectedDID, _) = selectedSource else {
+            return false
+        }
+        let shouldFallback: Bool
+        if let removedDID {
+            shouldFallback = selectedDID == removedDID
+        } else {
+            shouldFallback = !remainingAccountDIDs.contains(selectedDID)
+                && !remainingDisconnectedDIDs.contains(selectedDID)
+        }
+        guard shouldFallback else {
+            return false
+        }
+        let fallback = Self.fallbackSourceAfterAccountRemoval(
+            removedDID: selectedDID,
+            remainingAccountDIDs: remainingAccountDIDs,
+            remainingDisconnectedDIDs: remainingDisconnectedDIDs
+        )
+        if activeStudioSession != nil {
+            closeActiveStudio()
+        }
+        selectSourceUnchecked(fallback)
+        return true
+    }
 }
 
 extension BrowserPath {
+    var resolvedSyncAndVaultLens: DriveWorkspaceLens? {
+        guard case .account(_, .syncAndVault) = source else { return nil }
+        if let raw = driveLens, let lens = DriveWorkspaceLens(rawValue: raw) {
+            return lens
+        }
+        return .offlineSync
+    }
+
     var driveRootAfterRemoval: BrowserPath {
         var root = self
         root.driveFolder = nil

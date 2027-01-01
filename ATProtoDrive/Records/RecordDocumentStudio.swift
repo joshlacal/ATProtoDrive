@@ -258,8 +258,7 @@ public struct RecordDocumentStudio: View {
                             .help(uri)
                         Button {
                             #if os(macOS)
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(uri, forType: .string)
+                            PasteboardHelper.copyString(uri)
                             flashCopied("uri")
                             #endif
                         } label: {
@@ -308,7 +307,7 @@ public struct RecordDocumentStudio: View {
                 }
 
                 Button("Revert") {
-                    session.revertDraft()
+                    session.requestRevert()
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -1081,8 +1080,7 @@ public struct RecordDocumentStudio: View {
 
                 Button {
                     #if os(macOS)
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(session.workingJSON, forType: .string)
+                    PasteboardHelper.copyString(session.workingJSON)
                     flashCopied("raw-json")
                     #endif
                 } label: {

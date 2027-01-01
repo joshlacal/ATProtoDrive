@@ -17,7 +17,6 @@ public struct MainWindowView: View {
     let recentRepositoryStore: RecentRepositoryStore
     @AppStorage(BrowserPreferences.showDeveloperToolsKey) private var showDeveloperTools = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(DriveAppCoordinator.self) private var appCoordinator: DriveAppCoordinator?
 
     public init(
         session: BrowserSession,
@@ -59,13 +58,6 @@ public struct MainWindowView: View {
             }
         }
         .focusedSceneValue(\.browserSession, session)
-        .background {
-            MainWindowLifecycleBridge(
-                session: session,
-                isDocumentEdited: session.hasUnsavedStudioEdits,
-                appCoordinator: appCoordinator
-            )
-        }
         .onChange(of: showDeveloperTools) { _, isEnabled in
             session.reconcileDeveloperToolsVisibility(showDeveloperTools: isEnabled)
         }
@@ -363,8 +355,7 @@ private struct InlineReferencedRecordInspector: View {
                 .scrollIndicators(.hidden)
 
                 Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(activeLocator?.uri ?? item.uri, forType: .string)
+                    PasteboardHelper.copyString(activeLocator?.uri ?? item.uri)
                     copiedURI = true
                     let targetID = item.id
                     Task {
@@ -475,183 +466,5 @@ private struct InlineReferencedRecordInspector: View {
                 failure = BrowserFailure.normalize(error)
             }
         }
-    }
-}
-
-/// Synchronizes `NSWindow.isDocumentEdited`, registers the window with `DriveAppCoordinator`
-/// for multi-window quit guards, and installs a forwarding `NSWindowDelegate` close guard.
-private struct MainWindowLifecycleBridge: NSViewRepresentable {
-    let session: BrowserSession
-    let isDocumentEdited: Bool
-    let appCoordinator: DriveAppCoordinator?
-
-    func makeNSView(context: Context) -> MainWindowLifecycleAnchorNSView {
-        let view = MainWindowLifecycleAnchorNSView()
-        view.session = session
-        view.isDocumentEdited = isDocumentEdited
-        view.appCoordinator = appCoordinator
-        return view
-    }
-
-    func updateNSView(_ nsView: MainWindowLifecycleAnchorNSView, context: Context) {
-        nsView.session = session
-        nsView.isDocumentEdited = isDocumentEdited
-        nsView.appCoordinator = appCoordinator
-        nsView.applyToWindow()
-    }
-
-    static func dismantleNSView(_ nsView: MainWindowLifecycleAnchorNSView, coordinator: ()) {
-        nsView.detachFromWindow()
-    }
-}
-
-/// Forwarding `NSWindowDelegate` proxy that intercepts `windowShouldClose(_:)` to guard
-/// unsaved Document Studio / Record Studio drafts while forwarding all other delegate
-/// callbacks to SwiftUI's original window delegate.
-@MainActor
-final class ForwardingWindowCloseDelegate: NSObject, NSWindowDelegate {
-    nonisolated(unsafe) weak var originalDelegate: (any NSWindowDelegate)?
-    weak var session: BrowserSession?
-    var promptHandler: BrowserSession.UnsavedEditsPromptHandler?
-    var onProgrammaticClose: (@MainActor (NSWindow) -> Void)?
-    private(set) var isHandlingClosePrompt = false
-    private var isBypassingCloseGuard = false
-
-    init(
-        session: BrowserSession?,
-        originalDelegate: (any NSWindowDelegate)?,
-        promptHandler: BrowserSession.UnsavedEditsPromptHandler? = nil,
-        onProgrammaticClose: (@MainActor (NSWindow) -> Void)? = nil
-    ) {
-        self.session = session
-        self.originalDelegate = originalDelegate
-        self.promptHandler = promptHandler
-        self.onProgrammaticClose = onProgrammaticClose
-        super.init()
-    }
-
-    nonisolated override func responds(to aSelector: Selector!) -> Bool {
-        if aSelector == #selector(NSWindowDelegate.windowShouldClose(_:)) {
-            return true
-        }
-        if super.responds(to: aSelector) {
-            return true
-        }
-        return originalDelegate?.responds(to: aSelector) ?? false
-    }
-
-    nonisolated override func forwardingTarget(for aSelector: Selector!) -> Any? {
-        if aSelector == #selector(NSWindowDelegate.windowShouldClose(_:)) {
-            return nil
-        }
-        if let originalDelegate, originalDelegate.responds(to: aSelector) {
-            return originalDelegate
-        }
-        return super.forwardingTarget(for: aSelector)
-    }
-
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if isBypassingCloseGuard {
-            return originalDelegate?.windowShouldClose?(sender) ?? true
-        }
-        if isHandlingClosePrompt {
-            return false
-        }
-        guard let session, session.unsavedStudioDraftDescriptor() != nil else {
-            return originalDelegate?.windowShouldClose?(sender) ?? true
-        }
-        isHandlingClosePrompt = true
-        session.requestUnsavedEditsDecision(
-            reason: .closeWindow,
-            window: sender,
-            prompt: promptHandler,
-            onProceed: { [weak self, weak sender] in
-                guard let self else { return }
-                self.isHandlingClosePrompt = false
-                guard let sender else { return }
-                self.isBypassingCloseGuard = true
-                sender.isDocumentEdited = false
-                let shouldClose = self.originalDelegate?.windowShouldClose?(sender) ?? true
-                if shouldClose {
-                    if let closeHandler = self.onProgrammaticClose {
-                        closeHandler(sender)
-                    } else {
-                        sender.close()
-                    }
-                }
-                self.isBypassingCloseGuard = false
-            },
-            onCancel: { [weak self] in
-                self?.isHandlingClosePrompt = false
-            }
-        )
-        return false
-    }
-}
-
-final class MainWindowLifecycleAnchorNSView: NSView {
-    private let registrationID = UUID()
-    weak var session: BrowserSession?
-    weak var appCoordinator: DriveAppCoordinator?
-    var isDocumentEdited = false
-
-    private weak var attachedWindow: NSWindow?
-    private var closeDelegateProxy: ForwardingWindowCloseDelegate?
-
-    override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow == nil {
-            detachFromWindow()
-        }
-        super.viewWillMove(toWindow: newWindow)
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        if window != nil {
-            applyToWindow()
-        }
-    }
-
-    func applyToWindow() {
-        guard let currentWindow = window else { return }
-        if attachedWindow !== currentWindow {
-            detachFromWindow()
-            attachedWindow = currentWindow
-            installCloseDelegate(on: currentWindow)
-        }
-        closeDelegateProxy?.session = session
-        if currentWindow.isDocumentEdited != isDocumentEdited {
-            currentWindow.isDocumentEdited = isDocumentEdited
-        }
-        if let session {
-            appCoordinator?.registerWindow(id: registrationID, session: session, window: currentWindow)
-        }
-    }
-
-    func detachFromWindow() {
-        appCoordinator?.unregisterWindow(id: registrationID)
-        let targetWindow = window ?? attachedWindow
-        if let targetWindow {
-            targetWindow.isDocumentEdited = false
-            if let proxy = closeDelegateProxy, targetWindow.delegate === proxy {
-                targetWindow.delegate = proxy.originalDelegate
-            }
-        }
-        closeDelegateProxy = nil
-        attachedWindow = nil
-    }
-
-    private func installCloseDelegate(on window: NSWindow) {
-        if let existing = window.delegate as? ForwardingWindowCloseDelegate {
-            existing.session = session
-            closeDelegateProxy = existing
-            return
-        }
-        let proxy = ForwardingWindowCloseDelegate(
-            session: session,
-            originalDelegate: window.delegate
-        )
-        window.delegate = proxy
-        closeDelegateProxy = proxy
     }
 }

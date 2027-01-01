@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import PDFKit
 import SwiftUI
 import Testing
 import UniformTypeIdentifiers
@@ -1102,6 +1103,48 @@ struct DriveStudioTests {
         #expect(jsonDecoded.formattedJSON != nil)
     }
 
+    @Test func quickPreviewDecodePDFValidatesOffMainActorAndRejectsInvalidInputs() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+
+        let validData = try Self.makeSamplePDFData(width: 612, height: 792)
+        let validURL = try folder.file("valid.pdf", bytes: validData)
+        let validDecoded = await Task.detached(priority: .userInitiated) {
+            DriveQuickPreviewStage.decodePDF(at: validURL)
+        }.value
+        let decoded = try #require(validDecoded)
+        #expect(decoded.pageCount == 1)
+        #expect(decoded.document.pageCount == 1)
+        #expect(!decoded.document.isLocked)
+
+        let missingURL = folder.root.appendingPathComponent("missing.pdf")
+        let missingDecoded = await Task.detached(priority: .userInitiated) {
+            DriveQuickPreviewStage.decodePDF(at: missingURL)
+        }.value
+        #expect(missingDecoded == nil)
+
+        let corruptURL = try folder.file("corrupt.pdf", bytes: Data("not a valid pdf payload".utf8))
+        let corruptDecoded = await Task.detached(priority: .userInitiated) {
+            DriveQuickPreviewStage.decodePDF(at: corruptURL)
+        }.value
+        #expect(corruptDecoded == nil)
+
+        let emptyURL = try folder.file("empty.pdf", bytes: Data())
+        let emptyDecoded = await Task.detached(priority: .userInitiated) {
+            DriveQuickPreviewStage.decodePDF(at: emptyURL)
+        }.value
+        #expect(emptyDecoded == nil)
+
+        let lockedData = try Self.makeLockedPDFData(width: 612, height: 792, password: "preview-lock-secret")
+        let lockedDoc = try #require(PDFDocument(data: lockedData))
+        #expect(lockedDoc.isLocked)
+        let lockedURL = try folder.file("locked.pdf", bytes: lockedData)
+        let lockedDecoded = await Task.detached(priority: .userInitiated) {
+            DriveQuickPreviewStage.decodePDF(at: lockedURL)
+        }.value
+        #expect(lockedDecoded == nil)
+    }
+
     @MainActor @Test func visualRenderVerificationForStudioPreviewComparisonAndDialogs() async throws {
         let folder = try DriveTestDirectory()
         defer { folder.cleanUp() }
@@ -1265,6 +1308,23 @@ struct DriveStudioTests {
         context.fill(CGRect(x: 48, y: height - 140, width: width - 96, height: 72))
         context.setFillColor(CGColor(red: 0.2, green: 0.2, blue: 0.24, alpha: 1))
         context.fill(CGRect(x: 48, y: 200, width: width - 96, height: 24))
+        context.endPDFPage()
+        context.closePDF()
+        return data as Data
+    }
+
+    private static func makeLockedPDFData(width: CGFloat, height: CGFloat, password: String) throws -> Data {
+        let data = NSMutableData()
+        var box = CGRect(x: 0, y: 0, width: width, height: height)
+        let consumer = try #require(CGDataConsumer(data: data as CFMutableData))
+        let auxiliaryInfo: [CFString: Any] = [
+            kCGPDFContextUserPassword: password,
+            kCGPDFContextOwnerPassword: password
+        ]
+        let context = try #require(CGContext(consumer: consumer, mediaBox: &box, auxiliaryInfo as CFDictionary))
+        context.beginPDFPage(nil)
+        context.setFillColor(CGColor(red: 0.2, green: 0.2, blue: 0.24, alpha: 1))
+        context.fill(CGRect(x: 48, y: 48, width: width - 96, height: 72))
         context.endPDFPage()
         context.closePDF()
         return data as Data
@@ -2146,298 +2206,6 @@ struct DriveComparisonSessionTests {
     }
 
     @MainActor
-    private final class MockOriginalWindowDelegate: NSObject, NSWindowDelegate {
-        var didBecomeMainCount = 0
-        var shouldCloseResult = true
-
-        func windowDidBecomeMain(_ notification: Notification) {
-            didBecomeMainCount += 1
-        }
-
-        func windowShouldClose(_ sender: NSWindow) -> Bool {
-            shouldCloseResult
-        }
-    }
-
-    @MainActor
-    @Test func browserSessionAggregatesUnsavedStudioEditsAcrossBothStudios() {
-        let session = BrowserSession()
-        #expect(!session.hasUnsavedStudioEdits)
-        #expect(session.unsavedStudioDraftDescriptor() == nil)
-
-        var documentDirty = false
-        let ownerID = UUID()
-        session.documentStudioHook = BrowserSession.DocumentStudioHook(
-            ownerID: ownerID,
-            isDirty: { documentDirty },
-            canSave: { true },
-            displayTitle: { "Notes.md" },
-            isNewDocument: { false },
-            save: {
-                documentDirty = false
-                return true
-            },
-            discard: {
-                documentDirty = false
-            }
-        )
-        #expect(!session.hasUnsavedStudioEdits)
-
-        documentDirty = true
-        #expect(session.hasUnsavedStudioEdits)
-        let docDescriptor = session.unsavedStudioDraftDescriptor()
-        #expect(docDescriptor?.title == "Notes.md")
-        #expect(docDescriptor?.isRecordStudio == false)
-        #expect(docDescriptor?.canSave == true)
-
-        documentDirty = false
-        #expect(!session.hasUnsavedStudioEdits)
-
-        let recordStudio = RecordStudioSession.forCreating(
-            defaultCollection: "app.bsky.feed.post",
-            diffDebounceNanoseconds: 0
-        )
-        session.registerActiveStudio(
-            recordStudio,
-            onSave: {
-                recordStudio.markSaved(cid: "bafy-test", uri: "at://did:plc:test/app.bsky.feed.post/1", rkey: "1")
-                return true
-            },
-            onClose: {}
-        )
-        #expect(!session.hasUnsavedStudioEdits)
-
-        recordStudio.updateRawJSON("{\"$type\":\"app.bsky.feed.post\",\"text\":\"unsaved edit\"}")
-        #expect(session.hasUnsavedStudioEdits)
-        let recordDescriptor = session.unsavedStudioDraftDescriptor()
-        #expect(recordDescriptor?.isRecordStudio == true)
-        #expect(recordDescriptor?.canSave == true)
-
-        session.unregisterActiveStudio(recordStudio)
-        #expect(!session.hasUnsavedStudioEdits)
-    }
-
-    @MainActor
-    @Test func forwardingWindowCloseDelegateAllowsCleanAndGuardsDirtyCloseFlows() async {
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 320, height: 240),
-            styleMask: [.titled, .closable],
-            backing: .buffered,
-            defer: false
-        )
-        let originalDelegate = MockOriginalWindowDelegate()
-        let session = BrowserSession()
-        var closedCount = 0
-        let proxy = ForwardingWindowCloseDelegate(
-            session: session,
-            originalDelegate: originalDelegate,
-            onProgrammaticClose: { _ in
-                closedCount += 1
-            }
-        )
-        window.delegate = proxy
-
-        // Selector forwarding preserves SwiftUI's original window delegate callbacks.
-        #expect(proxy.responds(to: #selector(NSWindowDelegate.windowDidBecomeMain(_:))))
-        #expect(proxy.forwardingTarget(for: #selector(NSWindowDelegate.windowDidBecomeMain(_:))) as? MockOriginalWindowDelegate === originalDelegate)
-        #expect(proxy.windowShouldClose(window) == true)
-
-        // Dirty Document Studio draft with cancel keeps window open.
-        var isDirty = true
-        var canSave = true
-        var saveShouldSucceed = false
-        session.documentStudioHook = BrowserSession.DocumentStudioHook(
-            ownerID: UUID(),
-            isDirty: { isDirty },
-            canSave: { canSave },
-            displayTitle: { "Spec.md" },
-            isNewDocument: { false },
-            save: {
-                if saveShouldSucceed {
-                    isDirty = false
-                    return true
-                }
-                return false
-            },
-            discard: {
-                isDirty = false
-            }
-        )
-
-        func waitForPromptCompletion() async {
-            for _ in 0..<200 where proxy.isHandlingClosePrompt {
-                try? await Task.sleep(for: .milliseconds(5))
-            }
-        }
-
-        proxy.promptHandler = { _, reason, _ in
-            #expect(reason == .closeWindow)
-            return .cancel
-        }
-        #expect(proxy.windowShouldClose(window) == false)
-        await waitForPromptCompletion()
-        #expect(closedCount == 0)
-        #expect(isDirty == true)
-        #expect(!proxy.isHandlingClosePrompt)
-
-        // Save failure cancels close and keeps edits intact.
-        proxy.promptHandler = { _, _, _ in .save }
-        #expect(proxy.windowShouldClose(window) == false)
-        await waitForPromptCompletion()
-        #expect(closedCount == 0)
-        #expect(isDirty == true)
-
-        // Read-only / invalid draft (`canSave == false`) rejects save and stays open.
-        canSave = false
-        proxy.promptHandler = { descriptor, _, _ in
-            #expect(!descriptor.canSave)
-            return .save
-        }
-        #expect(proxy.windowShouldClose(window) == false)
-        await waitForPromptCompletion()
-        #expect(closedCount == 0)
-        #expect(isDirty == true)
-
-        // Save success clears dirty state and closes programmatically.
-        canSave = true
-        saveShouldSucceed = true
-        proxy.promptHandler = { descriptor, _, _ in
-            #expect(descriptor.canSave)
-            return .save
-        }
-        #expect(proxy.windowShouldClose(window) == false)
-        await waitForPromptCompletion()
-        #expect(closedCount == 1)
-        #expect(isDirty == false)
-
-        // Discard flow clears dirty state and closes programmatically.
-        isDirty = true
-        proxy.promptHandler = { _, _, _ in .discard }
-        #expect(proxy.windowShouldClose(window) == false)
-        await waitForPromptCompletion()
-        #expect(closedCount == 2)
-        #expect(isDirty == false)
-    }
-
-    @MainActor
-    @Test func mainWindowLifecycleAnchorSyncsDocumentEditedAndRestoresDelegate() {
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 320, height: 240),
-            styleMask: [.titled, .closable],
-            backing: .buffered,
-            defer: false
-        )
-        let originalDelegate = MockOriginalWindowDelegate()
-        window.delegate = originalDelegate
-
-        let session = BrowserSession()
-        let coordinator = DriveAppCoordinator()
-        let anchor = MainWindowLifecycleAnchorNSView()
-        anchor.session = session
-        anchor.appCoordinator = coordinator
-        anchor.isDocumentEdited = true
-
-        window.contentView?.addSubview(anchor)
-        anchor.applyToWindow()
-
-        #expect(window.isDocumentEdited == true)
-        #expect(window.delegate is ForwardingWindowCloseDelegate)
-
-        anchor.isDocumentEdited = false
-        anchor.applyToWindow()
-        #expect(window.isDocumentEdited == false)
-
-        anchor.detachFromWindow()
-        #expect(window.isDocumentEdited == false)
-        #expect(window.delegate as? MockOriginalWindowDelegate === originalDelegate)
-    }
-
-    @MainActor
-    @Test func applicationShouldTerminateGuardsMultipleDirtyWindowsSequentially() async {
-        let coordinator = DriveAppCoordinator()
-        let firstSession = BrowserSession()
-        let secondSession = BrowserSession()
-        let firstID = UUID()
-        let secondID = UUID()
-        coordinator.registerWindow(id: firstID, session: firstSession, window: nil)
-        coordinator.registerWindow(id: secondID, session: secondSession, window: nil)
-
-        // Clean windows terminate immediately.
-        var cleanReply: Bool?
-        let cleanDecision = coordinator.handleApplicationShouldTerminate(
-            prompt: { _, _, _ in .cancel },
-            reply: { cleanReply = $0 }
-        )
-        #expect(cleanDecision == .terminateNow)
-        #expect(cleanReply == nil)
-
-        // Two dirty windows prompt sequentially; cancelling on the second aborts quit.
-        var firstDirty = true
-        var secondDirty = true
-        firstSession.documentStudioHook = BrowserSession.DocumentStudioHook(
-            ownerID: UUID(),
-            isDirty: { firstDirty },
-            canSave: { true },
-            displayTitle: { "First.md" },
-            isNewDocument: { false },
-            save: {
-                firstDirty = false
-                return true
-            },
-            discard: { firstDirty = false }
-        )
-        secondSession.documentStudioHook = BrowserSession.DocumentStudioHook(
-            ownerID: UUID(),
-            isDirty: { secondDirty },
-            canSave: { true },
-            displayTitle: { "Second.md" },
-            isNewDocument: { false },
-            save: {
-                secondDirty = false
-                return true
-            },
-            discard: { secondDirty = false }
-        )
-
-        var promptedTitles: [String] = []
-        let cancelReply = await withCheckedContinuation { continuation in
-            let decision = coordinator.handleApplicationShouldTerminate(
-                prompt: { descriptor, reason, _ in
-                    #expect(reason == .terminateApplication)
-                    promptedTitles.append(descriptor.title)
-                    return descriptor.title == "First.md" ? .save : .cancel
-                },
-                reply: { shouldTerminate in
-                    continuation.resume(returning: shouldTerminate)
-                }
-            )
-            #expect(decision == .terminateLater)
-        }
-        #expect(cancelReply == false)
-        #expect(promptedTitles == ["First.md", "Second.md"])
-        #expect(firstDirty == false)
-        #expect(secondDirty == true)
-
-        // Second quit attempt prompts only the remaining dirty window and allows quit on discard.
-        promptedTitles.removeAll()
-        let proceedReply = await withCheckedContinuation { continuation in
-            let decision = coordinator.handleApplicationShouldTerminate(
-                prompt: { descriptor, _, _ in
-                    promptedTitles.append(descriptor.title)
-                    return .discard
-                },
-                reply: { shouldTerminate in
-                    continuation.resume(returning: shouldTerminate)
-                }
-            )
-            #expect(decision == .terminateLater)
-        }
-        #expect(proceedReply == true)
-        #expect(promptedTitles == ["Second.md"])
-        #expect(secondDirty == false)
-    }
-
-    @MainActor
     @Test func studioDraftRecoveryStoreWritesRestoresAndClearsLifecycle() throws {
         // Test and fixture environments disable the default Application Support recovery store.
         let testDefault = StudioDraftRecoveryStore.makeDefault(
@@ -2516,6 +2284,17 @@ struct DriveComparisonSessionTests {
         #expect(store.loadSnapshot(forKey: reopenedRecord.recoveryKey) != nil)
         reopenedRecord.requestTransition { }
         reopenedRecord.confirmPendingTransition()
+        #expect(store.loadSnapshot(forKey: reopenedRecord.recoveryKey) == nil)
+
+        // Discarding via BrowserSession.activeDirtyEditor (used by AppLifecycleCoordinator) clears recovery drafts.
+        let browserSession = BrowserSession()
+        var closedRecordStudio = false
+        browserSession.registerActiveStudio(reopenedRecord, onClose: { closedRecordStudio = true })
+        reopenedRecord.updateRawJSON("{\"$type\":\"app.bsky.feed.post\",\"text\":\"discard via window close\"}")
+        #expect(store.loadSnapshot(forKey: reopenedRecord.recoveryKey) != nil)
+        let dirtyRecord = try #require(browserSession.activeDirtyEditor)
+        dirtyRecord.discard()
+        #expect(closedRecordStudio)
         #expect(store.loadSnapshot(forKey: reopenedRecord.recoveryKey) == nil)
     }
 }
