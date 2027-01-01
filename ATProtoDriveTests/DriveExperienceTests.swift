@@ -4128,6 +4128,59 @@ extension DriveExperienceTests {
             "Found unlabeled icon-only Button/Menu controls:\n\(violations.joined(separator: "\n"))"
         )
     }
+
+    @MainActor @Test func crossDriveClipboardCopyAndPasteTransfersIntoActiveFolderAndGuardsReadOnly() async throws {
+        let sourceDir = try DriveTestDirectory()
+        let destDir = try DriveTestDirectory()
+        defer {
+            sourceDir.cleanUp()
+            destDir.cleanUp()
+        }
+
+        let sourceLibrary = DriveLibrary(root: sourceDir.root)
+        let destLibrary = DriveLibrary(root: destDir.root)
+        try await DriveSample.seed(sourceLibrary.disk)
+        try await DriveSample.seed(destLibrary.disk)
+
+        let sourceBrowser = DriveBrowser(storage: sourceLibrary.disk, library: sourceLibrary, queue: .inMemory())
+        let destBrowser = DriveBrowser(storage: destLibrary.disk, library: destLibrary, queue: .inMemory())
+        let readOnlyBrowser = DriveBrowser(storage: destLibrary.disk, library: destLibrary, queue: .inMemory(), readOnly: true)
+        await sourceBrowser.load(synchronize: false)
+        await destBrowser.load(synchronize: false)
+        await readOnlyBrowser.load(synchronize: false)
+
+        let coordinator = DriveClipboardCoordinator()
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("ATProtoDriveCrossDriveClipboardTest-\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+
+        let brief = try #require(sourceBrowser.visible.first { $0.name == "Project brief.txt" })
+        let destDesign = try #require(destBrowser.visible.first { $0.name == "Design" })
+
+        sourceBrowser.selection = [brief.id]
+        #expect(sourceBrowser.copySelectionToPasteboard(pasteboard: pasteboard, coordinator: coordinator))
+
+        // Writable destination drive accepts cross-drive paste; read-only destination rejects it.
+        #expect(destBrowser.canPasteFromPasteboard(pasteboard: pasteboard, coordinator: coordinator))
+        #expect(!readOnlyBrowser.canPasteFromPasteboard(pasteboard: pasteboard, coordinator: coordinator))
+        #expect(!readOnlyBrowser.pasteFromPasteboard(pasteboard: pasteboard, coordinator: coordinator))
+
+        // Paste into active subfolder on destination drive.
+        destBrowser.navigate(to: destDesign.id, section: .files)
+        #expect(destBrowser.pasteFromPasteboard(pasteboard: pasteboard, coordinator: coordinator))
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !destBrowser.activeTransfers.isEmpty && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        let copied = try #require(destBrowser.catalog.items.values.first {
+            $0.parent == destDesign.id && $0.name == "Project brief.txt"
+        })
+        #expect(copied.id != brief.id)
+        #expect(copied.current?.blocks == brief.current?.blocks)
+        // Source item remains intact (copy semantics across drives).
+        #expect(sourceBrowser.catalog.items[brief.id] != nil)
+    }
 }
 
 private enum VoiceOverIconControlAudit {

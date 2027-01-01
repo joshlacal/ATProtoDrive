@@ -3626,7 +3626,9 @@ final class DriveBrowser {
                                                     catalog: base, parent: nil, progress: report)
             }
             self.library.changed(destination?.id)
-            self.notice = destination.map { "Copied to My Drive · \($0.handle)" } ?? "Available in On My Mac"
+            let itemNoun = ids.count == 1 ? "item" : "items"
+            self.notice = destination.map { "Copied \(ids.count) \(itemNoun) to My Drive · \($0.handle)" }
+                ?? "Copied \(ids.count) \(itemNoun) to On My Mac"
         }
     }
 

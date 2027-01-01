@@ -390,9 +390,15 @@ extension DriveWorkspace {
             if model.account != nil {
                 Button("Copy to On My Mac", systemImage: "internaldrive") { model.selection = ids; model.copy(to: nil) }
             }
-            if !accounts.accounts.isEmpty && (model.account == nil || model.readOnly) {
+            let copyTargetAccounts = DriveCopyMenuTargets.accounts(
+                from: accounts.accounts,
+                activeAccountID: model.account?.id,
+                isReadOnly: model.readOnly,
+                isTeamDrive: model.teamDrive != nil
+            )
+            if !copyTargetAccounts.isEmpty {
                 Menu("Copy to My Drive", systemImage: "icloud") {
-                    ForEach(accounts.accounts) { account in
+                    ForEach(copyTargetAccounts) { account in
                         Button(account.handle) { model.selection = ids; model.copy(to: account) }
                     }
                 }
@@ -429,6 +435,11 @@ extension DriveWorkspace {
             Button("Copy ATProtoDrive Link", systemImage: "link") {
                 copyDeepLink(for: ids)
             }
+            Button("Copy", systemImage: "doc.on.doc") {
+                model.selection = ids
+                _ = model.copySelectionToPasteboard()
+                refreshPasteboardChangeCount()
+            }
             if !model.readOnly {
                 Button(starred ? "Remove from Starred" : "Add to Starred", systemImage: starred ? "star.slash" : "star") {
                     model.selection = ids
@@ -441,11 +452,6 @@ extension DriveWorkspace {
                     Button("New Folder with Selection…", systemImage: "folder.badge.plus") { model.prepareGroup(ids) }
                 }
                 Button("Move to…", systemImage: "folder") { model.selection = ids; model.movePopoverPresented = true }
-                Button("Copy", systemImage: "doc.on.doc") {
-                    model.selection = ids
-                    _ = model.copySelectionToPasteboard()
-                    refreshPasteboardChangeCount()
-                }
                 if model.canAdd && model.canPasteFromPasteboard() {
                     Button("Paste", systemImage: "doc.on.clipboard") {
                         _ = model.pasteFromPasteboard()
@@ -460,5 +466,31 @@ extension DriveWorkspace {
                 }
             }
         }
+    }
+}
+
+enum DriveCopyMenuTargets {
+    static func accounts(
+        from connectedAccounts: [AccountStore.Account],
+        activeAccountID: String?,
+        isReadOnly: Bool,
+        isTeamDrive: Bool
+    ) -> [AccountStore.Account] {
+        guard let activeAccountID, !isReadOnly, !isTeamDrive else {
+            return connectedAccounts
+        }
+        return connectedAccounts.filter { $0.id != activeAccountID }
+    }
+
+    static func accountIDs(
+        from connectedAccountIDs: [String],
+        activeAccountID: String?,
+        isReadOnly: Bool,
+        isTeamDrive: Bool
+    ) -> [String] {
+        guard let activeAccountID, !isReadOnly, !isTeamDrive else {
+            return connectedAccountIDs
+        }
+        return connectedAccountIDs.filter { $0 != activeAccountID }
     }
 }
