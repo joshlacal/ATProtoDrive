@@ -41,6 +41,12 @@ struct DriveV3Keys: Sendable {
         journal = derive("journal")
     }
 
+    /// Returns the raw 32-byte drive key material so legacy epoch-1 Spaces can be non-destructively
+    /// upgraded to per-member hybrid key wrapping (`blue.catbird.drive.folderKey/1`).
+    func rawDriveKeyData() -> Data {
+        drive.withUnsafeBytes { Data($0) }
+    }
+
     /// Derives a deterministic seed from the drive key for a named sharing purpose.
     func deriveSharingSeed(_ purpose: String, byteCount: Int) -> Data {
         let derived = HKDF<SHA256>.deriveKey(
@@ -118,6 +124,69 @@ struct DriveV3Keys: Sendable {
         case .vault: throw DriveError.invalidData
         }
     }
+}
+
+/// Versioned drive keys for a Space. Personal and legacy drives hold a single epoch-1 key;
+/// Team Shared Drives with per-member key wrapping hold epochs `1...activeVersion`, sealing
+/// new writes under `activeVersion` while retaining earlier epochs to decrypt historical records.
+struct DriveV3KeyRing: Sendable {
+    let activeVersion: Int
+    let activeKeys: DriveV3Keys
+    let keysByVersion: [Int: DriveV3Keys]
+    private let isStrictSingleKey: Bool
+
+    init(single keys: DriveV3Keys, version: Int = 1, strictSingleKey: Bool = true) {
+        self.activeVersion = version
+        self.activeKeys = keys
+        self.keysByVersion = [version: keys]
+        self.isStrictSingleKey = strictSingleKey
+    }
+
+    init(activeVersion: Int, keysByVersion: [Int: DriveV3Keys]) throws {
+        guard activeVersion >= 1, let active = keysByVersion[activeVersion] else {
+            throw DriveError.invalidData
+        }
+        self.activeVersion = activeVersion
+        self.activeKeys = active
+        self.keysByVersion = keysByVersion
+        self.isStrictSingleKey = false
+    }
+
+    func keys(for version: Int) -> DriveV3Keys? {
+        keysByVersion[version]
+    }
+
+    func missingEpochError(for version: Int) -> DriveError {
+        if !isStrictSingleKey && version > activeVersion {
+            return .vaultLocked
+        }
+        return .invalidData
+    }
+
+    /// Finds the existing record key for `id` in `hashes` across all known key epochs,
+    /// preferring the active epoch first.
+    func existingItemRecordKey(for id: UUID, in hashes: [String: Data]) -> String? {
+        if let activeKey = try? activeKeys.recordKey(.item, id: id), hashes[activeKey] != nil {
+            return activeKey
+        }
+        for version in keysByVersion.keys.sorted(by: >) where version != activeVersion {
+            guard let epochKeys = keysByVersion[version],
+                  let key = try? epochKeys.recordKey(.item, id: id),
+                  hashes[key] != nil else { continue }
+            return key
+        }
+        return nil
+    }
+}
+
+/// Resolves a versioned `DriveV3KeyRing` from per-member wrapped `blue.catbird.drive.folderKey/<n>`
+/// records stored in a shared Space.
+protocol DriveV3MemberKeyProvider: Sendable {
+    /// Returns a `DriveV3KeyRing` when `folderKey` records exist and can be unwrapped for the
+    /// signed-in member, returns `nil` when the Space has no `folderKey` records (legacy static
+    /// recovery-code drive), or throws `DriveError.vaultLocked` when `folderKey` records exist
+    /// and the member cannot unwrap the latest epoch.
+    func resolveKeyRing(space: String, host: any DriveV3Host) async throws -> DriveV3KeyRing?
 }
 
 /// The drive key, encrypted with a key derived from the recovery code.

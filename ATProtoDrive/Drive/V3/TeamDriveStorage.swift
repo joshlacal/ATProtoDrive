@@ -66,6 +66,82 @@ struct TeamDriveMetadata: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
+/// Key wrapping mode for a Team Shared Drive Space.
+enum TeamDriveKeyWrappingStatus: Equatable, Sendable {
+    /// Legacy Team Drive initialized with only a static recovery code (`vault/self`) and no `folderKey/*` records.
+    case legacyRecoveryCode
+    /// Versioned per-member hybrid key wrapping (`blue.catbird.drive.folderKey/<epoch>`).
+    case wrapped(epoch: Int, ownerDID: String, wrappedRecipientDIDs: [String])
+}
+
+/// One active member eligible to receive a wrapped Team Drive key epoch.
+struct TeamDriveKeyWrappingRecipient: Sendable {
+    let did: String
+    let handle: String?
+    let role: DriveSharedRole
+    let publicKey: DriveSharingPublicKey
+}
+
+/// Result of enabling or rotating per-member hybrid key wrapping on a Team Shared Drive.
+struct TeamDriveKeyRotationResult: Equatable, Sendable {
+    let epoch: Int
+    let wrappedMemberDIDs: [String]
+    let skippedUnenrolledDIDs: [String]
+    let record: DriveFolderKeyRecord
+}
+
+/// Resolves a versioned `DriveV3KeyRing` from `blue.catbird.drive.folderKey/<n>` records
+/// using the signed-in member's `DriveSharingIdentity` (X25519 + ML-KEM-768 + Ed25519).
+struct TeamDriveKeyWrappingProvider: DriveV3MemberKeyProvider {
+    let recipientDID: String
+    let identityProvider: @Sendable () async throws -> DriveSharingIdentity?
+    let publicKeyFetcher: @Sendable (String) async throws -> DriveSharingPublicKey?
+
+    func resolveKeyRing(space: String, host: any DriveV3Host) async throws -> DriveV3KeyRing? {
+        let listed = try await host.list(.folderKey, values: true)
+        var records: [Int: DriveFolderKeyRecord] = [:]
+        for entry in listed {
+            guard let raw = entry.record else { continue }
+            let parsed = try DriveFolderKeyRecord.fromRecord(raw)
+            records[parsed.keyVersion] = parsed
+        }
+        guard let latestVersion = records.keys.max(),
+              let latestRecord = records[latestVersion] else {
+            return nil
+        }
+        guard let identity = try await identityProvider() else {
+            throw DriveError.vaultLocked
+        }
+        let ownerPublicKey: DriveSharingPublicKey
+        if latestRecord.ownerDID == recipientDID {
+            ownerPublicKey = identity.publicKey
+        } else if let fetched = try await publicKeyFetcher(latestRecord.ownerDID) {
+            ownerPublicKey = fetched
+        } else {
+            throw DriveError.vaultLocked
+        }
+
+        let unwrapped: (keysByVersion: [Int: Data], latestMemberList: DriveSharedMemberList, latestVersion: Int)
+        do {
+            unwrapped = try DriveFolderKeyRecord.unwrapKeyChain(
+                records: records,
+                for: recipientDID,
+                identity: identity,
+                ownerPublicKey: ownerPublicKey,
+                spaceURI: space
+            )
+        } catch DriveError.wrongPolicy {
+            throw DriveError.vaultLocked
+        }
+
+        var keysByVersion: [Int: DriveV3Keys] = [:]
+        for (version, rawKey) in unwrapped.keysByVersion {
+            keysByVersion[version] = try DriveV3Keys(drive: rawKey, space: space)
+        }
+        return try DriveV3KeyRing(activeVersion: unwrapped.latestVersion, keysByVersion: keysByVersion)
+    }
+}
+
 /// `DriveCloudStorage` adapter wrapping `DriveV3Storage` + `DriveV3GroupHost` so `DriveWorkspace`,
 /// `DriveReplica`, `DriveFileProviderEngine`, and `DriveBackgroundSyncRunner` can browse,
 /// upload, download, unlock, and sync Labyrinth-encrypted Team Shared Drives.
@@ -117,6 +193,7 @@ actor TeamDriveStorage: DriveCloudStorage {
         journal: DriveV3Journal? = nil,
         known: DriveV3StateFile? = nil,
         lockRegistry: SpaceVaultLockRegistry = .shared,
+        memberKeyProvider: (any DriveV3MemberKeyProvider)? = nil,
         policyCacheTTL: Duration = DriveV3GroupHost.defaultPolicyCacheTTL
     ) throws {
         let host = try DriveV3GroupHost(
@@ -131,7 +208,8 @@ actor TeamDriveStorage: DriveCloudStorage {
             host: host,
             vaultStore: vaultStore,
             marks: marks,
-            lockRegistry: lockRegistry
+            lockRegistry: lockRegistry,
+            memberKeyProvider: memberKeyProvider
         )
         let resolvedJournal: DriveV3Journal
         if let journal {
@@ -209,6 +287,167 @@ actor TeamDriveStorage: DriveCloudStorage {
         let found = try await groupHost.calls.getSpace(.init(space: groupHost.space))
         guard found.space == groupHost.space else { throw DriveError.wrongPolicy }
         return SpacePolicyHelper.summarizePolicy(found.policy)
+    }
+
+    // MARK: - Per-Member Hybrid Key Wrapping (`blue.catbird.drive.folderKey/<n>`)
+
+    /// Inspects whether this Team Shared Drive uses legacy recovery-code-only encryption or
+    /// versioned per-member hybrid key wrapping.
+    func keyWrappingStatus() async throws -> TeamDriveKeyWrappingStatus {
+        let listed = try await store.host.list(.folderKey, values: true)
+        var latest: DriveFolderKeyRecord?
+        for entry in listed {
+            guard let raw = entry.record else { continue }
+            let parsed = try DriveFolderKeyRecord.fromRecord(raw)
+            if let current = latest {
+                if parsed.keyVersion > current.keyVersion {
+                    latest = parsed
+                }
+            } else {
+                latest = parsed
+            }
+        }
+        guard let latest else { return .legacyRecoveryCode }
+        return .wrapped(
+            epoch: latest.keyVersion,
+            ownerDID: latest.ownerDID,
+            wrappedRecipientDIDs: latest.wrappedKeys.map(\.recipientDID)
+        )
+    }
+
+    /// Non-destructively upgrades a legacy static-recovery-code Team Shared Drive to epoch-1
+    /// per-member hybrid key wrapping (`blue.catbird.drive.folderKey/1`).
+    func enableKeyWrapping(
+        ownerDID: String,
+        ownerHandle: String? = nil,
+        ownerIdentity: DriveSharingIdentity,
+        recipients: [TeamDriveKeyWrappingRecipient],
+        skippedUnenrolledDIDs: [String] = [],
+        now: Date = Date()
+    ) async throws -> TeamDriveKeyRotationResult {
+        try await store.host.checkPolicy()
+        let currentStatus = try await keyWrappingStatus()
+        guard case .legacyRecoveryCode = currentStatus else {
+            throw DriveError.conflict
+        }
+        let currentRing = try await store.keyRing()
+        let epochOneKey = currentRing.activeKeys.rawDriveKeyData()
+        let (memberList, recipientKeys) = try buildMemberListAndKeys(
+            ownerDID: ownerDID,
+            ownerHandle: ownerHandle,
+            ownerIdentity: ownerIdentity,
+            recipients: recipients,
+            now: now
+        )
+        let record = try DriveFolderKeyRecord.create(
+            spaceURI: spaceURI,
+            keyVersion: 1,
+            folderKey: epochOneKey,
+            previousKey: nil,
+            memberList: memberList,
+            recipientKeys: recipientKeys,
+            ownerDID: ownerDID,
+            ownerIdentity: ownerIdentity
+        )
+        let sealed = try record.toRecord()
+        try await store.host.apply([.create(.folderKey, key: sealed.key, sealed.record)])
+        let upgradedRing = try DriveV3KeyRing(activeVersion: 1, keysByVersion: [1: currentRing.activeKeys])
+        await store.adoptKeyRing(upgradedRing)
+        return TeamDriveKeyRotationResult(
+            epoch: 1,
+            wrappedMemberDIDs: record.wrappedKeys.map(\.recipientDID),
+            skippedUnenrolledDIDs: skippedUnenrolledDIDs,
+            record: record
+        )
+    }
+
+    /// Rotates the Team Shared Drive to key epoch `n + 1`, wrapping the fresh key exclusively for
+    /// `activeRecipients`, chaining `sealedPreviousKey` to epoch `n` for historical read continuity,
+    /// and advancing the drive head under epoch `n + 1` so removed members cannot decrypt new writes.
+    func rotateDriveKey(
+        ownerDID: String,
+        ownerHandle: String? = nil,
+        ownerIdentity: DriveSharingIdentity,
+        activeRecipients: [TeamDriveKeyWrappingRecipient],
+        skippedUnenrolledDIDs: [String] = [],
+        now: Date = Date()
+    ) async throws -> TeamDriveKeyRotationResult {
+        try await store.host.checkPolicy()
+        let currentRing = try await store.keyRing()
+        let status = try await keyWrappingStatus()
+        let currentEpoch: Int
+        switch status {
+        case .legacyRecoveryCode:
+            currentEpoch = currentRing.activeVersion
+        case .wrapped(let epoch, _, _):
+            currentEpoch = max(epoch, currentRing.activeVersion)
+        }
+        let nextEpoch = currentEpoch + 1
+        let previousKeyData = currentRing.activeKeys.rawDriveKeyData()
+        let nextFolderKey = try DriveFolderKeyRecord.generateFolderKey()
+        let (memberList, recipientKeys) = try buildMemberListAndKeys(
+            ownerDID: ownerDID,
+            ownerHandle: ownerHandle,
+            ownerIdentity: ownerIdentity,
+            recipients: activeRecipients,
+            now: now
+        )
+        let record = try DriveFolderKeyRecord.create(
+            spaceURI: spaceURI,
+            keyVersion: nextEpoch,
+            folderKey: nextFolderKey,
+            previousKey: previousKeyData,
+            memberList: memberList,
+            recipientKeys: recipientKeys,
+            ownerDID: ownerDID,
+            ownerIdentity: ownerIdentity
+        )
+        let sealed = try record.toRecord()
+        try await store.host.apply([.create(.folderKey, key: sealed.key, sealed.record)])
+
+        var updatedKeysByVersion = currentRing.keysByVersion
+        updatedKeysByVersion[currentEpoch] = currentRing.activeKeys
+        updatedKeysByVersion[nextEpoch] = try DriveV3Keys(drive: nextFolderKey, space: spaceURI)
+        let nextRing = try DriveV3KeyRing(activeVersion: nextEpoch, keysByVersion: updatedKeysByVersion)
+        await store.adoptKeyRing(nextRing)
+        _ = try await store.sealHeadUnderActiveKey()
+
+        return TeamDriveKeyRotationResult(
+            epoch: nextEpoch,
+            wrappedMemberDIDs: record.wrappedKeys.map(\.recipientDID),
+            skippedUnenrolledDIDs: skippedUnenrolledDIDs,
+            record: record
+        )
+    }
+
+    private func buildMemberListAndKeys(
+        ownerDID: String,
+        ownerHandle: String?,
+        ownerIdentity: DriveSharingIdentity,
+        recipients: [TeamDriveKeyWrappingRecipient],
+        now: Date
+    ) throws -> (DriveSharedMemberList, [String: DriveSharingPublicKey]) {
+        let normalizedOwner = ownerDID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedOwner.isEmpty else { throw DriveError.invalidData }
+        var members: [DriveSharedMember] = [
+            DriveSharedMember(did: normalizedOwner, handle: ownerHandle, role: .admin, addedAt: now),
+        ]
+        var recipientKeys: [String: DriveSharingPublicKey] = [normalizedOwner: ownerIdentity.publicKey]
+        var seen: Set<String> = [normalizedOwner]
+
+        for recipient in recipients {
+            let normalizedDID = recipient.did.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !normalizedDID.isEmpty, seen.insert(normalizedDID).inserted else { continue }
+            members.append(DriveSharedMember(
+                did: normalizedDID,
+                handle: recipient.handle,
+                role: recipient.role,
+                addedAt: now
+            ))
+            recipientKeys[normalizedDID] = recipient.publicKey
+        }
+        let memberList = try DriveSharedMemberList(members: members, formerEditors: [])
+        return (memberList, recipientKeys)
     }
 
     // MARK: - DriveCloudStorage / DriveStorage

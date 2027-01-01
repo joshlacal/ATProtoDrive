@@ -895,6 +895,309 @@ struct TeamDriveTests {
         #expect(nonAuthorityFallback.canWrite == false)
     }
 
+    // MARK: - DriveReplica Persistence, Local Store Removal, Policy Update & Member Parsing
+
+    @Test("TeamDriveStorage backed by DriveReplica stores state inside replica directory without temp journal fallback")
+    func teamDriveStorageWithReplicaAvoidsTempJournalFallback() async throws {
+        let space = try Self.makeSpaceRef()
+        let calls = TeamDriveTestCalls(policy: Self.makeGroupPolicy(publicRead: false))
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("team-replica-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let digest = DriveFormat.digest(Data(Self.spaceURI.utf8))
+        let fallbackTempJournal = FileManager.default.temporaryDirectory
+            .appendingPathComponent("atprotodrive-team-journal-\(digest).json")
+        try? FileManager.default.removeItem(at: fallbackTempJournal)
+
+        let replica = DriveReplica(root: root, account: TeamDriveMetadata.replicaKey(for: Self.spaceURI))
+        let storage = try TeamDriveStorage(
+            space: space,
+            groupDID: Self.groupDID,
+            calls: calls,
+            vaultStore: InMemoryDriveVaultKeyStore(),
+            marks: InMemoryDriveV3MarkStore(),
+            replica: replica,
+            lockRegistry: SpaceVaultLockRegistry(notificationCenter: NotificationCenter())
+        )
+        let recoveryCode = try DriveSpaceCipher.generateRecoveryCode()
+        var catalog = try await storage.initializeVault(recoveryCode: recoveryCode)
+        let before = catalog
+        let payload = Data("Replica-backed team file".utf8)
+        let source = DriveMemoryBlocks(payload)
+        let version = DriveVersion(size: Int64(payload.count), blocks: source.keys)
+        try catalog.insert(DriveItem(parent: nil, name: "Notes.txt", kind: .file, versions: [version]))
+        catalog = try await storage.save(catalog, replacing: before, from: source)
+        #expect(catalog.revision == 2)
+
+        #expect(FileManager.default.fileExists(atPath: replica.stateFile.path))
+        #expect(!FileManager.default.fileExists(atPath: fallbackTempJournal.path))
+    }
+
+    @Test("TeamDriveLocalStore removeCustomSpaceURI and saveDisplayName persist and sync with SpaceListModel")
+    func localStoreRenameAndRemovePersistence() throws {
+        let suiteName = "team-drive-local-store-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        TeamDriveLocalStore.addCustomSpaceURI(
+            Self.spaceURI,
+            for: Self.accountDID,
+            syncSpaceList: true,
+            userDefaults: defaults
+        )
+        TeamDriveLocalStore.saveDisplayName(
+            "Design Specs",
+            for: Self.spaceURI,
+            accountDID: Self.accountDID,
+            userDefaults: defaults
+        )
+
+        #expect(TeamDriveLocalStore.loadCustomSpaceURIs(for: Self.accountDID, userDefaults: defaults) == [Self.spaceURI])
+        #expect(SpaceListModel.loadCustomSpaceURIs(for: Self.accountDID, userDefaults: defaults).contains(Self.spaceURI))
+        #expect(TeamDriveLocalStore.displayName(for: Self.spaceURI, accountDID: Self.accountDID, userDefaults: defaults) == "Design Specs")
+
+        TeamDriveLocalStore.saveDisplayName(
+            "Design Architecture",
+            for: Self.spaceURI,
+            accountDID: Self.accountDID,
+            userDefaults: defaults
+        )
+        #expect(TeamDriveLocalStore.displayName(for: Self.spaceURI, accountDID: Self.accountDID, userDefaults: defaults) == "Design Architecture")
+
+        TeamDriveLocalStore.removeCustomSpaceURI(
+            Self.spaceURI,
+            for: Self.accountDID,
+            syncSpaceList: true,
+            userDefaults: defaults
+        )
+        TeamDriveLocalStore.removeDisplayName(
+            for: Self.spaceURI,
+            accountDID: Self.accountDID,
+            userDefaults: defaults
+        )
+
+        #expect(TeamDriveLocalStore.loadCustomSpaceURIs(for: Self.accountDID, userDefaults: defaults).isEmpty)
+        #expect(!SpaceListModel.loadCustomSpaceURIs(for: Self.accountDID, userDefaults: defaults).contains(Self.spaceURI))
+        #expect(TeamDriveLocalStore.displayName(for: Self.spaceURI, accountDID: Self.accountDID, userDefaults: defaults) == nil)
+    }
+
+    @Test("DriveV3TeamDriveBridge.makeUpdateSpaceInput enforces private org.atgrp.policy invariants")
+    func updateSpaceInputEnforcesPrivatePolicy() throws {
+        let space = try Self.makeSpaceRef()
+        let validGrants = [
+            SpaceGroupRoleGrant(role: "admin", read: true, write: true),
+            SpaceGroupRoleGrant(role: "viewer", read: true, write: false),
+        ]
+        let input = try DriveV3TeamDriveBridge.makeUpdateSpaceInput(
+            space: space,
+            roles: validGrants,
+            unlisted: true
+        )
+        #expect(input.space == space)
+
+        #expect(throws: DriveError.wrongPolicy) {
+            _ = try DriveV3TeamDriveBridge.makeUpdateSpaceInput(space: space, roles: [], unlisted: true)
+        }
+        #expect(throws: DriveError.wrongPolicy) {
+            _ = try DriveV3TeamDriveBridge.makeUpdateSpaceInput(
+                space: space,
+                roles: [SpaceGroupRoleGrant(role: "viewer", read: false, write: false)],
+                unlisted: true
+            )
+        }
+        #expect(throws: DriveError.wrongPolicy) {
+            _ = try DriveV3TeamDriveBridge.makeUpdateSpaceInput(
+                space: space,
+                roles: [
+                    SpaceGroupRoleGrant(role: "member", read: true, write: true),
+                    SpaceGroupRoleGrant(role: "member", read: true, write: false),
+                ],
+                unlisted: true
+            )
+        }
+        let nonTeamSpace = try SpaceRef(uriString: "at:space/\(Self.groupDID)/blue.catbird.drive.folder/other")
+        #expect(throws: DriveError.wrongPolicy) {
+            _ = try DriveV3TeamDriveBridge.makeUpdateSpaceInput(space: nonTeamSpace, roles: validGrants, unlisted: true)
+        }
+    }
+
+    @Test("TeamDriveDiscoveryParser.parseGroupMembers parses and deduplicates Atmosphere Group members")
+    func parseGroupMembersDecodesAndDeduplicates() throws {
+        let json = """
+        {
+            "members": [
+                {
+                    "actor": { "did": "did:plc:bob0000000000000000000000", "handle": "bob.bsky.social" },
+                    "roles": [{ "role": "editor" }]
+                },
+                {
+                    "actor": { "did": "did:plc:alice000000000000000000000", "handle": "alice.bsky.social" },
+                    "roles": [{ "role": "admin" }, { "role": "member" }]
+                },
+                {
+                    "actor": { "did": "did:plc:bob0000000000000000000000", "handle": "bob.bsky.social" },
+                    "roles": [{ "role": "duplicate" }]
+                }
+            ]
+        }
+        """
+        let members = TeamDriveDiscoveryParser.parseGroupMembers(from: Data(json.utf8))
+        #expect(members.count == 2)
+        #expect(members[0].did == "did:plc:alice000000000000000000000")
+        #expect(members[0].displayLabel == "@alice.bsky.social")
+        #expect(members[0].roles == ["admin", "member"])
+        #expect(members[1].did == "did:plc:bob0000000000000000000000")
+        #expect(members[1].roles == ["editor"])
+    }
+
+    // MARK: - Versioned Per-Member Hybrid Key Wrapping & Rotation
+
+    @Test("Legacy Team Drive upgrades non-destructively to per-member hybrid key wrapping and rotates cleanly on removal")
+    func perMemberHybridKeyWrappingUpgradeAndRotation() async throws {
+        let space = try Self.makeSpaceRef()
+        let calls = TeamDriveTestCalls(policy: Self.makeGroupPolicy(publicRead: false))
+
+        let aliceDID = "did:plc:alice000000000000000000000"
+        let bobDID = "did:plc:bob0000000000000000000000"
+        let carolDID = "did:plc:carol000000000000000000000"
+        let daveUnenrolledDID = "did:plc:dave0000000000000000000000"
+
+        let aliceIdentity = try DriveV3Keys.generate(space: "personal-\(aliceDID)").sharingIdentity()
+        let bobIdentity = try DriveV3Keys.generate(space: "personal-\(bobDID)").sharingIdentity()
+        let carolIdentity = try DriveV3Keys.generate(space: "personal-\(carolDID)").sharingIdentity()
+        let publicDirectory: [String: DriveSharingPublicKey] = [
+            aliceDID: aliceIdentity.publicKey,
+            bobDID: bobIdentity.publicKey,
+            carolDID: carolIdentity.publicKey,
+        ]
+
+        // 1. Alice creates a legacy Team Drive with only a static recovery code and uploads an epoch-1 file
+        let aliceStorage = try TeamDriveStorage(
+            space: space,
+            groupDID: Self.groupDID,
+            calls: calls,
+            vaultStore: InMemoryDriveVaultKeyStore(),
+            marks: InMemoryDriveV3MarkStore(),
+            lockRegistry: SpaceVaultLockRegistry(notificationCenter: NotificationCenter())
+        )
+        let recoveryCode = try DriveSpaceCipher.generateRecoveryCode()
+        var catalog = try await aliceStorage.initializeVault(recoveryCode: recoveryCode)
+        let beforeLegacy = catalog
+        let legacyPayload = Data("Epoch 1 historical team spec".utf8)
+        let legacySource = DriveMemoryBlocks(legacyPayload)
+        let legacyVersion = DriveVersion(size: Int64(legacyPayload.count), blocks: legacySource.keys)
+        try catalog.insert(DriveItem(parent: nil, name: "LegacySpec.md", kind: .file, versions: [legacyVersion]))
+        catalog = try await aliceStorage.save(catalog, replacing: beforeLegacy, from: legacySource)
+
+        #expect(try await aliceStorage.keyWrappingStatus() == .legacyRecoveryCode)
+
+        // 2. Non-destructively upgrade legacy drive to Epoch 1 per-member hybrid key wrapping
+        let upgradeResult = try await aliceStorage.enableKeyWrapping(
+            ownerDID: aliceDID,
+            ownerHandle: "alice.test",
+            ownerIdentity: aliceIdentity,
+            recipients: [
+                TeamDriveKeyWrappingRecipient(did: bobDID, handle: "bob.test", role: .edit, publicKey: bobIdentity.publicKey),
+                TeamDriveKeyWrappingRecipient(did: carolDID, handle: "carol.test", role: .edit, publicKey: carolIdentity.publicKey),
+            ],
+            skippedUnenrolledDIDs: [daveUnenrolledDID]
+        )
+        #expect(upgradeResult.epoch == 1)
+        #expect(Set(upgradeResult.wrappedMemberDIDs) == Set([aliceDID, bobDID, carolDID]))
+        #expect(upgradeResult.skippedUnenrolledDIDs == [daveUnenrolledDID])
+
+        let statusEpoch1 = try await aliceStorage.keyWrappingStatus()
+        if case let .wrapped(epoch, owner, recipients) = statusEpoch1 {
+            #expect(epoch == 1)
+            #expect(owner == aliceDID)
+            #expect(Set(recipients) == Set([aliceDID, bobDID, carolDID]))
+        } else {
+            Issue.record("Expected wrapped status at epoch 1, got \(statusEpoch1)")
+        }
+
+        // 3. Bob opens the upgraded drive automatically via per-member hybrid unwrap WITHOUT entering the recovery code
+        let bobProvider = TeamDriveKeyWrappingProvider(
+            recipientDID: bobDID,
+            identityProvider: { bobIdentity },
+            publicKeyFetcher: { publicDirectory[$0] }
+        )
+        let bobStorageEpoch1 = try TeamDriveStorage(
+            space: space,
+            groupDID: Self.groupDID,
+            calls: calls,
+            vaultStore: InMemoryDriveVaultKeyStore(),
+            marks: InMemoryDriveV3MarkStore(),
+            lockRegistry: SpaceVaultLockRegistry(notificationCenter: NotificationCenter()),
+            memberKeyProvider: bobProvider
+        )
+        let bobLoadedEpoch1 = try await bobStorageEpoch1.load()
+        #expect(bobLoadedEpoch1.items.values.contains { $0.name == "LegacySpec.md" })
+
+        // 4. Carol is removed; Alice rotates the drive key to Epoch 2 for Alice + Bob only
+        let rotationResult = try await aliceStorage.rotateDriveKey(
+            ownerDID: aliceDID,
+            ownerHandle: "alice.test",
+            ownerIdentity: aliceIdentity,
+            activeRecipients: [
+                TeamDriveKeyWrappingRecipient(did: bobDID, handle: "bob.test", role: .edit, publicKey: bobIdentity.publicKey),
+            ],
+            skippedUnenrolledDIDs: [daveUnenrolledDID]
+        )
+        #expect(rotationResult.epoch == 2)
+        #expect(Set(rotationResult.wrappedMemberDIDs) == Set([aliceDID, bobDID]))
+        #expect(!rotationResult.wrappedMemberDIDs.contains(carolDID))
+        #expect(rotationResult.skippedUnenrolledDIDs == [daveUnenrolledDID])
+
+        // 5. Alice commits a new file sealed under Epoch 2
+        var afterRotation = try await aliceStorage.load()
+        let beforePostRotation = afterRotation
+        let secretPayload = Data("Epoch 2 confidential launch plan".utf8)
+        let secretSource = DriveMemoryBlocks(secretPayload)
+        let secretVersion = DriveVersion(size: Int64(secretPayload.count), blocks: secretSource.keys)
+        try afterRotation.insert(DriveItem(parent: nil, name: "LaunchPlan.md", kind: .file, versions: [secretVersion]))
+        afterRotation = try await aliceStorage.save(afterRotation, replacing: beforePostRotation, from: secretSource)
+
+        // 6. Bob unwraps Epoch 2 automatically (without re-entering recovery code) and reads BOTH old & new files
+        let bobStorageEpoch2 = try TeamDriveStorage(
+            space: space,
+            groupDID: Self.groupDID,
+            calls: calls,
+            vaultStore: InMemoryDriveVaultKeyStore(),
+            marks: InMemoryDriveV3MarkStore(),
+            lockRegistry: SpaceVaultLockRegistry(notificationCenter: NotificationCenter()),
+            memberKeyProvider: bobProvider
+        )
+        let bobLoadedEpoch2 = try await bobStorageEpoch2.load()
+        let loadedLegacy = try #require(bobLoadedEpoch2.items.values.first { $0.name == "LegacySpec.md" })
+        let loadedSecret = try #require(bobLoadedEpoch2.items.values.first { $0.name == "LaunchPlan.md" })
+        let legacyPart = try #require(try await bobStorageEpoch2.parts(of: try #require(loadedLegacy.versions.first)).first)
+        let secretPart = try #require(try await bobStorageEpoch2.parts(of: try #require(loadedSecret.versions.first)).first)
+        #expect(try await bobStorageEpoch2.get(legacyPart) == legacyPayload)
+        #expect(try await bobStorageEpoch2.get(secretPart) == secretPayload)
+
+        // 7. Removed member Carol CANNOT decrypt the rotated Epoch 2 drive (neither via sharing identity nor old recovery code)
+        let carolProvider = TeamDriveKeyWrappingProvider(
+            recipientDID: carolDID,
+            identityProvider: { carolIdentity },
+            publicKeyFetcher: { publicDirectory[$0] }
+        )
+        let carolVault = InMemoryDriveVaultKeyStore()
+        try carolVault.setRecoveryCode(recoveryCode, for: Self.spaceURI)
+        let carolStorage = try TeamDriveStorage(
+            space: space,
+            groupDID: Self.groupDID,
+            calls: calls,
+            vaultStore: carolVault,
+            marks: InMemoryDriveV3MarkStore(),
+            lockRegistry: SpaceVaultLockRegistry(notificationCenter: NotificationCenter()),
+            memberKeyProvider: carolProvider
+        )
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await carolStorage.load()
+        }
+    }
+
     // MARK: - Storage Caching, Lazy Journal, Incremental State & Single-RPC Policy
 
     @MainActor

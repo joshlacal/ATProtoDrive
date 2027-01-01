@@ -91,14 +91,24 @@ final class DriveLibrary {
 
     /// Returns a cached `TeamDriveStorage` wired to its isolated team replica (`DriveV3StateFile` and
     /// `DriveV3Journal`), creating and caching one if none is open for the current client identity.
-    func teamDrive(for drive: TeamDriveMetadata, account: AccountStore.Account) throws -> TeamDriveStorage {
-        try teamDrive(for: drive.spaceURI, groupDID: drive.groupDID, account: account)
+    func teamDrive(
+        for drive: TeamDriveMetadata,
+        account: AccountStore.Account,
+        memberKeyProvider: (any DriveV3MemberKeyProvider)? = nil
+    ) throws -> TeamDriveStorage {
+        try teamDrive(
+            for: drive.spaceURI,
+            groupDID: drive.groupDID,
+            account: account,
+            memberKeyProvider: memberKeyProvider
+        )
     }
 
     func teamDrive(
         for spaceURI: String,
         groupDID: String,
-        account: AccountStore.Account
+        account: AccountStore.Account,
+        memberKeyProvider: (any DriveV3MemberKeyProvider)? = nil
     ) throws -> TeamDriveStorage {
         let canonical = TeamDriveLocalStore.normalizedSpaceURI(spaceURI)
         if let open = openTeamDrive(for: canonical, account: account) {
@@ -115,7 +125,8 @@ final class DriveLibrary {
             space: ref,
             groupDID: groupDID,
             calls: calls,
-            replica: replica
+            replica: replica,
+            memberKeyProvider: memberKeyProvider
         )
         keepTeamDrive(storage, for: account)
         return storage

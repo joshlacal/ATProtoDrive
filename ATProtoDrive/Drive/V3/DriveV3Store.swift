@@ -99,7 +99,7 @@ private final class ActivePartTasksBox: @unchecked Sendable {
 
 actor DriveV3Store: SpaceVaultLockParticipant {
     private struct UnlockedKeys {
-        let keys: DriveV3Keys
+        let keyRing: DriveV3KeyRing
         let localEpoch: UInt64
         let registryEpoch: UInt64
     }
@@ -121,6 +121,7 @@ actor DriveV3Store: SpaceVaultLockParticipant {
     let marks: any DriveV3MarkStore
     let lockRegistry: SpaceVaultLockRegistry
     private let vaultStore: any DriveVaultKeyStore
+    private let memberKeyProvider: (any DriveV3MemberKeyProvider)?
     private let unlockedEpoch = AtomicEpoch()
     private let activePartsBox = ActivePartTasksBox()
     /// How long to wait, each time, for a server too busy for even one upload.
@@ -137,7 +138,8 @@ actor DriveV3Store: SpaceVaultLockParticipant {
         vaultStore: any DriveVaultKeyStore,
         marks: any DriveV3MarkStore,
         busyWaits: [Duration] = [.seconds(1), .seconds(2), .seconds(4)],
-        lockRegistry: SpaceVaultLockRegistry = .shared
+        lockRegistry: SpaceVaultLockRegistry = .shared,
+        memberKeyProvider: (any DriveV3MemberKeyProvider)? = nil
     ) {
         self.busyWaits = busyWaits
         self.space = space
@@ -145,6 +147,7 @@ actor DriveV3Store: SpaceVaultLockParticipant {
         self.vaultStore = vaultStore
         self.marks = marks
         self.lockRegistry = lockRegistry
+        self.memberKeyProvider = memberKeyProvider
         lockRegistry.register(self, for: space)
     }
 
@@ -155,15 +158,40 @@ actor DriveV3Store: SpaceVaultLockParticipant {
 
     // MARK: Keys
 
-    func keys() async throws -> DriveV3Keys {
+    func keyRing() async throws -> DriveV3KeyRing {
         let localEpoch = unlockedEpoch.current()
         let registryEpoch = lockRegistry.currentEpoch(for: space)
         if let unlocked,
            unlocked.localEpoch == localEpoch,
            unlocked.registryEpoch == registryEpoch {
-            return unlocked.keys
+            return unlocked.keyRing
         }
         unlocked = nil
+        if let memberKeyProvider {
+            do {
+                if let resolved = try await memberKeyProvider.resolveKeyRing(space: space, host: host) {
+                    guard unlockedEpoch.current() == localEpoch,
+                          lockRegistry.currentEpoch(for: space) == registryEpoch else {
+                        throw DriveError.vaultLocked
+                    }
+                    unlocked = UnlockedKeys(keyRing: resolved, localEpoch: localEpoch, registryEpoch: registryEpoch)
+                    return resolved
+                }
+            } catch DriveError.vaultLocked {
+                // Fall back to break-glass recovery code if one is stored locally;
+                // if the drive has rotated past epoch 1, epoch-1 keys will still fail to open newer records.
+                guard let code = try vaultStore.recoveryCode(for: space) else { throw DriveError.vaultLocked }
+                let vault = try await storedVault()
+                let keys = try vault.open(space: space, recoveryCode: code)
+                guard unlockedEpoch.current() == localEpoch,
+                      lockRegistry.currentEpoch(for: space) == registryEpoch else {
+                    throw DriveError.vaultLocked
+                }
+                let fallback = DriveV3KeyRing(single: keys, version: 1, strictSingleKey: false)
+                unlocked = UnlockedKeys(keyRing: fallback, localEpoch: localEpoch, registryEpoch: registryEpoch)
+                return fallback
+            }
+        }
         let vault = try await storedVault()
         guard unlockedEpoch.current() == localEpoch,
               lockRegistry.currentEpoch(for: space) == registryEpoch else {
@@ -175,8 +203,19 @@ actor DriveV3Store: SpaceVaultLockParticipant {
               lockRegistry.currentEpoch(for: space) == registryEpoch else {
             throw DriveError.vaultLocked
         }
-        unlocked = UnlockedKeys(keys: keys, localEpoch: localEpoch, registryEpoch: registryEpoch)
-        return keys
+        let ring = DriveV3KeyRing(single: keys, version: 1, strictSingleKey: memberKeyProvider == nil)
+        unlocked = UnlockedKeys(keyRing: ring, localEpoch: localEpoch, registryEpoch: registryEpoch)
+        return ring
+    }
+
+    func keys() async throws -> DriveV3Keys {
+        try await keyRing().activeKeys
+    }
+
+    func adoptKeyRing(_ keyRing: DriveV3KeyRing) {
+        let localEpoch = unlockedEpoch.current()
+        let registryEpoch = lockRegistry.currentEpoch(for: space)
+        unlocked = UnlockedKeys(keyRing: keyRing, localEpoch: localEpoch, registryEpoch: registryEpoch)
     }
 
     func unlock(recoveryCode: String) async throws {
@@ -238,7 +277,8 @@ actor DriveV3Store: SpaceVaultLockParticipant {
         if let registryEpoch, registryEpoch != currentRegistry { throw DriveError.vaultLocked }
         try vaultStore.setRecoveryCode(code, for: space)
         try vaultStore.setVaultState(.encrypted, for: space)
-        unlocked = UnlockedKeys(keys: keys, localEpoch: currentLocal, registryEpoch: currentRegistry)
+        let ring = DriveV3KeyRing(single: keys, version: 1, strictSingleKey: memberKeyProvider == nil)
+        unlocked = UnlockedKeys(keyRing: ring, localEpoch: currentLocal, registryEpoch: currentRegistry)
     }
 
     private func findVault() async throws -> DriveV3Vault? {
@@ -385,14 +425,14 @@ actor DriveV3Store: SpaceVaultLockParticipant {
 
     /// Returns `cached` after one request when nothing changed.
     func sync(from cached: DriveV3State?) async throws -> DriveV3State {
-        let keys = try await keys()
+        let keyRing = try await keyRing()
         var cached = cached
         var failure = DriveError.invalidData
         for attempt in 0...Self.attempts {
             // Read before the head, because another process may move it forward meanwhile.
             let mark = try marks.mark(for: space)
             if let base = cached {
-                guard let head = try await acceptedHead(after: mark, keys, &failure) else { continue }
+                guard let head = try await acceptedHead(after: mark, keyRing, &failure) else { continue }
                 guard head.sequence >= base.sequence else { throw DriveError.rolledBack }
                 if head.sequence == base.sequence {
                     if matches(base, head) { return base }
@@ -400,8 +440,8 @@ actor DriveV3Store: SpaceVaultLockParticipant {
                 }
             }
             let rev = try await host.latestRev()
-            guard let head = try await acceptedHead(after: mark, keys, &failure) else { continue }
-            guard var state = try await items(from: attempt < Self.attempts ? cached : nil, keys) else { continue }
+            guard let head = try await acceptedHead(after: mark, keyRing, &failure) else { continue }
+            guard var state = try await items(from: attempt < Self.attempts ? cached : nil, keyRing) else { continue }
             guard matches(state, head) else {
                 failure = .invalidData
                 continue
@@ -418,10 +458,10 @@ actor DriveV3Store: SpaceVaultLockParticipant {
     /// The server's copy, checked against its own head but not against what this Mac has seen.
     /// Throws `.conflict` when it isn't older than that.
     func olderState() async throws -> DriveV3State {
-        let keys = try await keys()
+        let keyRing = try await keyRing()
         for _ in 0...Self.attempts {
             let rev = try await host.latestRev()
-            guard let head = try await currentHead(keys), var state = try await items(from: nil, keys), matches(state, head) else { continue }
+            guard let head = try await currentHead(keyRing), var state = try await items(from: nil, keyRing), matches(state, head) else { continue }
             state.sequence = head.sequence
             state.history = head.history
             state.rev = rev
@@ -440,23 +480,28 @@ actor DriveV3Store: SpaceVaultLockParticipant {
 
     /// The single current head, or nil when there isn't exactly one.
     func currentHead(_ keys: DriveV3Keys) async throws -> DriveV3Head? {
+        try await currentHead(DriveV3KeyRing(single: keys))
+    }
+
+    /// The single current head decoded using a multi-epoch key ring, or nil when there isn't exactly one.
+    func currentHead(_ keyRing: DriveV3KeyRing) async throws -> DriveV3Head? {
         let listed = try await host.list(.head, values: true)
         guard listed.count == 1, let record = listed[0].record else { return nil }
-        return try DriveV3Codec.head(record, key: listed[0].key, keys)
+        return try DriveV3Codec.head(record, key: listed[0].key, keyRing)
     }
 
     /// Throws unless `state` is still current, so nothing is sent to a drive that can't be saved.
     func requireCurrent(_ state: DriveV3State) async throws {
-        let keys = try await keys(), mark = try marks.mark(for: space)
+        let keyRing = try await keyRing(), mark = try marks.mark(for: space)
         var failure = DriveError.conflict
-        guard let head = try await acceptedHead(after: mark, keys, &failure) else { throw failure }
+        guard let head = try await acceptedHead(after: mark, keyRing, &failure) else { throw failure }
         guard head.sequence == state.sequence, matches(state, head) else { throw DriveError.conflict }
     }
 
     private func acceptedHead(
-        after mark: DriveV3Mark?, _ keys: DriveV3Keys, _ failure: inout DriveError
+        after mark: DriveV3Mark?, _ keyRing: DriveV3KeyRing, _ failure: inout DriveError
     ) async throws -> DriveV3Head? {
-        guard let head = try await currentHead(keys) else {
+        guard let head = try await currentHead(keyRing) else {
             failure = mark == nil ? .invalidData : .rolledBack
             return nil
         }
@@ -474,7 +519,7 @@ actor DriveV3Store: SpaceVaultLockParticipant {
     }
 
     /// Unverified until it matches a head. Nil when an item vanished while being read.
-    private func items(from cached: DriveV3State?, _ keys: DriveV3Keys) async throws -> DriveV3State? {
+    private func items(from cached: DriveV3State?, _ keyRing: DriveV3KeyRing) async throws -> DriveV3State? {
         if var state = cached, let since = state.rev, let changed = try await host.changes(since: since),
            changed.count <= Self.maximumSingleReads {
             struct DecodedItem: Sendable {
@@ -483,7 +528,13 @@ actor DriveV3Store: SpaceVaultLockParticipant {
                 let hash: Data?
             }
             var ids: [String: UUID] = [:]
-            for id in state.entries.keys { try ids[keys.recordKey(.item, id: id)] = id }
+            for id in state.entries.keys {
+                if let recordKey = keyRing.existingItemRecordKey(for: id, in: state.hashes) {
+                    ids[recordKey] = id
+                } else {
+                    try ids[keyRing.activeKeys.recordKey(.item, id: id)] = id
+                }
+            }
             let host = host
             try await DriveBlockRunner.run(
                 Array(changed),
@@ -491,7 +542,7 @@ actor DriveV3Store: SpaceVaultLockParticipant {
                     guard let record = try await host.read(.item, key: key) else {
                         return DecodedItem(key: key, entry: nil, hash: nil)
                     }
-                    let (entry, hash) = try DriveV3Codec.entry(record, key: key, keys)
+                    let (entry, hash) = try DriveV3Codec.entry(record, key: key, keyRing)
                     return DecodedItem(key: key, entry: entry, hash: hash)
                 },
                 onComplete: { result in
@@ -508,7 +559,7 @@ actor DriveV3Store: SpaceVaultLockParticipant {
         var state = DriveV3State(sequence: 0, rev: nil, entries: [:], hashes: [:])
         for listed in try await host.list(.item, values: true) {
             guard let record = listed.record else { return nil }
-            let (entry, hash) = try DriveV3Codec.entry(record, key: listed.key, keys)
+            let (entry, hash) = try DriveV3Codec.entry(record, key: listed.key, keyRing)
             state.entries[entry.id] = entry
             state.hashes[listed.key] = hash
         }

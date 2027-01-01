@@ -150,20 +150,30 @@ enum DriveV3Codec {
 
     // MARK: Items
 
-    static func seal(_ entry: DriveV3Entry, _ keys: DriveV3Keys) throws -> DriveV3Sealed {
+    static func seal(
+        _ entry: DriveV3Entry,
+        _ keys: DriveV3Keys,
+        keyVersion: Int = 1
+    ) throws -> DriveV3Sealed {
         let plain = switch entry {
         case .item(let item): try encode(ItemWire(item))
         case .unknown(_, let plain): plain
         }
-        return try record(plain, .item, key: keys.recordKey(.item, id: entry.id), keys)
+        return try record(plain, .item, key: keys.recordKey(.item, id: entry.id), keys, keyVersion: keyVersion)
     }
 
     static func entry(
         _ record: ATProtocolUnknown, key: String, _ keys: DriveV3Keys
     ) throws -> (DriveV3Entry, hash: Data) {
-        let (plain, hash, _) = try open(record, .item, key: key, keys)
+        try entry(record, key: key, DriveV3KeyRing(single: keys))
+    }
+
+    static func entry(
+        _ record: ATProtocolUnknown, key: String, _ keyRing: DriveV3KeyRing
+    ) throws -> (DriveV3Entry, hash: Data) {
+        let (plain, hash, _, epochKeys) = try open(record, .item, key: key, keyRing)
         let id = try decode(Identity.self, plain).id
-        guard try keys.recordKey(.item, id: id) == key else { throw DriveError.invalidData }
+        guard try epochKeys.recordKey(.item, id: id) == key else { throw DriveError.invalidData }
         // Anything this version doesn't fully understand fails to reproduce the same bytes.
         guard let wire = try? decode(ItemWire.self, plain), try encode(wire) == plain else {
             return (.unknown(id: id, plain: plain), hash)
@@ -173,7 +183,12 @@ enum DriveV3Codec {
 
     // MARK: Contents
 
-    static func seal(_ content: DriveV3Content, index: Int, _ keys: DriveV3Keys) throws -> DriveV3Sealed {
+    static func seal(
+        _ content: DriveV3Content,
+        index: Int,
+        _ keys: DriveV3Keys,
+        keyVersion: Int = 1
+    ) throws -> DriveV3Sealed {
         try content.validate()
         var wire = ContentWire(version: content.version, hashes: content.hashes)
         var blobs: [Blob]?
@@ -184,13 +199,19 @@ enum DriveV3Codec {
             blobs = parts.map(\.blob)
         }
         let key = try keys.recordKey(.content, id: content.version, index: index)
-        return try record(encode(wire), .content, key: key, blobs: blobs, keys)
+        return try record(encode(wire), .content, key: key, blobs: blobs, keys, keyVersion: keyVersion)
     }
 
     static func content(
         _ record: ATProtocolUnknown, ref: DriveV3ContentRef, _ keys: DriveV3Keys
     ) throws -> DriveV3Content {
-        let (plain, hash, blobs) = try open(record, .content, key: ref.key, keys)
+        try content(record, ref: ref, DriveV3KeyRing(single: keys))
+    }
+
+    static func content(
+        _ record: ATProtocolUnknown, ref: DriveV3ContentRef, _ keyRing: DriveV3KeyRing
+    ) throws -> DriveV3Content {
+        let (plain, hash, blobs, _) = try open(record, .content, key: ref.key, keyRing)
         guard hash == ref.digest else { throw DriveError.invalidData }
         let wire = try decode(ContentWire.self, plain)
         let body: DriveV3Content.Body
@@ -208,13 +229,21 @@ enum DriveV3Codec {
 
     // MARK: Heads
 
-    static func seal(_ head: DriveV3Head, _ keys: DriveV3Keys) throws -> DriveV3Sealed {
+    static func seal(
+        _ head: DriveV3Head,
+        _ keys: DriveV3Keys,
+        keyVersion: Int = 1
+    ) throws -> DriveV3Sealed {
         guard (1...maximumSequence).contains(head.sequence) else { throw DriveError.tooLarge }
-        return try record(encode(head), .head, key: headKey(head.sequence), keys)
+        return try record(encode(head), .head, key: headKey(head.sequence), keys, keyVersion: keyVersion)
     }
 
     static func head(_ record: ATProtocolUnknown, key: String, _ keys: DriveV3Keys) throws -> DriveV3Head {
-        let head = try decode(DriveV3Head.self, open(record, .head, key: key, keys).plain)
+        try head(record, key: key, DriveV3KeyRing(single: keys))
+    }
+
+    static func head(_ record: ATProtocolUnknown, key: String, _ keyRing: DriveV3KeyRing) throws -> DriveV3Head {
+        let head = try decode(DriveV3Head.self, open(record, .head, key: key, keyRing).plain)
         guard (1...maximumSequence).contains(head.sequence), headKey(head.sequence) == key,
               head.count >= 0, head.digest.count == 32, head.history.isValid else { throw DriveError.invalidData }
         return head
@@ -238,11 +267,17 @@ enum DriveV3Codec {
     // MARK: The shared record shape
 
     private static func record(
-        _ plain: Data, _ kind: DriveV3Kind, key: String, blobs: [Blob]? = nil, _ keys: DriveV3Keys
+        _ plain: Data,
+        _ kind: DriveV3Kind,
+        key: String,
+        blobs: [Blob]? = nil,
+        _ keys: DriveV3Keys,
+        keyVersion: Int = 1
     ) throws -> DriveV3Sealed {
+        guard keyVersion >= 1 else { throw DriveError.invalidData }
         let sealed = try keys.seal(plain, kind, key: key)
         var fields: [String: ATProtoData] = [
-            "$type": .string(kind.collection), "v": .integer(3), "key": .integer(1),
+            "$type": .string(kind.collection), "v": .integer(3), "key": .integer(keyVersion),
             "sealed": .bytes(Bytes(data: sealed)),
         ]
         if let blobs { fields["blobs"] = try .array(blobs.map(blobData)) }
@@ -252,20 +287,24 @@ enum DriveV3Codec {
     }
 
     private static func open(
-        _ record: ATProtocolUnknown, _ kind: DriveV3Kind, key: String, _ keys: DriveV3Keys
-    ) throws -> (plain: Data, hash: Data, blobs: [Blob]) {
+        _ record: ATProtocolUnknown, _ kind: DriveV3Kind, key: String, _ keyRing: DriveV3KeyRing
+    ) throws -> (plain: Data, hash: Data, blobs: [Blob], keys: DriveV3Keys) {
         guard case .object(let fields) = try? record.toData(),
               fields["$type"]?.stringValue == kind.collection,
-              fields["v"]?.intValue == 3, fields["key"]?.intValue == 1,
+              fields["v"]?.intValue == 3,
+              let keyVersion = fields["key"]?.intValue, keyVersion >= 1,
               case .bytes(let sealed) = fields["sealed"]
         else { throw DriveError.invalidData }
+        guard let keys = keyRing.keys(for: keyVersion) else {
+            throw keyRing.missingEpochError(for: keyVersion)
+        }
         var blobs: [Blob] = []
         if let field = fields["blobs"] {
             guard case .array(let values) = field else { throw DriveError.invalidData }
             blobs = try values.map(blob)
         }
         let plain = try keys.open(sealed.data, kind, key: key)
-        return (plain, Data(SHA256.hash(data: sealed.data)), blobs)
+        return (plain, Data(SHA256.hash(data: sealed.data)), blobs, keys)
     }
 
     private static func blobData(_ blob: Blob) throws -> ATProtoData {
