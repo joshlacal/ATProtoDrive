@@ -2,6 +2,7 @@ import Foundation
 import FileProvider
 import Security
 import Testing
+import UIKit
 @testable import DriveMobile
 
 struct DriveTestDirectory {
@@ -46,6 +47,19 @@ struct MobileFilesTests {
         }
         MainActor.assertIsolated()
         #expect(result == callback)
+    }
+
+    /// Runs inside the real app, after its first screen has settled.
+    @MainActor
+    @Test func signInHasAWindowToOpenFrom() async throws {
+        let coordinator = ASWebAuthenticationSessionCoordinator.shared
+        for _ in 0..<100 where coordinator.activeWindow == nil {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try await Task.sleep(for: .seconds(1))
+        let window = try #require(coordinator.activeWindow)
+        #expect(window.isKeyWindow)
+        #expect(window.windowScene?.activationState == .foregroundActive)
     }
 
     @Test func accessGroupsMustBeExplicit() {

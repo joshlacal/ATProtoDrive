@@ -24,8 +24,16 @@ public final class ASWebAuthenticationSessionCoordinator: NSObject, OAuthSession
     public static let shared = ASWebAuthenticationSessionCoordinator()
 
     #if os(iOS)
-    weak var presentingWindow: UIWindow?
     private var sessionWindow: UIWindow?
+
+    /// The window in use right now. Looked up for each sign-in, because SwiftUI can
+    /// replace any view that remembers its window.
+    var activeWindow: UIWindow? {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive && $0.keyWindow != nil }?
+            .keyWindow
+    }
     #endif
 
     private var activeSession: ASWebAuthenticationSession?
@@ -41,8 +49,7 @@ public final class ASWebAuthenticationSessionCoordinator: NSObject, OAuthSession
         }
 
         #if os(iOS)
-        guard activeSession == nil, let window = presentingWindow, window.isKeyWindow,
-              window.windowScene?.activationState == .foregroundActive else {
+        guard activeSession == nil, let window = activeWindow else {
             throw DriveOAuthError.sessionStartFailed
         }
         sessionWindow = window
