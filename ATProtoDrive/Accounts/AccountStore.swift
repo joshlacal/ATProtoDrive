@@ -268,9 +268,11 @@ public final class AccountStore {
 
     public var activeAccountID: String? {
         didSet {
+            #if !os(iOS)
             if let previous = oldValue, previous != activeAccountID {
                 Task { await DriveShareSummaryCache.shared.evictAll(for: previous) }
             }
+            #endif
         }
     }
     public var onAccountRemoved: (@MainActor (String) async -> Void)?

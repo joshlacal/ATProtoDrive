@@ -873,6 +873,7 @@ struct DriveFileProviderEngineTests {
         #expect(await stateStore.hasSnapshot(forGeneration: catalog.revision, stateVersion: page2.syncAnchor.stateVersion))
     }
 
+    #if os(macOS)
     @Test func catalogLevelConflictReconcilesAcrossReplicaDomainStateAndSharedConfig() async throws {
         let dir = try DriveTestDirectory()
         defer { dir.cleanUp() }
@@ -949,6 +950,7 @@ struct DriveFileProviderEngineTests {
         #expect(await stateStore.currentAnchor(generation: resolvedSnapshot.catalog.revision).conflictFlag == false)
         #expect(configStore.loadStatus(for: domainID)?.state == .upToDate)
     }
+    #endif
 
     private func makeTestPDFData() throws -> Data {
         let output = NSMutableData()

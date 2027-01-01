@@ -8,6 +8,8 @@
 
 /* Begin PBXBuildFile section */
 		0CE9A1B90BC2AE0C39A0FF70 /* DriveFileProviderEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 16102935E7AEA97FCA20489A /* DriveFileProviderEngine.swift */; };
+		7C1D0A52E4B94F1E9A3D6B02 /* DriveTrustPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C1D0A52E4B94F1E9A3D6B01 /* DriveTrustPolicy.swift */; };
+		7C1D0A52E4B94F1E9A3D6B03 /* DriveTrustPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C1D0A52E4B94F1E9A3D6B01 /* DriveTrustPolicy.swift */; };
 		0FF285FBAF045D159F310A4B /* DriveFileProviderEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 16102935E7AEA97FCA20489A /* DriveFileProviderEngine.swift */; };
 		1601A2448344012A653D9814 /* DriveMerge.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9D90AF805762A7B8A4DD2CC /* DriveMerge.swift */; };
 		160B4327458C32BCAEFD48A1 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 207811154C32FEE6C66B0D80 /* Foundation.framework */; };
@@ -159,6 +161,7 @@
 		D220BA848C705FA33613B09F /* DriveSharedFolder.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DriveSharedFolder.swift; path = ATProtoDrive/Drive/V3/DriveSharedFolder.swift; sourceTree = "<group>"; };
 		D3C999BC55A3E14BD7D91F6C /* DriveV3Host.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DriveV3Host.swift; path = ATProtoDrive/Drive/V3/DriveV3Host.swift; sourceTree = "<group>"; };
 		D8CA09404D78E3838E86B278 /* DriveV3PetrelHost.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DriveV3PetrelHost.swift; path = ATProtoDrive/Drive/V3/DriveV3PetrelHost.swift; sourceTree = "<group>"; };
+		7C1D0A52E4B94F1E9A3D6B01 /* DriveTrustPolicy.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DriveTrustPolicy.swift; path = ATProtoDrive/Drive/DriveTrustPolicy.swift; sourceTree = "<group>"; };
 		DA0EE471756ABBABE88E4F2C /* DriveSpaceVault.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DriveSpaceVault.swift; path = ATProtoDrive/Drive/DriveSpaceVault.swift; sourceTree = "<group>"; };
 		DFC2396A83CBEDCB4738CD61 /* DriveLocator.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DriveLocator.swift; path = ATProtoDrive/Drive/DriveLocator.swift; sourceTree = "<group>"; };
 		E9D90AF805762A7B8A4DD2CC /* DriveMerge.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DriveMerge.swift; path = ATProtoDrive/Drive/DriveMerge.swift; sourceTree = "<group>"; };
@@ -242,6 +245,7 @@
 				55EA1CFD64F966A2D9E93F30 /* DriveReplica.swift */,
 				0A29EB37465C476BFBEA4A16 /* SpaceDriveStorage.swift */,
 				DA0EE471756ABBABE88E4F2C /* DriveSpaceVault.swift */,
+				7C1D0A52E4B94F1E9A3D6B01 /* DriveTrustPolicy.swift */,
 				044389313AD15010AD1A2A21 /* DriveSharedContainer.swift */,
 				C7593ABC0A5035D689021026 /* DriveCrossProcessLock.swift */,
 				F63F95A12F0D547EDD8C2A11 /* DriveSharedConfig.swift */,
@@ -457,6 +461,7 @@
 				28F7EEDD78CC8CFEB8420979 /* DriveReplica.swift in Sources */,
 				A0E8A3578BE9FC98A17460B9 /* SpaceDriveStorage.swift in Sources */,
 				D6BBBAD8DEDA9F575FE2F1EC /* DriveSpaceVault.swift in Sources */,
+				7C1D0A52E4B94F1E9A3D6B02 /* DriveTrustPolicy.swift in Sources */,
 				51CAE8896502950D520670EF /* DriveSharedContainer.swift in Sources */,
 				FB2C6C21E94E4873A5B25167 /* DriveCrossProcessLock.swift in Sources */,
 				AEFFFF09A9C6AAED761277E1 /* DriveSharedConfig.swift in Sources */,
@@ -501,6 +506,7 @@
 				97443DD422AA1127649E56A9 /* DriveReplica.swift in Sources */,
 				ACBAE6A580BB06F230C6BE68 /* SpaceDriveStorage.swift in Sources */,
 				DD8162EE48C95770E5E7EBBA /* DriveSpaceVault.swift in Sources */,
+				7C1D0A52E4B94F1E9A3D6B03 /* DriveTrustPolicy.swift in Sources */,
 				B3FE15795F1124C99BD20FF0 /* DriveSharedContainer.swift in Sources */,
 				8CA05F007293C18859C784FC /* DriveCrossProcessLock.swift in Sources */,
 				256E3BCC4A1FAB2958F3AE87 /* DriveSharedConfig.swift in Sources */,

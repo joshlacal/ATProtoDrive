@@ -1,4 +1,6 @@
+#if os(macOS)
 import CoreServices
+#endif
 import Darwin
 import Foundation
 import UniformTypeIdentifiers
@@ -90,8 +92,9 @@ enum DriveQuarantine {
 
     /// Applies the standard macOS `com.apple.quarantine` extended attribute to a materialized file
     /// using LaunchServices `quarantineProperties` (sandbox-compatible) and verifies persistence
-    /// via `getxattr`.
+    /// via `getxattr`. iOS has no quarantine attribute or Gatekeeper, so there is nothing to apply.
     static func applyAttribute(to fileURL: URL) throws {
+        #if os(macOS)
         var targetURL = fileURL
         var resourceValues = URLResourceValues()
         resourceValues.quarantineProperties = [
@@ -122,6 +125,7 @@ enum DriveQuarantine {
                 reason: reason
             )
         }
+        #endif
     }
 
     /// Applies and verifies `com.apple.quarantine` on `fileURL`. If quarantine fails,
