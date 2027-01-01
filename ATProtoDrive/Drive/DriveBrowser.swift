@@ -109,6 +109,42 @@ enum DriveCriterion: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum DriveSearchScope: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case thisFolder = "This folder"
+    case thisWorkspace = "This workspace"
+    case allWorkspaces = "All workspaces"
+    var id: Self { self }
+}
+
+enum DriveDateRange: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case anyTime = "Any time"
+    case today = "Today"
+    case last7Days = "Last 7 days"
+    case last30Days = "Last 30 days"
+    case thisYear = "This year"
+    var id: Self { self }
+
+    var chipTitle: String { "Modified: \(rawValue)" }
+
+    func matches(_ item: DriveItem, now: Date = Date(), calendar: Calendar = .current) -> Bool {
+        let date = item.trashedAt ?? item.modified
+        switch self {
+        case .anyTime:
+            return true
+        case .today:
+            return calendar.isDate(date, inSameDayAs: now)
+        case .last7Days:
+            guard let cutoff = calendar.date(byAdding: .day, value: -7, to: now) else { return true }
+            return date >= cutoff
+        case .last30Days:
+            guard let cutoff = calendar.date(byAdding: .day, value: -30, to: now) else { return true }
+            return date >= cutoff
+        case .thisYear:
+            return calendar.component(.year, from: date) == calendar.component(.year, from: now)
+        }
+    }
+}
+
 struct DriveOrder: SortComparator, Sendable {
     let field: DriveSort
     var order: SortOrder = .forward
@@ -148,19 +184,73 @@ struct DriveQuery: Equatable, Sendable {
     var search = ""
     var filter: DriveFilter = .all
     var criterion: DriveCriterion = .any
-    var searchInFolder = false
+    var dateRange: DriveDateRange = .anyTime
+    var searchScope: DriveSearchScope = .thisWorkspace
     var sort: DriveSort = .name
     var ascending = true
 
+    init(
+        folder: UUID? = nil,
+        section: DriveSection = .files,
+        search: String = "",
+        filter: DriveFilter = .all,
+        criterion: DriveCriterion = .any,
+        dateRange: DriveDateRange = .anyTime,
+        searchScope: DriveSearchScope = .thisWorkspace,
+        sort: DriveSort = .name,
+        ascending: Bool = true
+    ) {
+        self.folder = folder
+        self.section = section
+        self.search = search
+        self.filter = filter
+        self.criterion = criterion
+        self.dateRange = dateRange
+        self.searchScope = searchScope
+        self.sort = sort
+        self.ascending = ascending
+    }
+
+    init(
+        folder: UUID? = nil,
+        section: DriveSection = .files,
+        search: String = "",
+        filter: DriveFilter = .all,
+        criterion: DriveCriterion = .any,
+        dateRange: DriveDateRange = .anyTime,
+        searchInFolder: Bool,
+        sort: DriveSort = .name,
+        ascending: Bool = true
+    ) {
+        self.init(
+            folder: folder,
+            section: section,
+            search: search,
+            filter: filter,
+            criterion: criterion,
+            dateRange: dateRange,
+            searchScope: searchInFolder ? .thisFolder : .thisWorkspace,
+            sort: sort,
+            ascending: ascending
+        )
+    }
+
+    var searchInFolder: Bool {
+        get { searchScope == .thisFolder }
+        set { searchScope = newValue ? .thisFolder : .thisWorkspace }
+    }
+
     var term: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    var hasFilters: Bool { filter != .all || criterion != .any }
+    var hasFilters: Bool { filter != .all || criterion != .any || dateRange != .anyTime }
     var showsLocation: Bool { section != .files || !term.isEmpty }
-    var scopedFolder: UUID? { section == .files && searchInFolder && !term.isEmpty ? folder : nil }
+    var scopedFolder: UUID? { section == .files && searchScope == .thisFolder && !term.isEmpty ? folder : nil }
+    var isCrossWorkspaceSearch: Bool { section == .files && searchScope == .allWorkspaces && !term.isEmpty }
 
     mutating func clearFilters() {
         filter = .all
         criterion = .any
+        dateRange = .anyTime
     }
 
     var sortOrder: [DriveOrder] {
@@ -172,11 +262,28 @@ struct DriveQuery: Equatable, Sendable {
         }
     }
 
-    func results(in catalog: DriveCatalog) -> [DriveItem] {
-        results(in: catalog, index: DriveCatalogIndex(catalog: catalog))
+    func results(
+        in catalog: DriveCatalog,
+        now: Date = Date(),
+        calendar: Calendar = .current,
+        contentMatchIDs: Set<UUID> = []
+    ) -> [DriveItem] {
+        results(
+            in: catalog,
+            index: DriveCatalogIndex(catalog: catalog),
+            now: now,
+            calendar: calendar,
+            contentMatchIDs: contentMatchIDs
+        )
     }
 
-    func results(in catalog: DriveCatalog, index: DriveCatalogIndex) -> [DriveItem] {
+    func results(
+        in catalog: DriveCatalog,
+        index: DriveCatalogIndex,
+        now: Date = Date(),
+        calendar: Calendar = .current,
+        contentMatchIDs: Set<UUID> = []
+    ) -> [DriveItem] {
         let text = term, scope = scopedFolder
         let candidates: [DriveItem]
         switch section {
@@ -200,8 +307,12 @@ struct DriveQuery: Equatable, Sendable {
             candidates = index.activeStarred
         }
         let items = candidates.filter { item in
-            if !text.isEmpty && !item.name.localizedStandardContains(text) { return false }
-            return criterion.matches(item) && index.matches(filter, item: item)
+            if !text.isEmpty && !item.name.localizedStandardContains(text) && !contentMatchIDs.contains(item.id) {
+                return false
+            }
+            return criterion.matches(item)
+                && dateRange.matches(item, now: now, calendar: calendar)
+                && index.matches(filter, item: item)
         }
         let comparator = DriveOrder(field: sort, order: ascending ? .forward : .reverse)
         return items.sorted { a, b in
@@ -686,6 +797,9 @@ final class DriveBrowser {
     }
     var onSessionNavigation: (@MainActor (_ transition: BrowserSession.NavigationTransition) -> Void)?
     private(set) var visible: [DriveItem] = []
+    private(set) var crossWorkspaceResults: [DriveWorkspaceSearchResult] = []
+    private(set) var omittedLockedWorkspaceCount = 0
+    private(set) var localContentMatchIDs: Set<UUID> = []
     private(set) var catalogIndex = DriveCatalogIndex.empty
     private(set) var catalog = DriveCatalog() {
         didSet {
@@ -708,6 +822,7 @@ final class DriveBrowser {
     @ObservationIgnored private var catalogVersion: UInt64 = 0
     @ObservationIgnored private var queryGeneration: UInt64 = 0
     @ObservationIgnored private var queryTask: Task<Void, Never>?
+    @ObservationIgnored private var contentSearchTask: Task<Void, Never>?
     var query = DriveQuery() {
         didSet {
             guard !suppressingQueryRefresh else { return }
@@ -991,9 +1106,52 @@ final class DriveBrowser {
         suppressingSearchDebounce = false
     }
 
+    var searchWorkspace: DriveSearchWorkspace {
+        if let teamDrive, let account {
+            return .teamDrive(
+                accountDID: account.id,
+                spaceURI: teamDrive.spaceURI,
+                title: teamDrive.displayTitle,
+                handle: account.handle
+            )
+        }
+        if readOnly, let account {
+            let shareURI = spaceStorage?.spaceURI ?? driveIdentity
+            return .sharedDrive(
+                accountDID: account.id,
+                shareURI: shareURI,
+                title: "Shared with Me",
+                handle: account.handle
+            )
+        }
+        if let account {
+            return .personalDrive(
+                accountDID: account.id,
+                handle: account.handle,
+                isEncrypted: isEncrypted
+            )
+        }
+        return .local(
+            rootPath: library.disk.root.standardizedFileURL.path,
+            isSample: library.isSample
+        )
+    }
+
+    var localSearchReader: (any DriveBlockStorage)? {
+        if let disk = source as? DiskDriveStorage {
+            return disk
+        }
+        if let replica, offlineStatus != nil {
+            return replica
+        }
+        return nil
+    }
+
     private func cancelPendingQuery() {
         queryTask?.cancel()
         queryTask = nil
+        contentSearchTask?.cancel()
+        contentSearchTask = nil
         queryGeneration &+= 1
         isSearching = false
     }
@@ -1060,7 +1218,15 @@ final class DriveBrowser {
         suppressingQueryRefresh = true
         query = targetQuery
         suppressingQueryRefresh = false
-        applyVisible(results)
+        if targetQuery.isCrossWorkspaceSearch {
+            refreshCrossWorkspaceResults()
+        } else {
+            crossWorkspaceResults = []
+            omittedLockedWorkspaceCount = 0
+            localContentMatchIDs = []
+            applyVisible(results)
+            scheduleLocalContentSearch(for: targetQuery, excludingIDs: Set(results.map(\.id)))
+        }
     }
 
     private func setCatalog(_ latest: DriveCatalog, index: DriveCatalogIndex? = nil) {
@@ -1075,6 +1241,14 @@ final class DriveBrowser {
     private func install(_ latest: DriveCatalog, index: DriveCatalogIndex? = nil) {
         let pendingSearch = searchText != query.search ? searchText : nil
         setCatalog(latest, index: index)
+        if !vaultLocked {
+            library.searchIndex.register(
+                workspace: searchWorkspace,
+                catalog: latest,
+                index: catalogIndex,
+                localReader: localSearchReader
+            )
+        }
         if let folder = query.folder, (try? latest.folder(folder)) == nil {
             query.folder = nil
         }
@@ -1091,7 +1265,95 @@ final class DriveBrowser {
     }
 
     private func refreshVisible() {
-        applyVisible(query.results(in: catalog, index: catalogIndex))
+        contentSearchTask?.cancel()
+        contentSearchTask = nil
+        if query.isCrossWorkspaceSearch {
+            refreshCrossWorkspaceResults()
+            return
+        }
+        crossWorkspaceResults = []
+        omittedLockedWorkspaceCount = 0
+        localContentMatchIDs = []
+        let results = query.results(in: catalog, index: catalogIndex)
+        applyVisible(results)
+        if !query.term.isEmpty {
+            scheduleLocalContentSearch(for: query, excludingIDs: Set(results.map(\.id)))
+        }
+    }
+
+    private func refreshCrossWorkspaceResults() {
+        let currentQuery = query
+        let response = library.searchIndex.searchNames(
+            query: currentQuery.term,
+            filter: currentQuery.filter,
+            criterion: currentQuery.criterion,
+            dateRange: currentQuery.dateRange,
+            sort: currentQuery.sort,
+            ascending: currentQuery.ascending
+        )
+        crossWorkspaceResults = response.results
+        omittedLockedWorkspaceCount = response.omittedLockedCount
+        let existingIDs = Set(response.results.map(\.id))
+        let debounce = searchDebounce
+        let searchIndex = library.searchIndex
+        contentSearchTask = Task { [weak self] in
+            if debounce > .zero {
+                try? await Task.sleep(for: debounce)
+            }
+            guard !Task.isCancelled else { return }
+            let contentMatches = await searchIndex.searchLocalContentResults(
+                query: currentQuery.term,
+                filter: currentQuery.filter,
+                criterion: currentQuery.criterion,
+                dateRange: currentQuery.dateRange,
+                excludingIDs: existingIDs,
+                limit: 25
+            )
+            guard !Task.isCancelled, let self, self.query == currentQuery else { return }
+            guard !contentMatches.isEmpty else { return }
+            let seen = Set(self.crossWorkspaceResults.map(\.id))
+            let additions = contentMatches.filter { !seen.contains($0.id) }
+            if !additions.isEmpty {
+                self.crossWorkspaceResults.append(contentsOf: additions)
+            }
+        }
+    }
+
+    private func scheduleLocalContentSearch(for targetQuery: DriveQuery, excludingIDs: Set<UUID>) {
+        guard !targetQuery.term.isEmpty,
+              !targetQuery.isCrossWorkspaceSearch,
+              let reader = localSearchReader else {
+            return
+        }
+        let snapshot = catalog
+        let index = catalogIndex
+        let expectedVersion = catalogVersion
+        let debounce = searchDebounce
+        contentSearchTask = Task { [weak self] in
+            if debounce > .zero {
+                try? await Task.sleep(for: debounce)
+            }
+            guard !Task.isCancelled else { return }
+            let matched = await Task.detached(priority: .utility) {
+                await DriveLocalTextContentMatcher.matchingItemIDs(
+                    in: snapshot,
+                    index: index,
+                    query: targetQuery,
+                    reader: reader,
+                    excludingIDs: excludingIDs
+                )
+            }.value
+            guard !Task.isCancelled,
+                  let self,
+                  self.query == targetQuery,
+                  self.catalogVersion == expectedVersion,
+                  !matched.isEmpty else {
+                return
+            }
+            self.localContentMatchIDs = matched
+            let combined = targetQuery.results(in: snapshot, index: index, contentMatchIDs: matched)
+            self.applyVisible(combined)
+        }
     }
 
     private func applyVisible(_ results: [DriveItem]) {
@@ -1834,6 +2096,7 @@ final class DriveBrowser {
         loaded = false
         vaultLocked = true
         isEncrypted = true
+        library.searchIndex.markLocked(workspaceID: searchWorkspace.id, title: searchWorkspace.title)
         setCatalog(DriveCatalog(), index: .empty)
         selection = []
     }

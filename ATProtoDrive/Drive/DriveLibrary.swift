@@ -8,6 +8,7 @@ import Petrel
 final class DriveLibrary {
     let disk: DiskDriveStorage
     let backups: DriveBackupShelf
+    let searchIndex = DriveWorkspaceSearchIndex()
     private(set) var backupGeneration = 0
     private let offlineRoot: URL
     private struct TeamDriveCacheKey: Hashable {
@@ -157,6 +158,30 @@ final class DriveLibrary {
     func backupsChanged() { backupGeneration += 1 }
 
     func token(_ accountID: String?) -> Int { changes[accountID ?? "local"] ?? 0 }
+
+    /// Lazily loads the local On My Mac catalog into the in-memory `searchIndex`
+    /// if it has not been registered yet. On My Mac is never vault-locked.
+    func ensureLocalIndexLoaded() async {
+        let workspace = DriveSearchWorkspace.local(
+            rootPath: disk.root.standardizedFileURL.path,
+            isSample: isSample
+        )
+        let localDisk = disk
+        guard let catalog = try? await Task.detached(priority: .utility, operation: {
+            try await localDisk.load()
+        }).value else {
+            return
+        }
+        let index = await Task.detached(priority: .utility) {
+            catalog.items.isEmpty ? .empty : DriveCatalogIndex(catalog: catalog)
+        }.value
+        searchIndex.register(
+            workspace: workspace,
+            catalog: catalog,
+            index: index,
+            localReader: disk
+        )
+    }
 }
 
 extension DriveStartOver {

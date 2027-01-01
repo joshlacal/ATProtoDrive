@@ -1235,7 +1235,13 @@ extension DriveWorkspace {
             )
         }
         return Group {
-            if items.isEmpty { emptyView }
+            if model.query.isCrossWorkspaceSearch {
+                if model.crossWorkspaceResults.isEmpty {
+                    emptyView
+                } else {
+                    crossWorkspaceTable(model.crossWorkspaceResults)
+                }
+            } else if items.isEmpty { emptyView }
             else if grid { tiles(items) }
             else {
                 ScrollViewReader { scroll in
@@ -1299,6 +1305,14 @@ extension DriveWorkspace {
         .onKeyPress(.return) {
             guard !searching, model.inlineRename == nil, model.dialog == nil,
                   !(NSApp.keyWindow?.firstResponder is NSTextView) else { return .ignored }
+            if model.query.isCrossWorkspaceSearch {
+                guard let selectedID = crossWorkspaceSelection,
+                      let result = model.crossWorkspaceResults.first(where: { $0.id == selectedID }) else {
+                    return .ignored
+                }
+                openCrossWorkspaceResult(result)
+                return .handled
+            }
             if let selected = model.selected, model.canInlineRename(selected) {
                 model.beginInlineRename(selected, surface: .canvas)
                 return .handled
@@ -1312,6 +1326,101 @@ extension DriveWorkspace {
     private func scrollToSearchResult(_ scroll: ScrollViewProxy) {
         if filesFocused, !model.query.term.isEmpty, let item = model.selected {
             scroll.scrollTo(item.id)
+        }
+    }
+
+    private func openCrossWorkspaceResult(_ result: DriveWorkspaceSearchResult) {
+        searching = false
+        crossWorkspaceSelection = nil
+        session.navigate(to: result.targetPath)
+    }
+
+    private struct DriveWorkspaceSearchOrder: SortComparator, Sendable {
+        var field: DriveSort
+        var order: SortOrder = .forward
+
+        func compare(_ lhs: DriveWorkspaceSearchResult, _ rhs: DriveWorkspaceSearchResult) -> ComparisonResult {
+            DriveOrder(field: field, order: order).compare(lhs.item, rhs.item)
+        }
+    }
+
+    private func crossWorkspaceTable(_ results: [DriveWorkspaceSearchResult]) -> some View {
+        let sortOrder = Binding<[DriveWorkspaceSearchOrder]>(
+            get: {
+                [DriveWorkspaceSearchOrder(field: model.query.sort, order: model.query.ascending ? .forward : .reverse)]
+            },
+            set: { newOrder in
+                guard let first = newOrder.first else { return }
+                model.query.sort = first.field
+                model.query.ascending = first.order == .forward
+            }
+        )
+        return Table(results, selection: $crossWorkspaceSelection, sortOrder: sortOrder) {
+            TableColumn("Name", sortUsing: DriveWorkspaceSearchOrder(field: .name)) { result in
+                HStack(spacing: 9) {
+                    DriveIcon(item: result.item, size: 26)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(result.item.name)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(result.provenanceSubtitle)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    if result.matchedByContent {
+                        Text("Matches content")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(minHeight: 38)
+            }.width(min: 180, ideal: 260)
+            TableColumn("Kind", sortUsing: DriveWorkspaceSearchOrder(field: .kind)) { result in
+                let label = result.item.typeLabel
+                Text(verbatim: label)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .help(label)
+            }.width(min: 70, ideal: 100, max: 220)
+            TableColumn("Date modified", sortUsing: DriveWorkspaceSearchOrder(field: .date)) { result in
+                let date = result.item.modified
+                ViewThatFits(in: .horizontal) {
+                    Text(date, format: .dateTime.month(.abbreviated).day().year().hour().minute())
+                    Text(date, format: .dateTime.month(.abbreviated).day().year())
+                    Text(date, format: .dateTime.month(.twoDigits).day(.twoDigits).year(.twoDigits))
+                }
+                .lineLimit(1)
+                .foregroundStyle(.secondary)
+                .help(date.formatted(date: .complete, time: .standard))
+            }.width(min: 100, ideal: 135, max: 220)
+            TableColumn("Size", sortUsing: DriveWorkspaceSearchOrder(field: .size)) { result in
+                let label = result.item.displaySize
+                Text(verbatim: label)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .help(label)
+            }.width(min: 60, ideal: 84, max: 124)
+        }
+        .focused($filesFocused)
+        .tableStyle(.inset(alternatesRowBackgrounds: false))
+        .contextMenu(forSelectionType: String.self) { selected in
+            if let id = selected.first,
+               let result = results.first(where: { $0.id == id }) {
+                Button("Open in \(result.workspace.title)") {
+                    openCrossWorkspaceResult(result)
+                }
+            }
+        } primaryAction: { selected in
+            if let id = selected.first,
+               let result = results.first(where: { $0.id == id }) {
+                openCrossWorkspaceResult(result)
+            }
         }
     }
 
@@ -1452,7 +1561,9 @@ extension DriveWorkspace {
         } actions: {
             if filtered {
                 if model.query.scopedFolder != nil {
-                    Button("Search All Files") { model.query.searchInFolder = false }.buttonStyle(.borderedProminent)
+                    Button("Search This Workspace") { model.query.searchScope = .thisWorkspace }.buttonStyle(.borderedProminent)
+                } else if model.query.searchScope == .thisWorkspace && !model.query.term.isEmpty && model.query.section == .files {
+                    Button("Search All Workspaces") { model.query.searchScope = .allWorkspaces }.buttonStyle(.borderedProminent)
                 }
                 if model.query.hasFilters {
                     Button("Clear Filters") { model.query.clearFilters() }
@@ -1527,11 +1638,21 @@ extension DriveWorkspace {
                     }
                     Divider().frame(height: 14)
                 }
-                if !compactControls || model.selection.isEmpty {
-                    Text("\(visible.count) \(visible.count == 1 ? "item" : "items")").monospacedDigit()
-                }
-                if !model.selection.isEmpty {
-                    Text("\(compactControls ? "" : "·  ")\(model.selection.count) selected").monospacedDigit()
+                if model.query.isCrossWorkspaceSearch {
+                    let count = model.crossWorkspaceResults.count
+                    Text("\(count) \(count == 1 ? "item" : "items") across workspaces").monospacedDigit()
+                    if model.omittedLockedWorkspaceCount > 0 {
+                        let locked = model.omittedLockedWorkspaceCount
+                        Text("·  \(locked) locked \(locked == 1 ? "vault" : "vaults") excluded")
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    if !compactControls || model.selection.isEmpty {
+                        Text("\(visible.count) \(visible.count == 1 ? "item" : "items")").monospacedDigit()
+                    }
+                    if !model.selection.isEmpty {
+                        Text("\(compactControls ? "" : "·  ")\(model.selection.count) selected").monospacedDigit()
+                    }
                 }
                 if let mutation = model.activeMutationLabel {
                     Divider().frame(height: 14)
@@ -1862,11 +1983,19 @@ private struct DriveTableNameCell: View {
                         .truncationMode(.middle)
                 }
                 if let locationPath {
-                    Text(locationPath)
-                        .lineLimit(1)
-                        .truncationMode(.head)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        Text(locationPath)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if model.localContentMatchIDs.contains(item.id) {
+                            Text("· Matches content")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
                 }
             }
             Spacer(minLength: 4)

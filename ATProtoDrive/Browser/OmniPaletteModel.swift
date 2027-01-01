@@ -16,8 +16,8 @@ public enum OmniPaletteIntent: Hashable, Sendable {
         switch self {
         case .general:
             showDeveloperTools
-                ? "Go to a location, handle, DID, or at:space/ URI…"
-                : "Go to a Drive location or paste a share link…"
+                ? "Search files, locations, handles, DIDs, or at:space/ URIs…"
+                : "Search files, Drive locations, or paste a share link…"
         case .openPublicRepository:
             "Enter a handle or DID (e.g. alice.bsky.social, did:plc:…)…"
         case .openSpace:
@@ -92,10 +92,101 @@ public enum OmniSpaceDestination: Equatable, Sendable {
 }
 
 public enum OmniPaletteRowID: Hashable, Sendable {
+    case driveFile(String)
     case location(BrowserSource)
     case openPublicRepository(String)
     case signInAccount(String)
     case openSpace(String)
+}
+
+public struct OmniDriveFileMatch: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let itemID: UUID
+    public let parentFolderID: UUID?
+    public let name: String
+    public let isFolder: Bool
+    public let fileExtension: String
+    public let typeLabel: String
+    public let workspaceID: String
+    public let workspaceTitle: String
+    public let folderPath: String
+    public let matchedByContent: Bool
+    public let targetPath: BrowserPath
+
+    public init(
+        id: String,
+        itemID: UUID,
+        parentFolderID: UUID?,
+        name: String,
+        isFolder: Bool,
+        fileExtension: String,
+        typeLabel: String,
+        workspaceID: String,
+        workspaceTitle: String,
+        folderPath: String,
+        matchedByContent: Bool,
+        targetPath: BrowserPath
+    ) {
+        self.id = id
+        self.itemID = itemID
+        self.parentFolderID = parentFolderID
+        self.name = name
+        self.isFolder = isFolder
+        self.fileExtension = fileExtension
+        self.typeLabel = typeLabel
+        self.workspaceID = workspaceID
+        self.workspaceTitle = workspaceTitle
+        self.folderPath = folderPath
+        self.matchedByContent = matchedByContent
+        self.targetPath = targetPath
+    }
+
+    public var provenanceSubtitle: String {
+        if folderPath.isEmpty {
+            return workspaceTitle
+        }
+        return "\(workspaceTitle) · \(folderPath)"
+    }
+
+    public var symbolName: String {
+        if isFolder { return "folder.fill" }
+        switch fileExtension.lowercased() {
+        case "md", "markdown", "txt", "rtf", "log", "json", "csv", "yaml", "yml", "pdf":
+            return "doc.text.fill"
+        case "png", "jpg", "jpeg", "gif", "heic", "webp", "svg":
+            return "photo.fill"
+        case "mp4", "mov", "mkv", "webm":
+            return "film.fill"
+        case "mp3", "m4a", "wav", "flac":
+            return "waveform"
+        case "zip", "tar", "gz", "dmg":
+            return "archivebox.fill"
+        default:
+            return "doc.fill"
+        }
+    }
+}
+
+public struct OmniDriveSearchResponse: Equatable, Sendable {
+    public let matches: [OmniDriveFileMatch]
+    public let omittedLockedWorkspaceCount: Int
+
+    public init(matches: [OmniDriveFileMatch], omittedLockedWorkspaceCount: Int) {
+        self.matches = matches
+        self.omittedLockedWorkspaceCount = omittedLockedWorkspaceCount
+    }
+
+    public static let empty = OmniDriveSearchResponse(matches: [], omittedLockedWorkspaceCount: 0)
+}
+
+@MainActor
+public protocol OmniDriveFileSearching: AnyObject {
+    func searchFilenames(query: String, limit: Int) -> OmniDriveSearchResponse
+    func searchLocalContent(
+        query: String,
+        excludingIDs: Set<String>,
+        limit: Int
+    ) async -> [OmniDriveFileMatch]
 }
 
 public enum OmniResolutionAction: Identifiable, Hashable, Sendable {
@@ -176,6 +267,8 @@ public final class OmniPaletteModel {
     public private(set) var extractedIdentifierNote: String?
     public private(set) var normalizedIdentifierQuery: String?
     public private(set) var resolutionState: OmniResolutionState = .idle
+    public private(set) var matchingDriveFiles: [OmniDriveFileMatch] = []
+    public private(set) var omittedLockedWorkspaceCount = 0
 
     public var selectedSpaceAccountDID: String = ""
     public private(set) var activeActionID: UUID?
@@ -206,8 +299,11 @@ public final class OmniPaletteModel {
 
     private var navigableRows: [DriveSidebarRow]
     private let resolver: any ATProtoIdentifierResolving
+    private let driveSearcher: (any OmniDriveFileSearching)?
+    private let driveFileResultLimit = 8
     private let debounceDuration: Duration
     @ObservationIgnored private var resolutionTask: Task<Void, Never>?
+    @ObservationIgnored private var contentSearchTask: Task<Void, Never>?
     @ObservationIgnored private var activeActionTask: Task<Void, Never>?
 
     var currentActionTask: Task<Void, Never>? {
@@ -219,6 +315,7 @@ public final class OmniPaletteModel {
         intent: OmniPaletteIntent = .general,
         showDeveloperTools: Bool = false,
         resolver: any ATProtoIdentifierResolving = ATProtoIdentifierResolver(),
+        driveSearcher: (any OmniDriveFileSearching)? = nil,
         debounceDuration: Duration = .milliseconds(220)
     ) {
         self.navigableRows = rows.filter { $0.section != .utilities }
@@ -226,6 +323,7 @@ public final class OmniPaletteModel {
         self.activeIntent = intent
         self.showDeveloperTools = showDeveloperTools
         self.resolver = resolver
+        self.driveSearcher = driveSearcher
         self.debounceDuration = debounceDuration
     }
 
@@ -448,14 +546,15 @@ public final class OmniPaletteModel {
     }
 
     public var orderedRowIDs: [OmniPaletteRowID] {
+        let fileIDs = matchingDriveFiles.map { OmniPaletteRowID.driveFile($0.id) }
         let locationIDs = groupedLocationSections.flatMap { group in
             group.rows.map { OmniPaletteRowID.location($0.source) }
         }
         let actionIDs = resolutionActions.map(\.id)
         if activeIntent != .general {
-            return actionIDs + locationIDs
+            return actionIDs + fileIDs + locationIDs
         }
-        return locationIDs + actionIDs
+        return fileIDs + locationIDs + actionIDs
     }
 
     public var effectiveHighlightedRowID: OmniPaletteRowID? {
@@ -494,6 +593,21 @@ public final class OmniPaletteModel {
         footerError = nil
         resolutionTask?.cancel()
         resolutionTask = nil
+        contentSearchTask?.cancel()
+        contentSearchTask = nil
+
+        let trimmed = newQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            matchingDriveFiles = []
+            omittedLockedWorkspaceCount = 0
+        } else if let driveSearcher {
+            let response = driveSearcher.searchFilenames(query: trimmed, limit: driveFileResultLimit)
+            matchingDriveFiles = response.matches
+            omittedLockedWorkspaceCount = response.omittedLockedWorkspaceCount
+        } else {
+            matchingDriveFiles = []
+            omittedLockedWorkspaceCount = 0
+        }
 
         let extracted = Self.normalizedIdentifierInput(from: newQuery)
         normalizedIdentifierQuery = extracted.normalized.isEmpty ? nil : extracted.normalized
@@ -503,6 +617,7 @@ public final class OmniPaletteModel {
             detectedIdentifier = nil
             extractedIdentifierNote = nil
             resolutionState = .idle
+            scheduleLocalContentSearch(trimmed: trimmed, rawQuery: newQuery)
             return
         }
 
@@ -548,6 +663,43 @@ public final class OmniPaletteModel {
         }
     }
 
+    private func scheduleLocalContentSearch(trimmed: String, rawQuery: String) {
+        guard let driveSearcher,
+              trimmed.count >= 2,
+              matchingDriveFiles.count < driveFileResultLimit else {
+            return
+        }
+        let delay = debounceDuration
+        let existingIDs = Set(matchingDriveFiles.map(\.id))
+        let remainingLimit = max(1, driveFileResultLimit - matchingDriveFiles.count)
+        contentSearchTask = Task { [weak self] in
+            do {
+                if delay > .zero {
+                    try await Task.sleep(for: delay)
+                }
+                try Task.checkCancellation()
+                let contentMatches = await driveSearcher.searchLocalContent(
+                    query: trimmed,
+                    excludingIDs: existingIDs,
+                    limit: remainingLimit
+                )
+                try Task.checkCancellation()
+                guard let self, self.query == rawQuery, !contentMatches.isEmpty else { return }
+                var merged = self.matchingDriveFiles
+                var seen = Set(merged.map(\.id))
+                for match in contentMatches where seen.insert(match.id).inserted {
+                    merged.append(match)
+                    if merged.count >= self.driveFileResultLimit { break }
+                }
+                self.matchingDriveFiles = merged
+            } catch is CancellationError {
+                return
+            } catch {
+                return
+            }
+        }
+    }
+
     public func moveSelection(delta: Int) {
         let ids = orderedRowIDs
         guard !ids.isEmpty else { return }
@@ -560,6 +712,8 @@ public final class OmniPaletteModel {
     public func cancelPendingResolution() {
         resolutionTask?.cancel()
         resolutionTask = nil
+        contentSearchTask?.cancel()
+        contentSearchTask = nil
     }
 
     public func isCurrentAction(_ id: UUID) -> Bool {
