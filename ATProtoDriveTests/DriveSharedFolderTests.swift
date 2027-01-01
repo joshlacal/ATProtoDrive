@@ -1242,6 +1242,82 @@ final class DriveSharedFolderTests: XCTestCase {
         let rotatedListCount = await host.listRecordsCount
         XCTAssertEqual(rotatedListCount, 3)
     }
+
+    func testPostShareAddMemberAndRoleUpdateChainFolderKeys() async throws {
+        let host = FakeSharedSpaceHost(ownerDID: "did:plc:alice")
+        let service = DriveSharedFolderService(host: host)
+
+        let aliceKeys = DriveV3Keys.generate(space: "at:space/did:plc:alice/blue.catbird.drive.library/main")
+        let bobKeys = DriveV3Keys.generate(space: "at:space/did:plc:bob/blue.catbird.drive.library/main")
+        let carolKeys = DriveV3Keys.generate(space: "at:space/did:plc:carol/blue.catbird.drive.library/main")
+
+        let aliceID = try await service.enableSharing(for: "did:plc:alice", driveKeys: aliceKeys)
+        let bobID = try await service.enableSharing(for: "did:plc:bob", driveKeys: bobKeys)
+        let carolID = try await service.enableSharing(for: "did:plc:carol", driveKeys: carolKeys)
+
+        var pinStore = DrivePinStore()
+        let created = try await service.createSharedFolder(
+            ownerDID: "did:plc:alice",
+            ownerHandle: "alice.bsky.social",
+            driveKeys: aliceKeys,
+            recipients: [(did: "did:plc:bob", handle: "bob.bsky.social", role: .edit)],
+            pinStore: &pinStore
+        )
+
+        // Post-share addition of Carol as Viewer rotates v1 -> v2 and chains to v1.
+        let added = try await service.addMember(
+            did: "did:plc:carol",
+            handle: "carol.bsky.social",
+            role: .view,
+            to: created.space,
+            ownerDID: "did:plc:alice",
+            ownerIdentity: aliceID,
+            driveKeys: aliceKeys,
+            currentKeyVersion: 1,
+            currentFolderKey: created.folderKey,
+            currentMemberList: created.memberList,
+            recipientKeys: [
+                "did:plc:alice": aliceID.publicKey,
+                "did:plc:bob": bobID.publicKey,
+            ],
+            pinStore: &pinStore
+        )
+        XCTAssertEqual(added.newKeyVersion, 2)
+        XCTAssertEqual(added.memberList.role(for: "did:plc:carol"), .view)
+
+        let carolChain = try DriveFolderKeyRecord.unwrapKeyChain(
+            records: [1: created.folderKeyRecord, 2: added.newFolderKeyRecord],
+            for: "did:plc:carol",
+            identity: carolID,
+            ownerPublicKey: aliceID.publicKey,
+            spaceURI: created.space.uriString()
+        )
+        XCTAssertEqual(carolChain.latestVersion, 2)
+        XCTAssertEqual(carolChain.keysByVersion[1], created.folderKey)
+        XCTAssertEqual(carolChain.keysByVersion[2], added.newFolderKey)
+
+        // Demote Bob from Editor to Viewer with lastAcceptedHead = 7 -> rotates to v3 and records formerEditors.
+        let demoted = try await service.updateMemberRole(
+            did: "did:plc:bob",
+            to: .view,
+            in: created.space,
+            ownerDID: "did:plc:alice",
+            ownerIdentity: aliceID,
+            currentKeyVersion: 2,
+            currentFolderKey: added.newFolderKey,
+            currentMemberList: added.memberList,
+            recipientKeys: [
+                "did:plc:alice": aliceID.publicKey,
+                "did:plc:bob": bobID.publicKey,
+                "did:plc:carol": carolID.publicKey,
+            ],
+            demotedEditorLastHead: 7
+        )
+        XCTAssertEqual(demoted.newKeyVersion, 3)
+        XCTAssertEqual(demoted.memberList.role(for: "did:plc:bob"), .view)
+        XCTAssertTrue(demoted.memberList.acceptsHead(from: "did:plc:bob", sequence: 7))
+        XCTAssertFalse(demoted.memberList.acceptsHead(from: "did:plc:bob", sequence: 8))
+    }
 }
 
 // MARK: - Share Management, Clickable Deep Links & Autocomplete Tests (#111)

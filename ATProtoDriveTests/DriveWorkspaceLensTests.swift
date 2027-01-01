@@ -659,4 +659,33 @@ struct DriveWorkspaceLensTests {
         #expect(DriveRepairView.parentBreadcrumb(for: doc, in: catalog) == "Projects › Alpha")
         #expect(DriveRepairView.parentBreadcrumb(for: DriveItem(parent: nil, name: "Root.txt", kind: .file, versions: []), in: catalog) == nil)
     }
+
+    @MainActor @Test func sharedFolderLensRequiresAccountAndClearsStateOnClose() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root)
+        let disk = library.disk
+
+        var catalog = DriveCatalog()
+        let designID = try catalog.createFolder(named: "Design Archive", parent: nil)
+        _ = try await disk.save(catalog)
+
+        let localModel = DriveBrowser(storage: disk, library: library, queue: .inMemory())
+        await localModel.load()
+        let designFolder = try #require(localModel.catalog.items[designID])
+
+        // Local-only drives (without an ATProto account) must not open the shared folder lens.
+        localModel.openSharedFolderLens(for: designFolder)
+        #expect(localModel.activeLens == nil)
+        #expect(localModel.activeSharedFolderLensItem == nil)
+        #expect(localModel.dialog == nil)
+
+        // Switching to storage and closing preserves folder context cleanly.
+        localModel.openLens(.storage)
+        #expect(localModel.activeLens == .storage)
+        localModel.closeLens()
+        #expect(localModel.activeLens == nil)
+        #expect(localModel.sharedFolderSafetyNumberSelection == nil)
+        #expect(DriveWorkspaceLens.sharedFolder.symbolName == "folder.badge.person.crop")
+    }
 }

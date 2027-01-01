@@ -1,0 +1,451 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>VaultDrive — Design Archive</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-background": "#e3e2e7",
+            "surface-tint": "#aac7ff",
+            "on-error-container": "#ffdad6",
+            "on-tertiary": "#003910",
+            "inverse-surface": "#e3e2e7",
+            "tertiary-fixed": "#6cff82",
+            "on-surface": "#e3e2e7",
+            "surface-container-low": "#1a1b20",
+            "on-tertiary-container": "#00320d",
+            "on-surface-variant": "#c0c6d6",
+            "background": "#121317",
+            "secondary-container": "#3630bf",
+            "inverse-on-surface": "#2f3035",
+            "on-secondary-container": "#b1b1ff",
+            "primary": "#aac7ff",
+            "surface-dim": "#121317",
+            "outline": "#8b91a0",
+            "primary-container": "#3e90ff",
+            "error-container": "#93000a",
+            "primary-fixed": "#d6e3ff",
+            "surface-variant": "#343439",
+            "tertiary-fixed-dim": "#47e266",
+            "on-primary": "#003064",
+            "error": "#ffb4ab",
+            "on-tertiary-fixed": "#002106",
+            "outline-variant": "#414754",
+            "surface-container-high": "#292a2e",
+            "on-primary-fixed": "#001b3e",
+            "tertiary-container": "#00a73e",
+            "on-primary-fixed-variant": "#00468d",
+            "on-secondary": "#1800a7",
+            "secondary-fixed": "#e2dfff",
+            "primary-fixed-dim": "#aac7ff",
+            "surface-container-lowest": "#0d0e12",
+            "surface": "#121317",
+            "surface-container": "#1f1f24",
+            "on-error": "#690005",
+            "on-secondary-fixed": "#0c006b",
+            "on-primary-container": "#002957",
+            "secondary": "#c2c1ff",
+            "on-secondary-fixed-variant": "#332dbc",
+            "inverse-primary": "#005db8",
+            "tertiary": "#47e266",
+            "surface-bright": "#38393d",
+            "on-tertiary-fixed-variant": "#00531a",
+            "surface-container-highest": "#343439",
+            "secondary-fixed-dim": "#c2c1ff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "margin": "1.5rem",
+            "gutter": "1rem",
+            "space-md": "1rem",
+            "space-lg": "1.5rem",
+            "space-xs": "0.25rem",
+            "space-sm": "0.5rem",
+            "space-xl": "2rem"
+          },
+          "fontFamily": {
+            "headline-sm": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "headline-md": ["Inter"],
+            "body-md": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "label-lg": ["Inter"],
+            "body-sm": ["Inter"],
+            "label-md": ["Inter"],
+            "body-lg": ["Inter"],
+            "label-sm": ["Inter"],
+            "headline-lg": ["Inter"]
+          },
+          "fontSize": {
+            "headline-sm": ["15px", { "lineHeight": "20px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0.02em", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "24px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "mono-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0.01em", "fontWeight": "400" }],
+            "label-lg": ["13px", { "lineHeight": "18px", "fontWeight": "500" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "label-md": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
+            "body-lg": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "headline-lg": ["24px", { "lineHeight": "30px", "letterSpacing": "-0.02em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+    }
+  </style>
+</head>
+<body class="bg-background text-on-background antialiased selection:bg-primary-container selection:text-on-primary-container overflow-hidden">
+<div class="w-screen h-screen flex overflow-hidden bg-background">
+<!-- Left Pane: macOS Navigation Sidebar (230px) -->
+<aside class="w-[230px] shrink-0 h-full bg-surface-container-low dark:bg-surface-container-low border-r border-outline-variant dark:border-outline-variant flex flex-col justify-between px-3 py-4 select-none">
+<div>
+<!-- macOS Traffic-Light Window Controls -->
+<div class="flex items-center gap-2 px-2 pb-5">
+<span class="w-3 h-3 rounded-full bg-error inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-primary-fixed-dim inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-tertiary inline-block"></span>
+</div>
+<!-- Primary Navigation -->
+<nav class="space-y-0.5">
+<a class="flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container dark:hover:bg-surface-container hover:text-on-surface dark:hover:text-on-surface transition-colors duration-150 font-body-md text-body-md" href="#">
+<span class="material-symbols-outlined text-[18px]">schedule</span>
+<span>Recents</span>
+</a>
+<a class="flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container dark:hover:bg-surface-container hover:text-on-surface dark:hover:text-on-surface transition-colors duration-150 font-body-md text-body-md" href="#">
+<span class="material-symbols-outlined text-[18px]">laptop_mac</span>
+<span>On My Mac</span>
+</a>
+<a class="flex items-center gap-2.5 px-2.5 py-2 rounded-lg bg-primary-container/15 text-primary dark:text-primary font-label-lg text-label-lg transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" style="font-variation-settings: 'FILL' 1;">cloud</span>
+<span>My Drive</span>
+</a>
+<a class="flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container dark:hover:bg-surface-container hover:text-on-surface dark:hover:text-on-surface transition-colors duration-150 font-body-md text-body-md" href="#">
+<span class="material-symbols-outlined text-[18px]">lock</span>
+<span>Encrypted Vaults</span>
+</a>
+<a class="flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container dark:hover:bg-surface-container hover:text-on-surface dark:hover:text-on-surface transition-colors duration-150 font-body-md text-body-md" href="#">
+<span class="material-symbols-outlined text-[18px]">folder_shared</span>
+<span>Shared With Me</span>
+</a>
+<a class="flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container dark:hover:bg-surface-container hover:text-on-surface dark:hover:text-on-surface transition-colors duration-150 font-body-md text-body-md" href="#">
+<span class="material-symbols-outlined text-[18px]">delete</span>
+<span>Trash</span>
+</a>
+</nav>
+</div>
+<!-- Sidebar Footer: User Identity & Footer Tabs -->
+<div class="space-y-3 pt-3 border-t border-outline-variant dark:border-outline-variant">
+<div class="space-y-0.5">
+<a class="flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container dark:hover:bg-surface-container hover:text-on-surface dark:hover:text-on-surface transition-colors duration-150 font-body-md text-body-md" href="#">
+<span class="material-symbols-outlined text-[18px]">verified_user</span>
+<span>Safety Numbers</span>
+</a>
+<a class="flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container dark:hover:bg-surface-container hover:text-on-surface dark:hover:text-on-surface transition-colors duration-150 font-body-md text-body-md" href="#">
+<span class="material-symbols-outlined text-[18px]">settings</span>
+<span>Settings</span>
+</a>
+</div>
+<div class="flex items-center gap-2.5 px-2.5 py-2 rounded-lg bg-surface-container-lowest border border-outline-variant">
+<div class="w-7 h-7 rounded-full bg-primary-container/20 border border-primary/30 flex items-center justify-center shrink-0 text-primary font-label-md text-label-md">
+            AM
+          </div>
+<div class="min-w-0">
+<div class="font-label-md text-label-md text-on-surface truncate">Alex Mercer</div>
+<div class="font-mono-sm text-mono-sm text-on-surface-variant truncate tabular-nums">did:key:z6Mk...9x4A</div>
+</div>
+</div>
+</div>
+</aside>
+<!-- Center Pane: Inline Encrypted Shared Folder View -->
+<main class="flex-1 min-w-0 h-full flex flex-col bg-background">
+<!-- Top Header Bar -->
+<header class="px-6 py-4 border-b border-outline-variant flex items-center justify-between gap-4 shrink-0">
+<div class="flex items-center gap-3.5 min-w-0">
+<a class="inline-flex items-center gap-1 text-on-surface-variant hover:text-on-surface transition-colors font-label-md text-label-md pr-2 border-r border-outline-variant" href="#">
+<span class="material-symbols-outlined text-[16px]">chevron_left</span>
+<span>My Drive</span>
+</a>
+<div class="w-9 h-9 rounded-lg bg-primary-container/15 border border-primary/25 flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-[20px] text-primary" style="font-variation-settings: 'FILL' 1;">folder_shared</span>
+</div>
+<div class="min-w-0">
+<h1 class="font-headline-md text-headline-md text-on-surface truncate">Design Archive</h1>
+<div class="flex items-center gap-1.5 text-tertiary font-label-sm text-label-sm mt-0.5">
+<span class="material-symbols-outlined text-[14px]" style="font-variation-settings: 'FILL' 1;">encrypted</span>
+<span>Labyrinth E2EE · Key v1</span>
+</div>
+</div>
+</div>
+<div class="flex items-center gap-2 shrink-0">
+<button class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface hover:bg-surface-container transition-colors font-label-md text-label-md" id="copyAddressBtn" type="button">
+<span class="material-symbols-outlined text-[15px]">content_copy</span>
+<span>Copy Address</span>
+</button>
+<button class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface hover:bg-surface-container transition-colors font-label-md text-label-md" type="button">
+<span class="material-symbols-outlined text-[15px]">refresh</span>
+<span>Refresh</span>
+</button>
+</div>
+</header>
+<!-- Single-Line Collaborator Bar -->
+<section class="px-6 py-3 border-b border-outline-variant flex items-center justify-between gap-4 shrink-0">
+<div class="flex items-center gap-2 flex-1 max-w-xl">
+<input class="flex-1 bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-1.5 font-mono-md text-mono-md text-on-surface placeholder:text-outline focus:outline-none focus:border-primary-container focus:ring-0" placeholder="Enter handle or DID..." type="text"/>
+<select class="bg-surface-container-lowest border border-outline-variant rounded-lg px-2.5 py-1.5 font-label-md text-label-md text-on-surface focus:outline-none focus:border-primary-container focus:ring-0">
+<option value="editor">Editor</option>
+<option value="viewer">Viewer</option>
+</select>
+<button class="px-3.5 py-1.5 rounded-lg bg-primary-container text-on-primary-container hover:opacity-90 transition-opacity font-label-lg text-label-lg" type="button">
+            Add
+          </button>
+</div>
+<div class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums shrink-0">
+          4/100 members · 3/20 editors
+        </div>
+</section>
+<!-- Collaborator List -->
+<section class="flex-1 overflow-y-auto divide-y divide-outline-variant">
+<!-- Row 1: alice.bsky.social -->
+<div class="collaborator-row px-6 py-3.5 flex items-center justify-between gap-4 hover:bg-surface-container-low transition-colors cursor-pointer" data-member="alice">
+<div class="min-w-0 flex-1">
+<div class="flex items-center gap-2.5">
+<span class="font-label-lg text-label-lg text-on-surface">alice.bsky.social</span>
+<span class="px-2 py-0.5 rounded bg-surface-container border border-outline-variant font-label-sm text-label-sm text-on-surface-variant">Admin</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums mt-0.5 truncate">
+              did:plc:7x9k2m4p8q1r5t3v6w8y0z2a
+            </div>
+</div>
+<div class="flex items-center gap-3 shrink-0">
+<select class="bg-surface-container-lowest border border-outline-variant rounded-lg px-2.5 py-1 font-label-md text-label-md text-on-surface focus:outline-none focus:border-primary-container focus:ring-0">
+<option selected="">Admin</option>
+<option>Editor</option>
+<option>Viewer</option>
+</select>
+<button class="px-2 py-1 rounded text-on-surface-variant hover:text-error transition-colors font-label-md text-label-md" type="button">
+              Remove
+            </button>
+</div>
+</div>
+<!-- Row 2: bob.bsky.social (Selected) -->
+<div class="collaborator-row px-6 py-3.5 flex items-center justify-between gap-4 bg-primary-container/10 border-l-2 border-l-primary-container transition-colors cursor-pointer" data-member="bob">
+<div class="min-w-0 flex-1">
+<div class="flex items-center gap-2.5">
+<span class="font-label-lg text-label-lg text-on-surface">bob.bsky.social</span>
+<span class="px-2 py-0.5 rounded bg-primary-container/15 border border-primary/30 font-label-sm text-label-sm text-primary">Editor</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums mt-0.5 truncate">
+              did:plc:3f8n1c6v9b2m4k7j5h3g1d0s
+            </div>
+</div>
+<div class="flex items-center gap-3 shrink-0">
+<select class="bg-surface-container-lowest border border-outline-variant rounded-lg px-2.5 py-1 font-label-md text-label-md text-on-surface focus:outline-none focus:border-primary-container focus:ring-0">
+<option>Admin</option>
+<option selected="">Editor</option>
+<option>Viewer</option>
+</select>
+<button class="px-2 py-1 rounded text-on-surface-variant hover:text-error transition-colors font-label-md text-label-md" type="button">
+              Remove
+            </button>
+</div>
+</div>
+<!-- Row 3: carol.bsky.social (Inline Amber Warning) -->
+<div class="collaborator-row px-6 py-3.5 flex items-center justify-between gap-4 hover:bg-surface-container-low transition-colors cursor-pointer" data-member="carol">
+<div class="min-w-0 flex-1">
+<div class="flex items-center gap-2.5">
+<span class="font-label-lg text-label-lg text-on-surface">carol.bsky.social</span>
+<span class="px-2 py-0.5 rounded bg-surface-container border border-outline-variant font-label-sm text-label-sm text-on-surface-variant">Editor</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums mt-0.5 truncate">
+              did:plc:9p4w2e6r8t1y3u5i7o9p0a2s
+            </div>
+<div class="inline-flex items-center gap-1.5 mt-1.5 px-2 py-0.5 rounded bg-error-container/30 border border-error/30 text-error font-label-sm text-label-sm">
+<span class="material-symbols-outlined text-[14px]">warning</span>
+<span>Sharing key changed since first seen</span>
+</div>
+</div>
+<div class="flex items-center gap-3 shrink-0">
+<select class="bg-surface-container-lowest border border-outline-variant rounded-lg px-2.5 py-1 font-label-md text-label-md text-on-surface focus:outline-none focus:border-primary-container focus:ring-0">
+<option>Admin</option>
+<option selected="">Editor</option>
+<option>Viewer</option>
+</select>
+<button class="px-2 py-1 rounded text-on-surface-variant hover:text-error transition-colors font-label-md text-label-md" type="button">
+              Remove
+            </button>
+</div>
+</div>
+<!-- Row 4: dave.bsky.social -->
+<div class="collaborator-row px-6 py-3.5 flex items-center justify-between gap-4 hover:bg-surface-container-low transition-colors cursor-pointer" data-member="dave">
+<div class="min-w-0 flex-1">
+<div class="flex items-center gap-2.5">
+<span class="font-label-lg text-label-lg text-on-surface">dave.bsky.social</span>
+<span class="px-2 py-0.5 rounded bg-surface-container border border-outline-variant font-label-sm text-label-sm text-on-surface-variant">Viewer</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums mt-0.5 truncate">
+              did:plc:5z8x1c4v7b0n3m6k9j2h5g8f
+            </div>
+</div>
+<div class="flex items-center gap-3 shrink-0">
+<select class="bg-surface-container-lowest border border-outline-variant rounded-lg px-2.5 py-1 font-label-md text-label-md text-on-surface focus:outline-none focus:border-primary-container focus:ring-0">
+<option>Admin</option>
+<option>Editor</option>
+<option selected="">Viewer</option>
+</select>
+<button class="px-2 py-1 rounded text-on-surface-variant hover:text-error transition-colors font-label-md text-label-md" type="button">
+              Remove
+            </button>
+</div>
+</div>
+</section>
+<!-- Inline Revocation Staging Strip for dave.bsky.social -->
+<section class="px-6 py-4 bg-surface-container-low border-t border-outline-variant shrink-0">
+<div class="flex items-center justify-between gap-4">
+<div class="space-y-2">
+<div class="flex items-center gap-4">
+<span class="font-label-md text-label-md text-on-surface">Revoke access for <span class="font-mono-sm text-mono-sm text-primary">dave.bsky.social</span>:</span>
+<label class="inline-flex items-center gap-2 cursor-pointer font-body-sm text-body-sm text-on-surface">
+<input checked="" class="text-primary-container bg-surface-container-lowest border-outline-variant focus:ring-0" name="revoke_mode" type="radio" value="copy"/>
+<span>Copy unique files first (Recommended)</span>
+</label>
+<label class="inline-flex items-center gap-2 cursor-pointer font-body-sm text-body-sm text-on-surface-variant">
+<input class="text-primary-container bg-surface-container-lowest border-outline-variant focus:ring-0" name="revoke_mode" type="radio" value="now"/>
+<span>Remove now</span>
+</label>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant">
+              Rotates to folder key v2 so removed members cannot decrypt future writes
+            </p>
+</div>
+<button class="px-3.5 py-2 rounded-lg bg-error-container text-on-error-container hover:opacity-90 transition-opacity font-label-md text-label-md shrink-0" type="button">
+            Remove &amp; Rotate to Key v2
+          </button>
+</div>
+</section>
+<!-- Pinned Bottom Status Bar -->
+<footer class="px-6 py-2 bg-surface-container-lowest border-t border-outline-variant flex items-center justify-between font-label-sm text-label-sm text-on-surface-variant shrink-0">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[14px] text-tertiary" style="font-variation-settings: 'FILL' 1;">lock</span>
+<span>Labyrinth E2EE · Key v1</span>
+</div>
+<div>Available offline</div>
+</footer>
+</main>
+<!-- Right Inspector Pane: Verify Safety Number (320px) -->
+<aside class="w-[320px] shrink-0 h-full bg-surface-container-low border-l border-outline-variant flex flex-col justify-between p-5">
+<div class="space-y-5">
+<!-- Inspector Header -->
+<div class="flex items-start gap-3">
+<div class="w-9 h-9 rounded-lg bg-secondary-container/30 border border-secondary/30 flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-[20px] text-secondary" style="font-variation-settings: 'FILL' 1;">verified_user</span>
+</div>
+<div class="min-w-0">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">Verify Safety Number</h2>
+<p class="font-mono-sm text-mono-sm text-on-surface-variant truncate mt-0.5" id="inspectorHandle">bob.bsky.social</p>
+</div>
+</div>
+<!-- Out-of-band Comparison Note -->
+<p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed">
+          Compare this 60-digit safety number with <span class="text-on-surface font-medium">bob.bsky.social</span> over a trusted out-of-band channel to confirm end-to-end encryption.
+        </p>
+<!-- 4-Column Grid of 12 Recessed Five-Digit SF Mono Blocks -->
+<div class="grid grid-cols-4 gap-2">
+<div class="bg-surface-container-lowest border border-outline-variant rounded-lg py-2 px-1.5 text-center font-mono-md text-mono-md text-on-surface tabular-nums">48291</div>
+<div class="bg-surface-container-lowest border border-outline-variant rounded-lg py-2 px-1.5 text-center font-mono-md text-mono-md text-on-surface tabular-nums">03948</div>
+<div class="bg-surface-container-lowest border border-outline-variant rounded-lg py-2 px-1.5 text-center font-mono-md text-mono-md text-on-surface tabular-nums">71625</div>
+<div class="bg-surface-container-lowest border border-outline-variant rounded-lg py-2 px-1.5 text-center font-mono-md text-mono-md text-on-surface tabular-nums">84920</div>
+<div class="bg-surface-container-lowest border border-outline-variant rounded-lg py-2 px-1.5 text-center font-mono-md text-mono-md text-on-surface tabular-nums">19384</div>
+<div class="bg-surface-container-lowest border border-outline-variant rounded-lg py-2 px-1.5 text-center font-mono-md text-mono-md text-on-surface tabular-nums">56201</div>
+<div class="bg-surface-container-lowest border border-outline-variant rounded-lg py-2 px-1.5 text-center font-mono-md text-mono-md text-on-surface tabular-nums">92837</div>
+<div class="bg-surface-container-lowest border border-outline-variant rounded-lg py-2 px-1.5 text-center font-mono-md text-mono-md text-on-surface tabular-nums">40591</div>
+<div class="bg-surface-container-lowest border border-outline-variant rounded-lg py-2 px-1.5 text-center font-mono-md text-mono-md text-on-surface tabular-nums">63728</div>
+<div class="bg-surface-container-lowest border border-outline-variant rounded-lg py-2 px-1.5 text-center font-mono-md text-mono-md text-on-surface tabular-nums">14859</div>
+<div class="bg-surface-container-lowest border border-outline-variant rounded-lg py-2 px-1.5 text-center font-mono-md text-mono-md text-on-surface tabular-nums">29304</div>
+<div class="bg-surface-container-lowest border border-outline-variant rounded-lg py-2 px-1.5 text-center font-mono-md text-mono-md text-on-surface tabular-nums">75612</div>
+</div>
+</div>
+<!-- Inspector Actions -->
+<div class="space-y-2.5 pt-4 border-t border-outline-variant">
+<button class="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface hover:bg-surface-container transition-colors font-label-lg text-label-lg" id="copySafetyBtn" type="button">
+<span class="material-symbols-outlined text-[16px]">content_copy</span>
+<span>Copy Safety Number</span>
+</button>
+<button class="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-primary-container text-on-primary-container hover:opacity-90 transition-opacity font-label-lg text-label-lg" id="verifyBtn" type="button">
+<span class="material-symbols-outlined text-[16px]">verified</span>
+<span>Mark as Verified</span>
+</button>
+</div>
+</aside>
+</div>
+<script>
+    const rows = document.querySelectorAll('.collaborator-row');
+    const inspectorHandle = document.getElementById('inspectorHandle');
+    rows.forEach(row => {
+      row.addEventListener('click', (e) => {
+        if (e.target.tagName === 'SELECT' || e.target.tagName === 'BUTTON') return;
+        rows.forEach(r => {
+          r.classList.remove('bg-primary-container/10', 'border-l-2', 'border-l-primary-container');
+          r.classList.add('hover:bg-surface-container-low');
+        });
+        row.classList.add('bg-primary-container/10', 'border-l-2', 'border-l-primary-container');
+        row.classList.remove('hover:bg-surface-container-low');
+        const handle = row.querySelector('span.font-label-lg').textContent;
+        inspectorHandle.textContent = handle;
+      });
+    });
+
+    const copyAddressBtn = document.getElementById('copyAddressBtn');
+    copyAddressBtn.addEventListener('click', () => {
+      const label = copyAddressBtn.querySelector('span:last-child');
+      label.textContent = 'Copied';
+      setTimeout(() => { label.textContent = 'Copy Address'; }, 1500);
+    });
+
+    const copySafetyBtn = document.getElementById('copySafetyBtn');
+    copySafetyBtn.addEventListener('click', () => {
+      const label = copySafetyBtn.querySelector('span:last-child');
+      label.textContent = 'Copied';
+      setTimeout(() => { label.textContent = 'Copy Safety Number'; }, 1500);
+    });
+
+    const verifyBtn = document.getElementById('verifyBtn');
+    let verified = false;
+    verifyBtn.addEventListener('click', () => {
+      verified = !verified;
+      const label = verifyBtn.querySelector('span:last-child');
+      if (verified) {
+        verifyBtn.classList.remove('bg-primary-container', 'text-on-primary-container');
+        verifyBtn.classList.add('bg-tertiary-container', 'text-on-tertiary-container');
+        label.textContent = 'Verified';
+      } else {
+        verifyBtn.classList.add('bg-primary-container', 'text-on-primary-container');
+        verifyBtn.classList.remove('bg-tertiary-container', 'text-on-tertiary-container');
+        label.textContent = 'Mark as Verified';
+      }
+    });
+  </script>
+</body></html>

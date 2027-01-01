@@ -474,8 +474,15 @@ struct DriveWorkspace: View {
                 primaryPane
                     .frame(minWidth: DriveInspectorLayout.fileMinimum, maxWidth: .infinity, maxHeight: .infinity)
                     .onGeometryChange(for: Bool.self) { $0.size.width < 640 } action: { compactControls = $0 }
-                if session.isInspectorPresented, model.loaded, model.comparison == nil,
-                   model.activeLens != .offlineSync, model.activeLens != .vault {
+                let showingSharedFolderLens = model.activeLens == .sharedFolder
+                let showingSharedFolderSafetyInspector = showingSharedFolderLens
+                    && (session.isInspectorPresented || model.sharedFolderSafetyNumberSelection != nil)
+                let showingStandardInspector = session.isInspectorPresented
+                    && !showingSharedFolderLens
+                    && model.activeLens != .offlineSync
+                    && model.activeLens != .vault
+                if model.loaded, model.comparison == nil,
+                   showingSharedFolderSafetyInspector || showingStandardInspector {
                     if layout.stacked {
                         Rectangle()
                             .fill(.separator)
@@ -491,30 +498,35 @@ struct DriveWorkspace: View {
                             maxWidth: maxInspector
                         )
                     }
-                    DriveInspector(
-                        model: model,
-                        title: location,
-                        layout: layout,
-                        openFolder: open,
-                        reveal: { item in
-                            navigate(item.parent, selecting: item.id)
-                        },
-                        openAncestor: { folder in
-                            navigate(folder)
-                        },
-                        saveToFinder: saveToFinder,
-                        isMountedInFinder: isMountedInFinder,
-                        finderSyncState: currentFinderIsPaused ? .paused : currentFinderSyncStatus?.state,
-                        finderPendingCount: currentFinderSyncStatus?.pendingChangesCount ?? 0,
-                        revealInFinder: { item in
-                            revealInFinderOrSave([item.id])
-                        },
-                        openWithDefaultApp: openWithDefaultApp,
-                        copyPath: { item in
-                            copyPath(for: [item.id])
-                        }
-                    )
-                    .frame(width: layout.stacked ? nil : layout.width, height: layout.height)
+                    if showingSharedFolderLens {
+                        DriveSharedFolderSafetyInspectorView(model: model)
+                            .frame(width: layout.stacked ? nil : layout.width, height: layout.height)
+                    } else {
+                        DriveInspector(
+                            model: model,
+                            title: location,
+                            layout: layout,
+                            openFolder: open,
+                            reveal: { item in
+                                navigate(item.parent, selecting: item.id)
+                            },
+                            openAncestor: { folder in
+                                navigate(folder)
+                            },
+                            saveToFinder: saveToFinder,
+                            isMountedInFinder: isMountedInFinder,
+                            finderSyncState: currentFinderIsPaused ? .paused : currentFinderSyncStatus?.state,
+                            finderPendingCount: currentFinderSyncStatus?.pendingChangesCount ?? 0,
+                            revealInFinder: { item in
+                                revealInFinderOrSave([item.id])
+                            },
+                            openWithDefaultApp: openWithDefaultApp,
+                            copyPath: { item in
+                                copyPath(for: [item.id])
+                            }
+                        )
+                        .frame(width: layout.stacked ? nil : layout.width, height: layout.height)
+                    }
                 }
             }
         }
@@ -571,6 +583,18 @@ struct DriveWorkspace: View {
                                 filesFocused = true
                             }
                         )
+                    case .sharedFolder:
+                        if let folder = model.activeSharedFolderLensItem {
+                            DriveSharedFolderLensView(
+                                model: model,
+                                folder: folder,
+                                location: location,
+                                close: {
+                                    model.closeLens()
+                                    filesFocused = true
+                                }
+                            )
+                        }
                     }
                     Divider()
                     statusBar
