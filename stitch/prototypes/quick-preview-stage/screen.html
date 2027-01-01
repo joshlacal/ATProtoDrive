@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>ATProtoDrive — Architecture-Spec.pdf</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "inverse-on-surface": "#303034",
+            "surface-dim": "#121316",
+            "on-surface-variant": "#c0c6d6",
+            "surface-container-high": "#292a2d",
+            "background": "#121316",
+            "secondary-container": "#46464b",
+            "secondary": "#c7c6cb",
+            "on-surface": "#e3e2e6",
+            "outline": "#8b91a0",
+            "outline-variant": "#414754",
+            "surface": "#121316",
+            "tertiary": "#ffb691",
+            "surface-container-low": "#1b1b1f",
+            "on-secondary-fixed": "#1a1b1f",
+            "surface-variant": "#343538",
+            "secondary-fixed-dim": "#c7c6cb",
+            "surface-container-highest": "#343538",
+            "on-error": "#690005",
+            "tertiary-fixed-dim": "#ffb691",
+            "on-tertiary-container": "#4a1b00",
+            "error-container": "#93000a",
+            "on-tertiary-fixed-variant": "#793100",
+            "surface-container-lowest": "#0d0e11",
+            "primary-container": "#3e90ff",
+            "surface-bright": "#38393c",
+            "error": "#ffb4ab",
+            "inverse-surface": "#e3e2e6",
+            "inverse-primary": "#005db8",
+            "surface-tint": "#aac7ff",
+            "primary-fixed": "#d6e3ff",
+            "primary": "#aac7ff",
+            "tertiary-container": "#eb6a12",
+            "on-primary-container": "#002957",
+            "surface-container": "#1f1f23",
+            "secondary-fixed": "#e3e2e7",
+            "tertiary-fixed": "#ffdbcb",
+            "on-secondary-fixed-variant": "#46464b",
+            "primary-fixed-dim": "#aac7ff",
+            "on-tertiary-fixed": "#341100",
+            "on-primary-fixed": "#001b3e",
+            "on-background": "#e3e2e6",
+            "on-secondary-container": "#b5b4ba",
+            "on-error-container": "#ffdad6",
+            "on-primary": "#003064",
+            "on-secondary": "#2f3034",
+            "on-primary-fixed-variant": "#00468d",
+            "on-tertiary": "#552000"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-sm": "0.5rem",
+            "space-lg": "1rem",
+            "space-xs": "0.25rem",
+            "space-xl": "1.5rem",
+            "gutter": "0.5rem",
+            "margin": "1rem",
+            "space-md": "0.75rem"
+          },
+          "fontFamily": {
+            "headline-lg": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "label-lg": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "label-md": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "mono-md": ["SF Mono", "ui-monospace", "SFMono-Regular", "Menlo", "monospace"],
+            "headline-sm": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "body-md": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "body-sm": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "mono-sm": ["SF Mono", "ui-monospace", "SFMono-Regular", "Menlo", "monospace"],
+            "body-lg": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+            "headline-md": ["SF Pro", "-apple-system", "BlinkMacSystemFont", "sans-serif"]
+          },
+          "fontSize": {
+            "headline-lg": ["22px", { "lineHeight": "28px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "label-lg": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
+            "label-md": ["11px", { "lineHeight": "14px", "fontWeight": "500" }],
+            "mono-md": ["12px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "20px", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "mono-sm": ["11px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "body-lg": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
+            "headline-md": ["17px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 16px;
+      line-height: 1;
+      user-select: none;
+    }
+  </style>
+</head>
+<body class="bg-surface-container-lowest text-on-surface antialiased min-h-screen flex items-center justify-center p-space-lg select-none">
+<!-- Native macOS Desktop Window (1280 x 800) -->
+<div class="w-[1280px] h-[800px] bg-surface border border-outline-variant rounded-xl overflow-hidden flex flex-col shadow-2xl">
+<!-- TopNavBar + macOS Window Titlebar -->
+<header class="bg-surface-container-low dark:bg-surface-container-low backdrop-blur-xl border-b border-outline-variant dark:border-outline-variant flex flex-col shrink-0">
+<!-- Native macOS Titlebar Row -->
+<div class="flex items-center justify-between px-space-lg h-9 border-b border-outline-variant/60">
+<div class="flex items-center gap-space-sm">
+<div class="flex items-center gap-2 mr-space-sm">
+<span class="w-3 h-3 rounded-full bg-error inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-tertiary inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-primary-container inline-block"></span>
+</div>
+<span class="font-headline-sm text-headline-sm text-on-surface dark:text-on-surface tracking-tight">ATProtoDrive</span>
+</div>
+<nav class="flex items-center gap-space-xs">
+<a class="px-space-md py-space-xs rounded-lg text-primary dark:text-primary font-label-lg text-label-lg bg-surface-container-high/60 transition-all duration-150 active:scale-95" href="#">Files</a>
+<a class="px-space-md py-space-xs rounded-lg text-on-surface-variant dark:text-on-surface-variant font-label-lg text-label-lg hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-all duration-150 active:scale-95" href="#">Revisions</a>
+<a class="px-space-md py-space-xs rounded-lg text-on-surface-variant dark:text-on-surface-variant font-label-lg text-label-lg hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-all duration-150 active:scale-95" href="#">Sync Status</a>
+</nav>
+<div class="flex items-center gap-space-sm">
+<div class="relative flex items-center">
+<span class="material-symbols-outlined absolute left-2 text-on-surface-variant pointer-events-none" data-icon="search">search</span>
+<input class="w-44 pl-7 pr-2 py-1 bg-surface-container-lowest border border-outline-variant rounded-lg font-body-sm text-body-sm text-on-surface placeholder-on-surface-variant focus:outline-none focus:border-primary-container" placeholder="Search" type="text"/>
+</div>
+<div class="flex items-center gap-space-xs">
+<button class="p-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all duration-150 active:scale-95" title="Column View" type="button">
+<span class="material-symbols-outlined" data-icon="view_column">view_column</span>
+</button>
+<button class="p-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all duration-150 active:scale-95" title="History" type="button">
+<span class="material-symbols-outlined" data-icon="history">history</span>
+</button>
+<button class="p-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all duration-150 active:scale-95" title="More" type="button">
+<span class="material-symbols-outlined" data-icon="more_horiz">more_horiz</span>
+</button>
+</div>
+<button class="px-space-md py-1 rounded-lg bg-primary-container text-on-surface font-label-lg text-label-lg hover:opacity-90 transition-all duration-150 active:scale-95" type="button">Done</button>
+</div>
+</div>
+</header>
+<!-- Main Split-Pane Body -->
+<div class="flex flex-1 min-h-0">
+<!-- SideNavBar -->
+<aside class="w-60 h-full bg-surface-container-low dark:bg-surface-container-low backdrop-blur-xl border-r border-outline-variant dark:border-outline-variant flex flex-col justify-between px-space-sm py-space-md shrink-0">
+<div class="flex flex-col gap-space-lg">
+<!-- Account Header -->
+<div class="flex items-center gap-space-sm px-space-sm py-space-xs">
+<div class="w-7 h-7 rounded-lg bg-surface-container-high border border-outline-variant flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-primary" data-icon="cloud_sync">cloud_sync</span>
+</div>
+<div class="min-w-0">
+<div class="font-headline-sm text-headline-sm text-on-surface dark:text-on-surface truncate">ATProtoDrive</div>
+<div class="font-mono-sm text-mono-sm text-on-surface-variant truncate">@alice.bsky.social</div>
+</div>
+</div>
+<!-- Primary Locations -->
+<nav class="flex flex-col gap-space-xs">
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant dark:text-on-surface-variant font-body-md text-body-md hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-all duration-150 active:scale-95" href="#">
+<span class="material-symbols-outlined" data-icon="computer">computer</span>
+<span>On My Mac</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-primary dark:text-primary font-label-lg text-label-lg bg-surface-container-high/80 transition-all duration-150 active:scale-95" href="#">
+<span class="material-symbols-outlined" data-icon="cloud_sync">cloud_sync</span>
+<span>ATProto Account</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant dark:text-on-surface-variant font-body-md text-body-md hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-all duration-150 active:scale-95" href="#">
+<span class="material-symbols-outlined" data-icon="folder_shared">folder_shared</span>
+<span>Shared Drives</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant dark:text-on-surface-variant font-body-md text-body-md hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-all duration-150 active:scale-95" href="#">
+<span class="material-symbols-outlined" data-icon="history">history</span>
+<span>Recent</span>
+</a>
+</nav>
+</div>
+<!-- Footer Tabs -->
+<div class="flex flex-col gap-space-xs pt-space-sm border-t border-outline-variant/60">
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant dark:text-on-surface-variant font-body-md text-body-md hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-all duration-150 active:scale-95" href="#">
+<span class="material-symbols-outlined" data-icon="lock">lock</span>
+<span>Encrypted</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant dark:text-on-surface-variant font-body-md text-body-md hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-all duration-150 active:scale-95" href="#">
+<span class="material-symbols-outlined" data-icon="settings">settings</span>
+<span>Settings</span>
+</a>
+</div>
+</aside>
+<!-- DriveQuickPreviewStage -->
+<main class="flex-1 flex flex-col min-w-0 bg-surface-container-lowest">
+<!-- DriveQuickPreviewStage Header Toolbar -->
+<div class="h-11 px-space-lg bg-surface-container-low border-b border-outline-variant flex items-center justify-between shrink-0">
+<!-- Left: Back button & Breadcrumb -->
+<div class="flex items-center gap-space-md min-w-0">
+<button class="flex items-center gap-1 px-2 py-1 rounded-lg bg-surface-container-high border border-outline-variant text-on-surface font-label-lg text-label-lg hover:bg-surface-variant transition-all duration-150 active:scale-95" type="button">
+<span class="material-symbols-outlined" data-icon="arrow_back">arrow_back</span>
+<span>Back</span>
+</button>
+<div class="flex items-center gap-1.5 font-body-md text-body-md text-on-surface-variant truncate">
+<span class="hover:text-on-surface cursor-pointer">My Drive</span>
+<span class="text-outline">›</span>
+<span class="hover:text-on-surface cursor-pointer">specs</span>
+<span class="text-outline">›</span>
+<span class="text-on-surface font-label-lg text-label-lg truncate">Architecture-Spec.pdf</span>
+</div>
+</div>
+<!-- Right: Compact Bordered Action Buttons -->
+<div class="flex items-center gap-space-sm shrink-0">
+<button class="px-2.5 py-1 rounded-lg bg-surface-container-low border border-outline-variant text-on-surface font-label-lg text-label-lg hover:bg-surface-container-high transition-all duration-150 active:scale-95" type="button">Edit</button>
+<button class="px-2.5 py-1 rounded-lg bg-surface-container-low border border-outline-variant text-on-surface font-label-lg text-label-lg hover:bg-surface-container-high transition-all duration-150 active:scale-95" type="button">Move to…</button>
+<button class="px-2.5 py-1 rounded-lg bg-surface-container-low border border-outline-variant text-on-surface font-label-lg text-label-lg hover:bg-surface-container-high transition-all duration-150 active:scale-95" type="button">Pop Out</button>
+<button class="px-2.5 py-1 rounded-lg bg-surface-container-low border border-outline-variant text-on-surface font-label-lg text-label-lg hover:bg-surface-container-high transition-all duration-150 active:scale-95" type="button">Save to Finder…</button>
+<button class="px-2.5 py-1 rounded-lg bg-primary-container text-on-surface font-label-lg text-label-lg hover:opacity-90 transition-all duration-150 active:scale-95" type="button">Close Preview</button>
+</div>
+</div>
+<!-- Archival Viewing Canvas (>50% open breathing room) -->
+<div class="flex-1 overflow-auto bg-surface-container-lowest flex items-center justify-center p-space-xl">
+<!-- Centered PDF Document Page at 150% Zoom -->
+<div class="w-[540px] bg-inverse-surface text-inverse-on-surface rounded-DEFAULT border border-outline-variant shadow-2xl p-10 transition-transform duration-150 origin-center" id="pdf-page">
+<!-- Document Header -->
+<div class="flex items-center justify-between border-b border-outline/30 pb-3 mb-5">
+<span class="font-mono-sm text-mono-sm text-on-secondary-fixed-variant uppercase tracking-wider">ATProtoDrive · Technical Specification</span>
+<span class="font-mono-sm text-mono-sm text-on-secondary-fixed-variant tabular-nums">Page 3 of 14</span>
+</div>
+<!-- Title -->
+<h1 class="font-headline-lg text-headline-lg text-on-secondary-fixed mb-4">Labyrinth End-to-End Encryption — Format 2</h1>
+<!-- Section Heading -->
+<h2 class="font-headline-sm text-headline-sm text-on-primary-fixed-variant mb-2">1. Key Hierarchy &amp; Recovery</h2>
+<p class="font-body-sm text-body-sm text-inverse-on-surface leading-relaxed mb-5">
+              Labyrinth Format 2 derives deterministic per-repository root keys from a 256-bit Master Identity Secret using HKDF-SHA256. Each file chunk is encrypted independently with XChaCha20-Poly1305, binding the repository DID and block CID into the associated authenticated data (AAD).
+            </p>
+<!-- Subtle Vector Block Diagram -->
+<div class="border border-outline/40 rounded-lg p-4 bg-secondary-fixed/40 mb-5">
+<div class="font-mono-sm text-mono-sm text-on-secondary-fixed-variant mb-3">Figure 1.1 — Key Derivation &amp; Chunk Sealing</div>
+<div class="flex flex-col items-center gap-2">
+<div class="w-64 py-1.5 px-3 border border-outline/60 rounded bg-inverse-surface text-center font-mono-sm text-mono-sm text-on-secondary-fixed">
+                  Master Identity Secret (256-bit)
+                </div>
+<div class="w-px h-3 bg-outline/60"></div>
+<div class="w-64 py-1.5 px-3 border border-outline/60 rounded bg-inverse-surface text-center font-mono-sm text-mono-sm text-on-secondary-fixed">
+                  HKDF-SHA256 (did:plc:... || epoch)
+                </div>
+<div class="w-px h-3 bg-outline/60"></div>
+<div class="grid grid-cols-2 gap-3 w-full">
+<div class="py-1.5 px-2 border border-outline/60 rounded bg-inverse-surface text-center font-mono-sm text-mono-sm text-on-secondary-fixed">
+                    File Key (CEK)
+                  </div>
+<div class="py-1.5 px-2 border border-outline/60 rounded bg-inverse-surface text-center font-mono-sm text-mono-sm text-on-secondary-fixed">
+                    Recovery Key (RK)
+                  </div>
+</div>
+</div>
+</div>
+<!-- Footer -->
+<div class="flex items-center justify-between pt-3 border-t border-outline/30 font-mono-sm text-mono-sm text-on-secondary-fixed-variant">
+<span>sha256:9f84c2e1...4b0a</span>
+<span>Confidential · E2EE</span>
+</div>
+</div>
+</div>
+<!-- Bottom Preview Control Bar -->
+<div class="h-10 px-space-lg bg-surface-container-low border-t border-outline-variant flex items-center justify-between shrink-0">
+<!-- Left: File Type, Size, Encryption -->
+<div class="flex items-center gap-1.5 font-mono-sm text-mono-sm text-on-surface-variant tabular-nums">
+<span>PDF Document</span>
+<span class="text-outline">·</span>
+<span>2.4 MB</span>
+<span class="text-outline">·</span>
+<span class="text-on-surface">Encrypted</span>
+</div>
+<!-- Center: DrivePreviewZoom & PDF Page Controls -->
+<div class="flex items-center gap-space-md">
+<!-- DrivePreviewZoom -->
+<div class="flex items-center gap-1">
+<button class="w-6 h-6 flex items-center justify-center rounded-lg bg-surface-container-high border border-outline-variant text-on-surface font-mono-md text-mono-md hover:bg-surface-variant transition-all duration-150 active:scale-95" id="zoom-out-btn" title="Zoom Out" type="button">-</button>
+<div class="px-2 flex items-center gap-1.5">
+<span class="font-mono-md text-mono-md text-on-surface tabular-nums" id="zoom-readout">150%</span>
+<span class="font-mono-sm text-mono-sm text-outline tabular-nums">25%–800%</span>
+</div>
+<button class="px-2 h-6 flex items-center justify-center rounded-lg bg-surface-container-low border border-outline-variant text-on-surface-variant font-label-md text-label-md hover:bg-surface-container-high hover:text-on-surface transition-all duration-150 active:scale-95" id="zoom-fit-btn" type="button">Fit</button>
+<button class="w-6 h-6 flex items-center justify-center rounded-lg bg-surface-container-high border border-outline-variant text-on-surface font-mono-md text-mono-md hover:bg-surface-variant transition-all duration-150 active:scale-95" id="zoom-in-btn" title="Zoom In" type="button">+</button>
+</div>
+<!-- 1px Vertical Hairline -->
+<div class="w-px h-4 bg-outline-variant"></div>
+<!-- PDF Page Controls -->
+<div class="flex items-center gap-1.5">
+<button class="w-6 h-6 flex items-center justify-center rounded-lg bg-surface-container-high border border-outline-variant text-on-surface font-mono-md text-mono-md hover:bg-surface-variant transition-all duration-150 active:scale-95" id="prev-page-btn" title="Previous Page" type="button">&lt;</button>
+<span class="px-1.5 font-mono-md text-mono-md text-on-surface tabular-nums" id="page-readout">3 / 14</span>
+<button class="w-6 h-6 flex items-center justify-center rounded-lg bg-surface-container-high border border-outline-variant text-on-surface font-mono-md text-mono-md hover:bg-surface-variant transition-all duration-150 active:scale-95" id="next-page-btn" title="Next Page" type="button">&gt;</button>
+</div>
+</div>
+<!-- Right: Quiet Metadata -->
+<div class="font-label-md text-label-md text-on-surface-variant tabular-nums">
+            Modified Dec 30, 2026 · Version 3
+          </div>
+</div>
+</main>
+</div>
+</div>
+<script>
+    (function () {
+      let zoom = 150;
+      let page = 3;
+      const totalPages = 14;
+      const pdfPage = document.getElementById('pdf-page');
+      const zoomReadout = document.getElementById('zoom-readout');
+      const pageReadout = document.getElementById('page-readout');
+
+      function updateZoom(newZoom) {
+        zoom = Math.max(25, Math.min(800, newZoom));
+        zoomReadout.textContent = zoom + '%';
+        const scale = zoom / 150;
+        pdfPage.style.transform = `scale(${scale})`;
+      }
+
+      function updatePage(newPage) {
+        page = Math.max(1, Math.min(totalPages, newPage));
+        pageReadout.textContent = `${page} / ${totalPages}`;
+      }
+
+      document.getElementById('zoom-out-btn').addEventListener('click', () => updateZoom(zoom - 25));
+      document.getElementById('zoom-in-btn').addEventListener('click', () => updateZoom(zoom + 25));
+      document.getElementById('zoom-fit-btn').addEventListener('click', () => updateZoom(100));
+      document.getElementById('prev-page-btn').addEventListener('click', () => updatePage(page - 1));
+      document.getElementById('next-page-btn').addEventListener('click', () => updatePage(page + 1));
+    })();
+  </script>
+</body></html>

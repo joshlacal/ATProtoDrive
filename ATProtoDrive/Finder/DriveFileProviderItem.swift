@@ -367,9 +367,13 @@ final class DriveFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderI
         self.isMostRecentVersionDownloaded = isDownloadedLocally
         self.isShared = shared.isShared
         self.isSharedByCurrentUser = shared.isSharedByCurrentUser
+        #if os(iOS)
+        self.contentPolicy = .inherited
+        #else
         self.contentPolicy = (isPinnedOffline && !metadata.isItemTrashed)
             ? .downloadEagerlyAndKeepDownloaded
             : .inherited
+        #endif
         self.itemVersion = NSFileProviderItemVersion(
             contentVersion: metadata.contentVersion,
             metadataVersion: metadata.metadataVersion

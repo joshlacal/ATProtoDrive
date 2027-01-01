@@ -715,8 +715,7 @@ public struct JSONTreeView: View {
     }
 
     private func copyString(_ value: String, feedback: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
+        PasteboardHelper.copyString(value)
         copyFeedback = feedback
         Task {
             try? await Task.sleep(for: .seconds(1.5))
