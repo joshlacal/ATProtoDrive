@@ -9,12 +9,14 @@ struct DriveAccountView: View {
     let library: DriveLibrary
     let queue: TransferQueue
     @Environment(AccountStore.self) private var accounts
+    @Environment(DriveFinderController.self) private var finderController: DriveFinderController?
     @State private var address = ""
     @State private var owned = false
     @State private var managing: SpaceItem?
     @State private var forgetting: SpaceItem?
     @State private var deleting: SpaceItem?
     @State private var deletingBusy = false
+    @State private var pendingMountRef: SpaceRef?
     @State private var summaries: [String: DriveShareSummary] = [:]
     @State private var lastRefreshToken: Int?
     @State private var resolvedHandles: [String: String] = [:]
@@ -242,7 +244,11 @@ struct DriveAccountView: View {
 
     private var shares: some View {
         let list = accounts.spaceModel(for: account.id)
-        let sharedSpaces = list.spaces.filter { $0.accountDID == account.id && $0.isOwnAuthority == owned && $0.spaceType == SpaceDriveStorage.shareType }
+        let sharedSpaces = list.spaces.filter {
+            $0.accountDID == account.id
+                && $0.isOwnAuthority == owned
+                && ($0.spaceType == SpaceDriveStorage.shareType || $0.spaceType == DriveSharedFolder.spaceType)
+        }
         let saved = Set(SpaceListModel.loadCustomSpaceURIs(for: account.id))
         let trimmedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
         let spaceSignature = sharedSpaces.map { $0.ref.uriString() }.joined(separator: "|")
@@ -253,8 +259,8 @@ struct DriveAccountView: View {
                         .font(.title2.bold())
                     Text(
                         owned
-                            ? "Check who has access to each copy, add or remove readers, or delete a shared copy. Changes to your original files stay private."
-                            : "Open a share link or paste a Space address from the sender. Only accounts with permission can open the files."
+                            ? "Check who has access to each shared copy or encrypted folder. Changes to read-only copies stay separate from My Drive."
+                            : "Open a share link or paste a Space address from the sender. Encrypted folders can be verified and mounted directly into My Drive."
                     )
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -271,7 +277,7 @@ struct DriveAccountView: View {
 
             if !owned {
                 HStack(spacing: 8) {
-                    TextField("Paste share link (blue.catbird.atprotodrive://share?…) or address (at:space/…)", text: $address)
+                    TextField("Paste share link or Space address (at:space/…)", text: $address)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(.body, design: .monospaced))
                         .onSubmit { open(address) }
@@ -279,6 +285,24 @@ struct DriveAccountView: View {
                         .buttonStyle(.borderedProminent)
                         .disabled(trimmedAddress.isEmpty)
                 }
+            }
+
+            if let mountRef = pendingMountRef, !owned {
+                DriveMountEncryptedFolderCard(
+                    account: account,
+                    spaceRef: mountRef,
+                    library: library,
+                    finderController: finderController,
+                    onMounted: {
+                        pendingMountRef = nil
+                        address = ""
+                        error = nil
+                        session.navigate(to: BrowserPath(source: .account(did: account.id, destination: .drive)))
+                    },
+                    onDismiss: {
+                        pendingMountRef = nil
+                    }
+                )
             }
 
             if let error {
@@ -292,7 +316,7 @@ struct DriveAccountView: View {
             if list.isLoading || deletingBusy {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(deletingBusy ? "Deleting shared copy…" : "Loading shared copies…")
+                    Text(deletingBusy ? "Deleting shared copy…" : "Loading shared items…")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -305,15 +329,16 @@ struct DriveAccountView: View {
             }
             if sharedSpaces.isEmpty && !list.isLoading {
                 ContentUnavailableView(
-                    owned ? "No Shared Copies Created" : "No Shared Copies",
+                    owned ? "No Shared Folders or Copies" : "Nothing Shared with You Yet",
                     systemImage: "person.2",
                     description: Text(owned
-                        ? "Select files in My Drive and choose Share a Copy to create a read-only copy for specific accounts."
-                        : "Open a clickable share link from a sender or paste its Space address above.")
+                        ? "Share an encrypted folder or create a read-only copy from My Drive."
+                        : "Open a share link from a collaborator or paste an encrypted folder Space address above.")
                 )
             } else if !sharedSpaces.isEmpty {
                 List(sharedSpaces) { space in
                     let uri = space.ref.uriString()
+                    let isEncryptedFolder = space.spaceType == DriveSharedFolder.spaceType
                     let summary = summaries[uri]
                     let senderHandle = resolvedHandles[space.authorityDID]
                     let isCopied = copiedSpaceURI == uri
@@ -326,23 +351,34 @@ struct DriveAccountView: View {
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 6) {
                                         Text(
-                                            owned
-                                                ? (summary?.title ?? "Copy · \(space.skey.prefix(8))")
-                                                : (summary?.title ?? senderHandle.map { "@\($0)" } ?? space.authorityDID)
+                                            isEncryptedFolder
+                                                ? "Encrypted Folder · \(space.skey.prefix(8))"
+                                                : (owned
+                                                    ? (summary?.title ?? "Copy · \(space.skey.prefix(8))")
+                                                    : (summary?.title ?? senderHandle.map { "@\($0)" } ?? space.authorityDID))
                                         )
                                         .fontWeight(.medium)
                                         .lineLimit(1)
                                         .truncationMode(.middle)
-                                        Text(owned ? "Owner" : "Viewer")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(owned ? Color.indigo : Color.secondary)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 1)
-                                            .background((owned ? Color.indigo : Color.secondary).opacity(0.13), in: Capsule())
+                                        if isEncryptedFolder {
+                                            Label("Labyrinth E2EE", systemImage: "lock.shield.fill")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(DriveTheme.encryptedGreen)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(DriveTheme.encryptedGreen.opacity(0.13), in: Capsule())
+                                        } else {
+                                            Text(owned ? "Owner" : "Viewer")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(owned ? Color.indigo : Color.secondary)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background((owned ? Color.indigo : Color.secondary).opacity(0.13), in: Capsule())
+                                        }
                                     }
                                     if owned {
-                                        Text(summary?.metadataLine ?? uri)
-                                            .font(summary == nil ? .system(.caption, design: .monospaced) : .caption)
+                                        Text(isEncryptedFolder ? uri : (summary?.metadataLine ?? uri))
+                                            .font((isEncryptedFolder || summary == nil) ? .system(.caption, design: .monospaced) : .caption)
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
                                             .truncationMode(.middle)
@@ -355,7 +391,10 @@ struct DriveAccountView: View {
                                                 Text(space.authorityDID)
                                                     .font(.system(.caption, design: .monospaced))
                                             }
-                                            if let summary {
+                                            if isEncryptedFolder {
+                                                Text("·")
+                                                Text("Encrypted Shared Folder")
+                                            } else if let summary {
                                                 Text("·")
                                                 Text(summary.metadataLine)
                                             }
@@ -373,17 +412,25 @@ struct DriveAccountView: View {
                         }
                         .buttonStyle(.plain)
 
+                        if isEncryptedFolder && !owned {
+                            Button("Mount…", systemImage: "externaldrive.badge.plus") {
+                                pendingMountRef = space.ref
+                                error = nil
+                            }
+                            .controlSize(.small)
+                        }
+
                         Button(
-                            isCopied ? "Copied" : "Copy Link",
-                            systemImage: isCopied ? "checkmark" : "link"
+                            isCopied ? "Copied" : (isEncryptedFolder ? "Copy Address" : "Copy Link"),
+                            systemImage: isCopied ? "checkmark" : (isEncryptedFolder ? "doc.on.doc" : "link")
                         ) {
                             copyShareLink(for: space.ref)
                         }
                         .controlSize(.small)
                         .foregroundStyle(isCopied ? DriveTheme.encryptedGreen : .primary)
-                        .help(isCopied ? "Copied clickable share link" : "Copy clickable share link")
+                        .help(isCopied ? "Copied" : (isEncryptedFolder ? "Copy Space address" : "Copy clickable share link"))
 
-                        if owned {
+                        if owned && !isEncryptedFolder {
                             Button("Manage Access…") { managing = space }
                                 .controlSize(.small)
                             Button("Delete Copy…", systemImage: "trash", role: .destructive) {
@@ -394,7 +441,7 @@ struct DriveAccountView: View {
                             .disabled(deletingBusy)
                             .help("Delete this shared copy")
                             .accessibilityLabel("Delete shared copy")
-                        } else if saved.contains(uri) {
+                        } else if !owned && saved.contains(uri) {
                             Button("Forget Address…", systemImage: "bookmark.slash") { forgetting = space }
                                 .labelStyle(.iconOnly)
                                 .controlSize(.small)
@@ -422,7 +469,9 @@ struct DriveAccountView: View {
             await list.load(account: account)
             if isManualRefresh {
                 let refreshedSpaces = list.spaces.filter {
-                    $0.accountDID == account.id && $0.isOwnAuthority == owned && $0.spaceType == SpaceDriveStorage.shareType
+                    $0.accountDID == account.id
+                        && $0.isOwnAuthority == owned
+                        && ($0.spaceType == SpaceDriveStorage.shareType || $0.spaceType == DriveSharedFolder.spaceType)
                 }
                 await loadShareMetadata(for: refreshedSpaces)
             }
@@ -454,7 +503,9 @@ struct DriveAccountView: View {
                 resolvedHandles[did] = handle
             }
         }
-        let missing = spaces.filter { summaries[$0.ref.uriString()] == nil }
+        let missing = spaces.filter {
+            $0.spaceType == SpaceDriveStorage.shareType && summaries[$0.ref.uriString()] == nil
+        }
         guard !missing.isEmpty else { return }
         let limit = DriveBlockRunner.defaultMaxConcurrency
         await withTaskGroup(of: (String, DriveShareSummary?).self) { group in
@@ -519,13 +570,20 @@ struct DriveAccountView: View {
     }
 
     private func open(_ uri: String) {
-        guard let ref = DriveShareLink.parseAddressOrLink(uri) else {
+        guard let ref = DriveShareLink.parseSharedSpace(uri) else {
             self.error = "Enter a valid ATProtoDrive share link or at:space/ address."
+            return
+        }
+        if ref.spaceType == DriveSharedFolder.spaceType {
+            self.error = nil
+            owned = false
+            pendingMountRef = ref
             return
         }
         do {
             _ = try DriveSpaces(account: account).openShare(ref.uriString())
             self.error = nil
+            pendingMountRef = nil
             if session.path?.source != source { session.navigate(to: BrowserPath(source: source)) }
             var path = BrowserPath(source: source)
             path.driveShareURI = ref.uriString()
@@ -977,5 +1035,425 @@ private struct DriveShareMembersView: View {
         for (did, handle) in resolved {
             handles[did] = handle
         }
+    }
+}
+
+// MARK: - Inline Mount Encrypted Folder Verification Card
+
+/// Verifies a `blue.catbird.drive.folder` Space's signed `folderKey` record, checks owner TOFU pin +
+/// Safety Number, lets the recipient pick a My Drive destination and Finder sync option, and mounts
+/// the live encrypted folder into `DriveV3Storage`.
+private struct DriveMountEncryptedFolderCard: View {
+    private struct VerifiedFolder {
+        let keyVersion: Int
+        let role: DriveSharedRole
+        let memberCount: Int
+        let ownerHandle: String?
+        let ownerPublicKey: DriveSharingPublicKey
+        let localIdentity: DriveSharingIdentity
+        let keyChangedWarning: Bool
+    }
+
+    private struct DestinationOption: Identifiable, Hashable {
+        let id: UUID?
+        let label: String
+    }
+
+    let account: AccountStore.Account
+    let spaceRef: SpaceRef
+    let library: DriveLibrary
+    let finderController: DriveFinderController?
+    let onMounted: () -> Void
+    let onDismiss: () -> Void
+
+    @State private var verifying = true
+    @State private var needsSharingIdentity = false
+    @State private var enablingIdentity = false
+    @State private var verified: VerifiedFolder?
+    @State private var folderName = ""
+    @State private var destinations: [DestinationOption] = [DestinationOption(id: nil, label: "My Drive")]
+    @State private var selectedParentID: UUID?
+    @State private var syncInFinder = true
+    @State private var confirmedKeyChange = false
+    @State private var showingSafetyNumber = false
+    @State private var mounting = false
+    @State private var error: String?
+
+    private var canMount: Bool {
+        guard let verified, !mounting, !verifying else { return false }
+        if verified.keyChangedWarning && !confirmedKeyChange { return false }
+        return !folderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Image(systemName: "folder.badge.person.crop")
+                    .font(.title2)
+                    .foregroundStyle(DriveTheme.folderCyanGradient)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Mount Encrypted Folder")
+                        .font(.headline)
+                    Text(spaceRef.uriString())
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
+                Spacer(minLength: 8)
+                if let verified {
+                    Label("Labyrinth E2EE · Key v\(verified.keyVersion)", systemImage: "lock.shield.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(DriveTheme.encryptedGreen)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(DriveTheme.encryptedGreen.opacity(0.13), in: Capsule())
+                }
+                Button("Dismiss", systemImage: "xmark") {
+                    onDismiss()
+                }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .disabled(mounting || enablingIdentity)
+            }
+
+            if verifying {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Verifying owner signature and folder key…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            } else if needsSharingIdentity {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Enable Encrypted Folder Sharing on this account to unwrap the folder key and mount this Space.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        Button(enablingIdentity ? "Enabling…" : "Enable Sharing Identity") {
+                            Task { await enableIdentityAndRetry() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(enablingIdentity)
+                        if enablingIdentity {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                }
+            } else if let verified {
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
+                    GridRow {
+                        Text("Owner")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Text(verified.ownerHandle.map { "@\($0)" } ?? spaceRef.spaceDID)
+                                .font(.callout.weight(.medium))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Button("Safety Number…") {
+                                showingSafetyNumber = true
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                        }
+                    }
+                    GridRow {
+                        Text("Your role")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            DriveSharedRoleBadge(role: verified.role)
+                            Text("\(verified.memberCount) \(verified.memberCount == 1 ? "member" : "members")")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    GridRow {
+                        Text("Folder name")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        TextField("Shared Folder", text: $folderName)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(maxWidth: 280)
+                            .disabled(mounting)
+                    }
+                    GridRow {
+                        Text("Mount inside")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 14) {
+                            Picker("Mount inside", selection: $selectedParentID) {
+                                ForEach(destinations) { option in
+                                    Text(option.label).tag(option.id)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(maxWidth: 220)
+                            .disabled(mounting)
+
+                            Toggle("Sync in Finder", isOn: $syncInFinder)
+                                .toggleStyle(.checkbox)
+                                .disabled(mounting)
+                        }
+                    }
+                }
+
+                if verified.keyChangedWarning {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(DriveTheme.conflictAmber)
+                        Text("Owner’s sharing key changed since first seen. Compare Safety Numbers before mounting.")
+                            .font(.caption)
+                            .foregroundStyle(DriveTheme.conflictAmber)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        Toggle("Confirm new key", isOn: $confirmedKeyChange)
+                            .toggleStyle(.checkbox)
+                            .font(.caption)
+                    }
+                    .padding(8)
+                    .background(DriveTheme.conflictAmber.opacity(0.10), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control))
+                }
+
+                HStack(spacing: 10) {
+                    if mounting {
+                        ProgressView("Mounting folder…").controlSize(.small)
+                    }
+                    Spacer()
+                    Button("Cancel") { onDismiss() }
+                        .disabled(mounting)
+                    Button("Mount into My Drive") {
+                        Task { await mountFolder(verified) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canMount)
+                }
+            }
+
+            if let error {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(DriveTheme.destructiveRed)
+                        .padding(.top, 2)
+                    Text(error)
+                        .font(.callout)
+                        .foregroundStyle(DriveTheme.destructiveRed)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(14)
+        .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+        )
+        .task(id: spaceRef.uriString()) {
+            await verifySpace()
+        }
+        .sheet(isPresented: $showingSafetyNumber) {
+            if let verified {
+                DriveSafetyNumberSheet(
+                    localDID: account.id,
+                    localKey: verified.localIdentity.publicKey,
+                    remoteDID: spaceRef.spaceDID,
+                    remoteHandle: verified.ownerHandle,
+                    remoteKey: verified.ownerPublicKey
+                ) {
+                    confirmedKeyChange = true
+                    showingSafetyNumber = false
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func verifySpace() async {
+        verifying = true
+        needsSharingIdentity = false
+        verified = nil
+        error = nil
+        confirmedKeyChange = false
+        defer { verifying = false }
+
+        do {
+            guard let v3 = try await library.cloudDrive(for: account) as? DriveV3Storage else {
+                error = "Mounting encrypted shared folders requires a Labyrinth Storage v3 My Drive."
+                return
+            }
+            let keys = try await v3.store.keys()
+            let identity = try keys.sharingIdentity()
+            let host = DriveSharedPetrelHost(account: account)
+            let service = DriveSharedFolderService(host: host)
+
+            if try await service.fetchSharingKey(for: account.id) == nil {
+                needsSharingIdentity = true
+                return
+            }
+
+            let ownerPublicKey: DriveSharingPublicKey
+            if spaceRef.spaceDID == account.id {
+                ownerPublicKey = identity.publicKey
+            } else if let fetched = try await service.fetchSharingKey(for: spaceRef.spaceDID) {
+                ownerPublicKey = fetched
+            } else {
+                throw DriveError.notConfigured
+            }
+
+            var pinStore = try await v3.loadPinStore()
+            let (pinResult, _) = try pinStore.evaluate(did: spaceRef.spaceDID, observedKey: ownerPublicKey, keys: keys)
+            let keyChanged: Bool
+            if case .keyChanged = pinResult { keyChanged = true } else { keyChanged = false }
+
+            let listed = try await host.listRecords(in: spaceRef, repo: spaceRef.spaceDID, kind: .folderKey)
+            var records: [Int: DriveFolderKeyRecord] = [:]
+            for entry in listed {
+                guard let raw = entry.record else { continue }
+                let (parsed, _) = try DriveFolderKeyRecord.fromRecord(raw, key: entry.key)
+                records[parsed.keyVersion] = parsed
+            }
+            let chain = try DriveFolderKeyRecord.unwrapKeyChain(
+                records: records,
+                for: account.id,
+                identity: identity,
+                ownerPublicKey: ownerPublicKey,
+                spaceURI: spaceRef.uriString()
+            )
+            guard let role = chain.latestMemberList.role(for: account.id) else {
+                throw DriveError.wrongPolicy
+            }
+
+            let ownerHandle = await DriveHandleResolver.shared.resolveHandle(for: spaceRef.spaceDID)
+            if folderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                folderName = ownerHandle.map { "\($0) Shared Folder" } ?? "Shared Folder"
+            }
+
+            // Populate My Drive destination picker excluding mounted shared folders and their descendants.
+            if let catalog = try? await v3.load() {
+                destinations = Self.buildDestinationOptions(from: catalog)
+            } else {
+                destinations = [DestinationOption(id: nil, label: "My Drive")]
+            }
+
+            verified = VerifiedFolder(
+                keyVersion: chain.latestVersion,
+                role: role,
+                memberCount: chain.latestMemberList.members.count,
+                ownerHandle: ownerHandle,
+                ownerPublicKey: ownerPublicKey,
+                localIdentity: identity,
+                keyChangedWarning: keyChanged
+            )
+        } catch is CancellationError {
+            return
+        } catch {
+            self.error = DriveBrowser.describe(error)
+        }
+    }
+
+    @MainActor
+    private func enableIdentityAndRetry() async {
+        enablingIdentity = true
+        error = nil
+        defer { enablingIdentity = false }
+        do {
+            guard let v3 = try await library.cloudDrive(for: account) as? DriveV3Storage else {
+                error = "Mounting encrypted shared folders requires a Labyrinth Storage v3 My Drive."
+                return
+            }
+            let keys = try await v3.store.keys()
+            let service = DriveSharedFolderService(host: DriveSharedPetrelHost(account: account))
+            _ = try await service.enableSharing(for: account.id, driveKeys: keys)
+            await verifySpace()
+        } catch is CancellationError {
+            return
+        } catch {
+            self.error = DriveBrowser.describe(error)
+        }
+    }
+
+    @MainActor
+    private func mountFolder(_ verified: VerifiedFolder) async {
+        mounting = true
+        error = nil
+        defer { mounting = false }
+
+        do {
+            guard let v3 = try await library.cloudDrive(for: account) as? DriveV3Storage else {
+                error = "Mounting encrypted shared folders requires a Labyrinth Storage v3 My Drive."
+                return
+            }
+            let keys = try await v3.store.keys()
+            var pinStore = try await v3.loadPinStore()
+            if verified.keyChangedWarning {
+                let sealed = try pinStore.confirmChangedKey(
+                    for: spaceRef.spaceDID,
+                    newKey: verified.ownerPublicKey,
+                    keys: keys
+                )
+                try await v3.savePin(sealed, updating: pinStore)
+            } else {
+                let (_, sealed) = try pinStore.evaluate(
+                    did: spaceRef.spaceDID,
+                    observedKey: verified.ownerPublicKey,
+                    keys: keys
+                )
+                if let sealed {
+                    try await v3.savePin(sealed, updating: pinStore)
+                }
+            }
+
+            let mount = DriveSharedMount(
+                spaceURI: spaceRef.uriString(),
+                ownerDID: spaceRef.spaceDID,
+                latestKeyVersion: verified.keyVersion,
+                role: verified.role,
+                memberCount: verified.memberCount,
+                isEncrypted: true
+            )
+            _ = try await v3.mountSharedFolder(
+                name: folderName,
+                parent: selectedParentID,
+                mount: mount
+            )
+            library.changed(account.id)
+            if syncInFinder, let finderController, !finderController.isAccountMountedInFinder(account.id) {
+                await finderController.setAccountFinderEnabled(true, account: account)
+            }
+            onMounted()
+        } catch is CancellationError {
+            return
+        } catch {
+            self.error = DriveBrowser.describe(error)
+        }
+    }
+
+    private static func buildDestinationOptions(from catalog: DriveCatalog) -> [DestinationOption] {
+        var options = [DestinationOption(id: nil, label: "My Drive")]
+        let regularFolders = catalog.items.values
+            .filter { item in
+                guard item.kind == .folder, item.trashedAt == nil else { return false }
+                var cursor = item.parent
+                var steps = 0
+                while let parentID = cursor, steps <= DriveFormat.maximumDepth + 2 {
+                    if catalog.items[parentID]?.kind == .shared { return false }
+                    cursor = catalog.items[parentID]?.parent
+                    steps += 1
+                }
+                return true
+            }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+
+        for folder in regularFolders {
+            options.append(DestinationOption(id: folder.id, label: "My Drive / \(folder.name)"))
+        }
+        return options
     }
 }

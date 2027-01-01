@@ -387,6 +387,7 @@ struct DriveItemDetails: View {
     var copyPath: ((DriveItem) -> Void)?
     @State var showingPrevious: Bool
     @State private var isTitleHovered = false
+    @State private var sharedMountWarning: DriveSharedMountSyncWarning?
 
     init(
         model: DriveBrowser,
@@ -698,13 +699,25 @@ struct DriveItemDetails: View {
                 Spacer(minLength: 0)
             }
 
-            if !model.readOnly && model.account != nil {
+            if !model.readOnly && model.account != nil && model.teamDrive == nil && model.remoteStorage is DriveV3Storage {
                 if item.isSharedFolder {
-                    Button("Manage Access…", systemImage: "person.2") {
+                    if let warning = sharedMountWarning {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: warning.isSecurityHalt ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(warning.isSecurityHalt ? DriveTheme.destructiveRed : DriveTheme.conflictAmber)
+                                .padding(.top, 2)
+                            Text(warning.message)
+                                .font(.caption)
+                                .foregroundStyle(warning.isSecurityHalt ? DriveTheme.destructiveRed : DriveTheme.conflictAmber)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    Button("Manage Shared Folder…", systemImage: "person.2") {
                         model.dialog = .manageSharedFolder(item)
                     }
                     .buttonStyle(.link)
-                } else if item.isFolder {
+                } else if item.isFolder && canShareAsEncryptedFolder(item) {
                     Button("Share Folder…", systemImage: "folder.badge.person.crop") {
                         model.dialog = .shareFolder(item)
                     }
@@ -712,6 +725,37 @@ struct DriveItemDetails: View {
                 }
             }
         }
+        .task(id: item.id) {
+            guard item.isSharedFolder, let v3 = model.remoteStorage as? DriveV3Storage else {
+                sharedMountWarning = nil
+                return
+            }
+            sharedMountWarning = await v3.sharedMountWarnings()[item.id]
+        }
+    }
+
+    private func canShareAsEncryptedFolder(_ folder: DriveItem) -> Bool {
+        guard folder.kind == .folder, folder.trashedAt == nil else { return false }
+        let items = model.catalog.items
+        var cursor = folder.parent
+        var steps = 0
+        while let parentID = cursor, steps <= DriveFormat.maximumDepth + 2 {
+            if items[parentID]?.isSharedFolder == true { return false }
+            cursor = items[parentID]?.parent
+            steps += 1
+        }
+        var queue = [folder.id]
+        var visited: Set<UUID> = [folder.id]
+        while !queue.isEmpty {
+            let current = queue.removeFirst()
+            for child in items.values where child.parent == current && child.trashedAt == nil {
+                if child.isSharedFolder { return false }
+                if child.isFolder && visited.insert(child.id).inserted {
+                    queue.append(child.id)
+                }
+            }
+        }
+        return true
     }
 
     @ViewBuilder

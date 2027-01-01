@@ -17,7 +17,7 @@ cp Integration/Swan/Client/{DriveRoundTrip,DriveV3RoundTrip}.swift Integration/S
 cp ATProtoDrive/Drive/{DriveCatalog,DriveStorage,DriveFiles,DriveTrustPolicy,DriveFinderUpdate,DriveMerge,DriveReplica,DriveSpaceVault,SpaceDriveStorage}.swift "$sources"
 cp ATProtoDrive/Drive/V3/{DriveV3Keys,DriveV3Records,DriveV3Host,DriveV3PetrelHost,DriveV3Store,DriveV3Commit,DriveV3Journal,DriveV3Contents,DriveV3Catalog,DriveV3StateFile,DriveV3Storage,DriveV3Repair,DriveV3PacedHost}.swift "$sources"
 # DriveCatalog and DriveReplica also decode shared mounts and reference team storage.
-cp ATProtoDrive/Drive/V3/{DriveSharedCrypto,DriveSharedFolder,DriveV3GroupHost,TeamDriveStorage}.swift "$sources"
+cp ATProtoDrive/Drive/V3/{DriveSharedCrypto,DriveSharedFolder,DriveSharedMerge,DriveSharedFolderService,DriveV3GroupHost,TeamDriveStorage}.swift "$sources"
 cp ATProtoDrive/Drive/DriveStartOver.swift "$sources"
 cp ATProtoDrive/Accounts/DriveOAuthConfiguration.swift "$sources"
 cp ATProtoDrive/Finder/{DriveCrossProcessLock,DriveSharedContainer}.swift "$sources"

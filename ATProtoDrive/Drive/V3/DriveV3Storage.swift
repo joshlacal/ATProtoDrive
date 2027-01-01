@@ -26,6 +26,7 @@ actor DriveV3Storage: DriveCloudStorage, SpaceVaultLockParticipant {
     nonisolated var v3Space: String? { spaceURI }
 
     let store: DriveV3Store
+    let sharedCoordinator: DriveSharedFolderCoordinator?
     private let vaultStore: any DriveVaultKeyStore
     private let journal: DriveV3Journal
     private let known: DriveV3StateFile?
@@ -35,6 +36,8 @@ actor DriveV3Storage: DriveCloudStorage, SpaceVaultLockParticipant {
     private var versions: [UUID: DriveV3Version] = [:]
     /// Recently used contents records, oldest first.
     private var contents: [(version: UUID, records: [DriveV3Content])] = []
+    private var pinStoreCache: DrivePinStore?
+    private var persistedPinKeys: Set<String> = []
     private var stateLocalEpoch: UInt64 = 0
     private var stateRegistryEpoch: UInt64 = 0
 
@@ -43,11 +46,13 @@ actor DriveV3Storage: DriveCloudStorage, SpaceVaultLockParticipant {
         vaultStore: any DriveVaultKeyStore,
         journal: DriveV3Journal,
         known: DriveV3StateFile?,
-        lockRegistry: SpaceVaultLockRegistry? = nil
+        lockRegistry: SpaceVaultLockRegistry? = nil,
+        sharedCoordinator: DriveSharedFolderCoordinator? = nil
     ) {
         let resolvedRegistry = lockRegistry ?? store.lockRegistry
         spaceURI = store.space
         self.store = store
+        self.sharedCoordinator = sharedCoordinator
         self.vaultStore = vaultStore
         self.journal = journal
         self.known = known
@@ -69,7 +74,10 @@ actor DriveV3Storage: DriveCloudStorage, SpaceVaultLockParticipant {
         return try created.catalog()
     }
 
-    func load() async throws -> DriveCatalog { try await current().catalog() }
+    func load() async throws -> DriveCatalog {
+        let currentState = try await current()
+        return try await catalogWithOverlay(for: currentState)
+    }
 
     /// For an offline copy, which also needs to know where the state came from and how it is stored.
     func received() async throws -> DriveV3State { try await current() }
@@ -107,7 +115,8 @@ actor DriveV3Storage: DriveCloudStorage, SpaceVaultLockParticipant {
         cacheEpoch.bump()
         lockRegistry.lockSpace(spaceURI)
         await store.lock()
-        (state, versions, contents) = (nil, [:], [])
+        await sharedCoordinator?.invalidate()
+        (state, versions, contents, pinStoreCache, persistedPinKeys) = (nil, [:], [], nil, [])
         // It holds names.
         let stateFileError: (any Error)?
         do {
@@ -134,15 +143,19 @@ actor DriveV3Storage: DriveCloudStorage, SpaceVaultLockParticipant {
         invalidateUnlockedCache()
     }
 
-    private func evictUnlockedMemory() {
+    private func evictUnlockedMemory() async {
         purgeStaleCachedMetadataIfNeeded()
+        await sharedCoordinator?.invalidate()
     }
 
     private func purgeStaleCachedMetadataIfNeeded() {
         let currentLocal = cacheEpoch.current()
         let currentRegistry = lockRegistry.currentEpoch(for: spaceURI)
         if stateLocalEpoch != currentLocal || stateRegistryEpoch != currentRegistry {
-            (state, versions, contents) = (nil, [:], [])
+            (state, versions, contents, pinStoreCache, persistedPinKeys) = (nil, [:], [], nil, [])
+            if let coordinator = sharedCoordinator {
+                Task { await coordinator.invalidate() }
+            }
         }
     }
 
@@ -234,24 +247,43 @@ actor DriveV3Storage: DriveCloudStorage, SpaceVaultLockParticipant {
 
     func blocks(of version: DriveVersion) async throws -> [String] {
         if let blocks = version.blocks { return blocks }
-        return try await records(of: version).flatMap { record in
-            stride(from: 0, to: record.hashes.count, by: 32).map { start in
-                record.hashes.dropFirst(start).prefix(32).map { String(format: "%02x", $0) }.joined()
+        if let personal = try await personalRecordsIfPresent(of: version) {
+            return personal.flatMap { record in
+                stride(from: 0, to: record.hashes.count, by: 32).map { start in
+                    record.hashes.dropFirst(start).prefix(32).map { String(format: "%02x", $0) }.joined()
+                }
             }
         }
+        if let sharedCoordinator, let sharedBlocks = try await sharedCoordinator.blocks(of: version) {
+            return sharedBlocks
+        }
+        throw DriveError.invalidBlock
     }
 
     func get(_ block: DriveBlock) async throws -> Data {
-        try await store.block(block.index, of: records(of: block.version), size: block.version.size)
+        if let personal = try await personalRecordsIfPresent(of: block.version) {
+            return try await store.block(block.index, of: personal, size: block.version.size)
+        }
+        if let sharedCoordinator, let data = try await sharedCoordinator.readBlock(block) {
+            return data
+        }
+        throw DriveError.invalidBlock
     }
 
-    private func records(of version: DriveVersion) async throws -> [DriveV3Content] {
+    private func personalRecordsIfPresent(of version: DriveVersion) async throws -> [DriveV3Content]? {
         purgeStaleCachedMetadataIfNeeded()
         if state == nil { _ = try await current() }
         guard let stored = versions[version.id] ?? version.copyOf.flatMap({ versions[$0] }), stored.size == version.size else {
-            throw DriveError.invalidBlock
+            return nil
         }
         return try await records(of: stored)
+    }
+
+    private func records(of version: DriveVersion) async throws -> [DriveV3Content] {
+        guard let found = try await personalRecordsIfPresent(of: version) else {
+            throw DriveError.invalidBlock
+        }
+        return found
     }
 
     private func records(of version: DriveV3Version) async throws -> [DriveV3Content] {
@@ -270,6 +302,361 @@ actor DriveV3Storage: DriveCloudStorage, SpaceVaultLockParticipant {
         return found
     }
 
+    // MARK: TOFU Pin Store & Shared Folder Mounts
+
+    /// Loads and decrypts all persisted `blue.catbird.drive.pin` records from this personal v3 Space.
+    func loadPinStore() async throws -> DrivePinStore {
+        purgeStaleCachedMetadataIfNeeded()
+        if let cached = pinStoreCache { return cached }
+        let epochs = currentCacheEpochs()
+        let keys = try await store.keys()
+        let listed = try await store.host.list(.pin, values: true)
+        var pins: [String: DriveContactPin] = [:]
+        var hashes: [String: Data] = [:]
+        var rkeys = Set<String>()
+        for entry in listed {
+            guard let raw = entry.record else { continue }
+            do {
+                let (pin, hash) = try DriveContactPin.open(raw, key: entry.key, with: keys)
+                pins[pin.did] = pin
+                hashes[DrivePinStore.digestKey(for: entry.key)] = hash
+                rkeys.insert(entry.key)
+            } catch {
+                // Skip unreadable or future-version pin records rather than breaking unrelated contacts.
+                continue
+            }
+        }
+        guard cacheEpoch.current() == epochs.local,
+              lockRegistry.currentEpoch(for: spaceURI) == epochs.registry else {
+            throw DriveError.vaultLocked
+        }
+        let loaded = DrivePinStore(pins: pins, sealedHashes: hashes)
+        pinStoreCache = loaded
+        persistedPinKeys = rkeys
+        return loaded
+    }
+
+    /// Persists one or more sealed `blue.catbird.drive.pin` records into this personal v3 Space.
+    func savePins(_ pins: [DriveV3Sealed], updating pinStore: DrivePinStore? = nil) async throws {
+        purgeStaleCachedMetadataIfNeeded()
+        guard !pins.isEmpty else {
+            if let pinStore { pinStoreCache = pinStore }
+            return
+        }
+        if pinStoreCache == nil {
+            _ = try? await loadPinStore()
+        }
+        let epochs = currentCacheEpochs()
+        var writes: [DriveV3Write] = []
+        var knownKeys = persistedPinKeys
+        for sealed in pins {
+            if knownKeys.contains(sealed.key) {
+                writes.append(.update(.pin, key: sealed.key, sealed.record))
+            } else {
+                writes.append(.create(.pin, key: sealed.key, sealed.record))
+                knownKeys.insert(sealed.key)
+            }
+        }
+        let chunkSize = 180
+        var start = 0
+        while start < writes.count {
+            let end = min(start + chunkSize, writes.count)
+            try await store.host.apply(Array(writes[start..<end]))
+            start = end
+        }
+        guard cacheEpoch.current() == epochs.local,
+              lockRegistry.currentEpoch(for: spaceURI) == epochs.registry else {
+            throw DriveError.vaultLocked
+        }
+        persistedPinKeys = knownKeys
+        if let pinStore {
+            pinStoreCache = pinStore
+        } else {
+            pinStoreCache = nil
+        }
+    }
+
+    func savePin(_ pin: DriveV3Sealed, updating pinStore: DrivePinStore? = nil) async throws {
+        try await savePins([pin], updating: pinStore)
+    }
+
+    /// Active per-mount sync or security warnings from the last shared folder sync.
+    func sharedMountWarnings() async -> [UUID: DriveSharedMountSyncWarning] {
+        guard let sharedCoordinator else { return [:] }
+        return await sharedCoordinator.activeWarnings()
+    }
+
+    /// Collects all existing descendant items and their decrypted `DriveV3Content` records inside a
+    /// regular My Drive folder so `DriveSharedFolderService.createSharedFolder` can move them into a
+    /// new shared Space with zero blob re-uploads.
+    func collectSubtreeForSharing(
+        folderID: UUID
+    ) async throws -> (items: [DriveV3Item], contents: [UUID: [DriveV3Content]]) {
+        let currentState = try await latest()
+        let stored = currentState.storedItems
+        guard let folder = stored[folderID], folder.kind == .folder, folder.trashedAt == nil else {
+            throw DriveError.invalidLocation
+        }
+        guard !Self.hasSharedAncestor(folderID, in: stored) else {
+            throw DriveError.invalidLocation
+        }
+
+        var childrenByParent: [UUID: [UUID]] = [:]
+        for item in stored.values where item.trashedAt == nil {
+            if let parent = item.parent {
+                childrenByParent[parent, default: []].append(item.id)
+            }
+        }
+
+        var descendantIDs: [UUID] = []
+        var queue = childrenByParent[folderID] ?? []
+        var visited: Set<UUID> = [folderID]
+        while !queue.isEmpty {
+            let nextID = queue.removeFirst()
+            guard visited.insert(nextID).inserted else { continue }
+            guard let candidate = stored[nextID] else { continue }
+            // Disallow nesting a shared folder inside another shared folder.
+            guard candidate.kind != .shared else { throw DriveError.invalidLocation }
+            descendantIDs.append(nextID)
+            if let kids = childrenByParent[nextID] {
+                queue.append(contentsOf: kids)
+            }
+        }
+
+        var movedItems: [DriveV3Item] = []
+        var movedContents: [UUID: [DriveV3Content]] = [:]
+        for id in descendantIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
+            guard case .item(let entry) = currentState.entries[id] else { continue }
+            let remappedParent: UUID? = (entry.parent == folderID) ? nil : entry.parent
+            let remapped = DriveV3Item(
+                id: entry.id,
+                parent: remappedParent,
+                name: entry.name,
+                kind: entry.kind,
+                created: entry.created,
+                modified: entry.modified,
+                starred: entry.starred,
+                trashedAt: entry.trashedAt,
+                versions: entry.versions,
+                sharedMount: nil
+            )
+            movedItems.append(remapped)
+            for version in entry.versions where version.size > 0 && movedContents[version.id] == nil {
+                movedContents[version.id] = try await records(of: version)
+            }
+        }
+        return (movedItems, movedContents)
+    }
+
+    /// Converts an existing personal folder to `.shared` with `mount` and removes the moved subtree
+    /// items from the personal Space in a single atomic v3 commit.
+    func convertFolderToShared(
+        folderID: UUID,
+        mount: DriveSharedMount,
+        removingMovedIDs movedIDs: Set<UUID>
+    ) async throws -> DriveCatalog {
+        var currentState = try await latest()
+        let stored = currentState.storedItems
+        guard case .item(let existing) = currentState.entries[folderID],
+              existing.kind == .folder,
+              existing.trashedAt == nil,
+              !Self.hasSharedAncestor(folderID, in: stored) else {
+            throw DriveError.invalidLocation
+        }
+
+        let updatedFolder = DriveV3Item(
+            id: existing.id,
+            parent: existing.parent,
+            name: existing.name,
+            kind: .shared,
+            created: existing.created,
+            modified: Date(),
+            starred: existing.starred,
+            trashedAt: nil,
+            versions: [],
+            sharedMount: mount
+        )
+
+        var removedIDs = movedIDs
+        removedIDs.remove(folderID)
+
+        var stillUsedContentKeys = Set<String>()
+        for (id, entry) in currentState.entries where id != folderID && !removedIDs.contains(id) {
+            if case .item(let item) = entry {
+                for version in item.versions {
+                    for ref in version.content {
+                        stillUsedContentKeys.insert(ref.key)
+                    }
+                }
+            }
+        }
+        var dropContents = Set<String>()
+        for id in removedIDs {
+            if case .item(let item) = currentState.entries[id] {
+                for version in item.versions {
+                    for ref in version.content where !stillUsedContentKeys.contains(ref.key) {
+                        dropContents.insert(ref.key)
+                    }
+                }
+            }
+        }
+
+        let edits = DriveV3Edits(
+            put: [updatedFolder],
+            remove: Array(removedIDs),
+            contents: [],
+            dropContents: Array(dropContents)
+        )
+        let epochs = currentCacheEpochs()
+        currentState = try await store.commit(edits, on: currentState)
+        try rememberIfUnlocked(currentState, epochs: epochs)
+        return try await catalogWithOverlay(for: currentState)
+    }
+
+    /// Inserts a new `.shared` mount folder into My Drive (or updates an existing active mount for the same Space).
+    func mountSharedFolder(
+        name: String,
+        parent: UUID?,
+        mount: DriveSharedMount
+    ) async throws -> (folder: DriveItem, catalog: DriveCatalog) {
+        var currentState = try await latest()
+        let stored = currentState.storedItems
+        if let parent {
+            guard let targetParent = stored[parent],
+                  targetParent.kind == .folder,
+                  targetParent.trashedAt == nil,
+                  !Self.hasSharedAncestor(parent, in: stored) else {
+                throw DriveError.invalidLocation
+            }
+        }
+
+        // If this Space is already mounted (non-trashed), update its mount metadata in place.
+        if let existing = stored.values.first(where: {
+            $0.kind == .shared && $0.trashedAt == nil && $0.sharedMount?.spaceURI == mount.spaceURI
+        }) {
+            let catalog = try await updateSharedMount(folderID: existing.id, mount: mount)
+            let updatedFolder = catalog.items[existing.id] ?? existing
+            return (updatedFolder, catalog)
+        }
+
+        let takenNames = Set(
+            stored.values
+                .filter { $0.parent == parent && $0.trashedAt == nil }
+                .map { DriveFormat.nameKey($0.name) }
+        )
+        let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseName = cleaned.isEmpty ? "Shared Folder" : cleaned
+        let resolvedName = try DriveCatalog.uniqueName(baseName, excluding: takenNames)
+        let now = Date()
+        let mounted = DriveV3Item(
+            id: UUID(),
+            parent: parent,
+            name: resolvedName,
+            kind: .shared,
+            created: now,
+            modified: now,
+            starred: false,
+            trashedAt: nil,
+            versions: [],
+            sharedMount: mount
+        )
+        let edits = DriveV3Edits(put: [mounted], remove: [], contents: [], dropContents: [])
+        let epochs = currentCacheEpochs()
+        currentState = try await store.commit(edits, on: currentState)
+        try rememberIfUnlocked(currentState, epochs: epochs)
+        let catalog = try await catalogWithOverlay(for: currentState)
+        return (catalog.items[mounted.id] ?? DriveItem(mounted), catalog)
+    }
+
+    /// Persists updated `DriveSharedMount` metadata (key version, role, member count) on an existing mounted folder.
+    func updateSharedMount(folderID: UUID, mount: DriveSharedMount) async throws -> DriveCatalog {
+        var currentState = try await latest()
+        guard case .item(let existing) = currentState.entries[folderID],
+              existing.kind == .shared else {
+            throw DriveError.invalidLocation
+        }
+        let updated = DriveV3Item(
+            id: existing.id,
+            parent: existing.parent,
+            name: existing.name,
+            kind: .shared,
+            created: existing.created,
+            modified: Date(),
+            starred: existing.starred,
+            trashedAt: existing.trashedAt,
+            versions: [],
+            sharedMount: mount
+        )
+        let edits = DriveV3Edits(put: [updated], remove: [], contents: [], dropContents: [])
+        let epochs = currentCacheEpochs()
+        currentState = try await store.commit(edits, on: currentState)
+        try rememberIfUnlocked(currentState, epochs: epochs)
+        return try await catalogWithOverlay(for: currentState)
+    }
+
+    private func catalogWithOverlay(for currentState: DriveV3State) async throws -> DriveCatalog {
+        guard let sharedCoordinator else { return try currentState.catalog() }
+        let active = Self.activeMounts(in: currentState)
+        guard !active.isEmpty else {
+            await sharedCoordinator.invalidate()
+            return try currentState.catalog()
+        }
+        let driveKeys = try await store.keys()
+        let pinStore = try? await loadPinStore()
+        let overlaid = await sharedCoordinator.syncMounts(active, driveKeys: driveKeys, pinStore: pinStore)
+        return try Self.overlayCatalog(from: currentState, overlaidItems: overlaid)
+    }
+
+    private static func activeMounts(in state: DriveV3State) -> [(folderID: UUID, mount: DriveSharedMount)] {
+        state.storedItems.values
+            .filter { $0.kind == .shared && $0.trashedAt == nil }
+            .sorted { $0.id.uuidString < $1.id.uuidString }
+            .compactMap { item in
+                guard let mount = item.sharedMount else { return nil }
+                return (folderID: item.id, mount: mount)
+            }
+    }
+
+    private static func overlayCatalog(from state: DriveV3State, overlaidItems: [DriveItem]) throws -> DriveCatalog {
+        var merged = state.storedItems
+        for item in overlaidItems where merged[item.id] == nil {
+            merged[item.id] = item
+        }
+        let catalog = try DriveCatalog(revision: state.sequence, items: DriveV3State.settled(merged))
+        try catalog.validate()
+        return catalog
+    }
+
+    private static func owningMount(of id: UUID, in items: [UUID: DriveItem], mountIDs: Set<UUID>) -> UUID? {
+        var cursor = items[id]?.parent
+        var steps = 0
+        while let parent = cursor, steps <= DriveFormat.maximumDepth + 2 {
+            if mountIDs.contains(parent) { return parent }
+            cursor = items[parent]?.parent
+            steps += 1
+        }
+        return nil
+    }
+
+    private static func hasSharedAncestor(_ id: UUID, in items: [UUID: DriveItem]) -> Bool {
+        var cursor = items[id]?.parent
+        var steps = 0
+        while let parent = cursor, steps <= DriveFormat.maximumDepth + 2 {
+            if items[parent]?.kind == .shared { return true }
+            cursor = items[parent]?.parent
+            steps += 1
+        }
+        return false
+    }
+
+    private static func validateNoNestedSharedFolders(in items: [UUID: DriveItem]) throws {
+        for item in items.values where item.kind == .shared {
+            if hasSharedAncestor(item.id, in: items) {
+                throw DriveError.invalidLocation
+            }
+        }
+    }
+
     // MARK: Saving
 
     /// Folders and small changes go first, then new files a few at a time, then deletions. Whatever was saved
@@ -277,11 +664,55 @@ actor DriveV3Storage: DriveCloudStorage, SpaceVaultLockParticipant {
     func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
                 progress: @escaping DriveProgress) async throws -> DriveCatalog {
         try catalog.validate()
+        try Self.validateNoNestedSharedFolders(in: catalog.items)
         var state = try await latest()
         if state.sequence < before.revision { state = try await current() }
         guard state.sequence == before.revision else { throw DriveError.conflict }
 
-        let changes = try DriveV3Changes(from: state.catalog(), to: catalog, state: state)
+        let active = Self.activeMounts(in: state)
+        let mountIDs = Set(active.map(\.folderID))
+
+        var personalDraftItems: [UUID: DriveItem] = [:]
+        var draftByMount: [UUID: [UUID: DriveItem]] = [:]
+        for (id, item) in catalog.items {
+            if let mountID = Self.owningMount(of: id, in: catalog.items, mountIDs: mountIDs) {
+                draftByMount[mountID, default: [:]][id] = item
+            } else {
+                personalDraftItems[id] = item
+            }
+        }
+
+        var beforeByMount: [UUID: [UUID: DriveItem]] = [:]
+        for (id, item) in before.items {
+            if let mountID = Self.owningMount(of: id, in: before.items, mountIDs: mountIDs) {
+                beforeByMount[mountID, default: [:]][id] = item
+            }
+        }
+
+        // Commit edited mounted shared-folder subtrees via DriveSharedFolderCoordinator.
+        // Untouched mounts are never contacted, so an unreachable foreign PDS does not block personal commits.
+        if !active.isEmpty {
+            for (folderID, mount) in active {
+                let mountBefore = beforeByMount[folderID] ?? [:]
+                let mountDraft = draftByMount[folderID] ?? [:]
+                guard mountBefore != mountDraft else { continue }
+                guard let sharedCoordinator else { throw DriveError.readOnly }
+                let driveKeys = try await store.keys()
+                let pinStore = try? await loadPinStore()
+                _ = try await sharedCoordinator.commitSubtree(
+                    folderID: folderID,
+                    mount: mount,
+                    beforeItems: mountBefore,
+                    draftItems: mountDraft,
+                    from: source,
+                    driveKeys: driveKeys,
+                    pinStore: pinStore
+                )
+            }
+        }
+
+        let personalCatalog = DriveCatalog(revision: catalog.revision, items: personalDraftItems)
+        let changes = try DriveV3Changes(from: state.catalog(), to: personalCatalog, state: state)
         var stored = state.storedVersions
         var edits = DriveV3Edits(put: try (changes.folders + changes.items).map { try Self.item($0, stored) },
                                  remove: [], contents: [], dropContents: [])
@@ -292,7 +723,7 @@ actor DriveV3Storage: DriveCloudStorage, SpaceVaultLockParticipant {
                 try rememberIfUnlocked(state, epochs: epochs)
                 edits.put = []
             }
-            let originals = Dictionary(catalog.items.values.flatMap(\.versions).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let originals = Dictionary(personalCatalog.items.values.flatMap(\.versions).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             var sizes: [UUID: Int64] = [:]
             for version in changes.uploads.flatMap(\.new) { sizes[version.id] = version.size }
             let total = sizes.values.reduce(0, +)
@@ -329,7 +760,11 @@ actor DriveV3Storage: DriveCloudStorage, SpaceVaultLockParticipant {
             state = try await store.commit(edits, on: state)
             try rememberIfUnlocked(state, epochs: epochs)
         }
-        return try state.catalog()
+        guard let sharedCoordinator else { return try state.catalog() }
+        let remainingActive = Self.activeMounts(in: state)
+        guard !remainingActive.isEmpty else { return try state.catalog() }
+        let overlaid = await sharedCoordinator.cachedOverlayItems(for: remainingActive)
+        return try Self.overlayCatalog(from: state, overlaidItems: overlaid)
     }
 
     /// New contents belong to the first item that uses them. Others that share them wait for the next batch.
@@ -396,6 +831,6 @@ actor DriveV3Storage: DriveCloudStorage, SpaceVaultLockParticipant {
                 throw DriveError.invalidData
             }
             return .init(id: version.id, date: version.date, size: version.size, content: same.content)
-        })
+        }, sharedMount: item.sharedMount)
     }
 }
