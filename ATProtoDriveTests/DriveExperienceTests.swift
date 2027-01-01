@@ -4,6 +4,7 @@ import FileProvider
 import Foundation
 import Petrel
 import Testing
+import UniformTypeIdentifiers
 @testable import ATProtoDrive
 
 @Suite("Drive navigation, search and transfers")
@@ -1836,6 +1837,40 @@ extension DriveExperienceTests {
         let stacked = DriveInspectorLayout(available: CGSize(width: 620, height: 700), preferredWidth: 264)
         #expect(stacked.stacked)
         #expect(stacked.height == 315)
+    }
+
+    @MainActor
+    @Test func fileDragProviderKeepsItsPromiseDelegateAndInternalPayload() throws {
+        let payload = Data("internal drag".utf8)
+        weak var releasedDelegate: BackupExportFilePromiseDelegate?
+        let provider: DriveFilePromiseProvider
+        do {
+            let delegate = BackupExportFilePromiseDelegate(records: [], suggestedName: nil)
+            releasedDelegate = delegate
+            provider = DriveFilePromiseProvider(
+                fileType: UTType.plainText.identifier,
+                delegate: delegate,
+                dragPayloadData: payload
+            )
+        }
+        #expect(provider.fileType == UTType.plainText.identifier)
+        #expect(releasedDelegate != nil)
+        #expect(provider.delegate === releasedDelegate)
+
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let types = provider.writableTypes(for: pasteboard)
+        #expect(types.contains(DriveDrag.pasteboardType))
+        #expect(types.count > 1)
+        #expect(provider.pasteboardPropertyList(forType: DriveDrag.pasteboardType) as? Data == payload)
+
+        let external = DriveFilePromiseProvider(
+            fileType: UTType.folder.identifier,
+            delegate: BackupExportFilePromiseDelegate(records: [], suggestedName: nil),
+            dragPayloadData: nil
+        )
+        #expect(!external.writableTypes(for: pasteboard).contains(DriveDrag.pasteboardType))
+        #expect(external.delegate != nil)
     }
 
     @Test func marqueeSelectionNormalizesRectAndSupportsCommandAndShiftModifiers() {

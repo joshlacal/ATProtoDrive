@@ -586,15 +586,19 @@ private final class DriveFilePromiseDelegate: NSObject, NSFilePromiseProviderDel
     }
 }
 
-private final class DriveFilePromiseProvider: NSFilePromiseProvider {
+final class DriveFilePromiseProvider: NSFilePromiseProvider {
     private let dragPayloadData: Data?
     // Retain the delegate for the lifetime of the provider (NSFilePromiseProvider holds delegate weakly).
-    private let retainedDelegate: DriveFilePromiseDelegate
+    private let retainedDelegate: any NSFilePromiseProviderDelegate
 
-    init(fileType: String, delegate: DriveFilePromiseDelegate, dragPayloadData: Data?) {
+    init(fileType: String, delegate: any NSFilePromiseProviderDelegate, dragPayloadData: Data?) {
         self.retainedDelegate = delegate
         self.dragPayloadData = dragPayloadData
-        super.init(fileType: fileType, delegate: delegate)
+        // AppKit's init(fileType:delegate:) calls back into self.init(), which traps in a Swift subclass
+        // that has its own designated initializer.
+        super.init()
+        self.fileType = fileType
+        self.delegate = delegate
     }
 
     override func writableTypes(for pasteboard: NSPasteboard) -> [NSPasteboard.PasteboardType] {
