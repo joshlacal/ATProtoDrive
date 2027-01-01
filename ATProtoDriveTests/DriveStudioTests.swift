@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import PDFKit
 import SwiftUI
 import Testing
 import UniformTypeIdentifiers
@@ -1102,6 +1103,48 @@ struct DriveStudioTests {
         #expect(jsonDecoded.formattedJSON != nil)
     }
 
+    @Test func quickPreviewDecodePDFValidatesOffMainActorAndRejectsInvalidInputs() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+
+        let validData = try Self.makeSamplePDFData(width: 612, height: 792)
+        let validURL = try folder.file("valid.pdf", bytes: validData)
+        let validDecoded = await Task.detached(priority: .userInitiated) {
+            DriveQuickPreviewStage.decodePDF(at: validURL)
+        }.value
+        let decoded = try #require(validDecoded)
+        #expect(decoded.pageCount == 1)
+        #expect(decoded.document.pageCount == 1)
+        #expect(!decoded.document.isLocked)
+
+        let missingURL = folder.root.appendingPathComponent("missing.pdf")
+        let missingDecoded = await Task.detached(priority: .userInitiated) {
+            DriveQuickPreviewStage.decodePDF(at: missingURL)
+        }.value
+        #expect(missingDecoded == nil)
+
+        let corruptURL = try folder.file("corrupt.pdf", bytes: Data("not a valid pdf payload".utf8))
+        let corruptDecoded = await Task.detached(priority: .userInitiated) {
+            DriveQuickPreviewStage.decodePDF(at: corruptURL)
+        }.value
+        #expect(corruptDecoded == nil)
+
+        let emptyURL = try folder.file("empty.pdf", bytes: Data())
+        let emptyDecoded = await Task.detached(priority: .userInitiated) {
+            DriveQuickPreviewStage.decodePDF(at: emptyURL)
+        }.value
+        #expect(emptyDecoded == nil)
+
+        let lockedData = try Self.makeLockedPDFData(width: 612, height: 792, password: "preview-lock-secret")
+        let lockedDoc = try #require(PDFDocument(data: lockedData))
+        #expect(lockedDoc.isLocked)
+        let lockedURL = try folder.file("locked.pdf", bytes: lockedData)
+        let lockedDecoded = await Task.detached(priority: .userInitiated) {
+            DriveQuickPreviewStage.decodePDF(at: lockedURL)
+        }.value
+        #expect(lockedDecoded == nil)
+    }
+
     @MainActor @Test func visualRenderVerificationForStudioPreviewComparisonAndDialogs() async throws {
         let folder = try DriveTestDirectory()
         defer { folder.cleanUp() }
@@ -1265,6 +1308,23 @@ struct DriveStudioTests {
         context.fill(CGRect(x: 48, y: height - 140, width: width - 96, height: 72))
         context.setFillColor(CGColor(red: 0.2, green: 0.2, blue: 0.24, alpha: 1))
         context.fill(CGRect(x: 48, y: 200, width: width - 96, height: 24))
+        context.endPDFPage()
+        context.closePDF()
+        return data as Data
+    }
+
+    private static func makeLockedPDFData(width: CGFloat, height: CGFloat, password: String) throws -> Data {
+        let data = NSMutableData()
+        var box = CGRect(x: 0, y: 0, width: width, height: height)
+        let consumer = try #require(CGDataConsumer(data: data as CFMutableData))
+        let auxiliaryInfo: [CFString: Any] = [
+            kCGPDFContextUserPassword: password,
+            kCGPDFContextOwnerPassword: password
+        ]
+        let context = try #require(CGContext(consumer: consumer, mediaBox: &box, auxiliaryInfo as CFDictionary))
+        context.beginPDFPage(nil)
+        context.setFillColor(CGColor(red: 0.2, green: 0.2, blue: 0.24, alpha: 1))
+        context.fill(CGRect(x: 48, y: 48, width: width - 96, height: 72))
         context.endPDFPage()
         context.closePDF()
         return data as Data

@@ -586,6 +586,141 @@ struct DriveArchiveTests {
         #expect(selection.contains(newID))
     }
 
+    @Test func indexedQuickLookPreviewReadsOnlyTargetBlocksAndRejectsTampering() async throws {
+        let source = try DriveTestDirectory()
+        defer { source.cleanUp() }
+
+        let blockA = Data(repeating: 0x41, count: DriveFormat.blockSize)
+        let blockB = Data(repeating: 0x42, count: DriveFormat.blockSize)
+        let targetPayload = blockA + blockB + blockA + Data([9, 8, 7])
+        let otherPayload = Data(repeating: 0x77, count: DriveFormat.blockSize)
+
+        let targetInput = try source.file("Target.txt", bytes: targetPayload)
+        let otherInput = try source.file("Other.txt", bytes: otherPayload)
+        let imported = try await DriveFiles.importItems([targetInput, otherInput], into: nil, catalog: DriveCatalog(), storage: source.disk)
+        let targetItem = try #require(imported.catalog.items.values.first { $0.name == "Target.txt" })
+        let otherItem = try #require(imported.catalog.items.values.first { $0.name == "Other.txt" })
+
+        let code = try LabyrinthFrames.generateCode()
+        let archive = try await DriveArchive.export(.drive(imported.catalog, source.disk), code: code, to: source.root)
+
+        let inspected = try await DriveArchive.inspectWithSession(archive, code: code)
+        let activeSession = try #require(inspected.previewSession)
+        #expect(activeSession.summary == inspected.summary)
+        #expect(activeSession.blockLocations.count == 4)
+
+        final class TotalBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Int64?
+            func set(_ newValue: Int64?) {
+                lock.lock()
+                value = newValue
+                lock.unlock()
+            }
+            var current: Int64? {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+        let reportedTotal = TotalBox()
+
+        let preview = try await DriveArchive.extractPreviewFile(
+            archive,
+            code: code,
+            verified: inspected.summary,
+            itemID: targetItem.id,
+            previewSession: activeSession,
+            progress: { _, total in
+                reportedTotal.set(total)
+            }
+        )
+        defer { try? FileManager.default.removeItem(at: preview.directory) }
+
+        // Only Target.txt's 3 unique blocks (blockA, blockB, 3-byte tail) should be read, not Other.txt's block.
+        #expect(reportedTotal.current == Int64(2 * DriveFormat.blockSize + 3))
+        #expect(preview.file.lastPathComponent == "Target.txt")
+        #expect(try Data(contentsOf: preview.file) == targetPayload)
+        let dirAttrs = try FileManager.default.attributesOfItem(atPath: preview.directory.path)
+        #expect((dirAttrs[.posixPermissions] as? NSNumber)?.intValue == 0o700)
+        let fileAttrs = try FileManager.default.attributesOfItem(atPath: preview.file.path)
+        #expect((fileAttrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+
+        // Corrupt an unrelated file's .content frame on disk:
+        // - Indexed preview of Target.txt must still succeed (proving Other.txt's block was not read/decrypted).
+        // - Fallback sequential preview (previewSession: nil) must fail with DriveError.invalidArchive.
+        let otherKey = try #require(otherItem.current?.blocks?.first)
+        let otherLoc = try #require(activeSession.blockLocations[otherKey])
+        var otherDamaged = try Data(contentsOf: archive)
+        otherDamaged[Int(otherLoc.offset) + 4 + 10] ^= 0xff
+        let otherDamagedURL = try source.file("OtherDamaged.atdlock", bytes: otherDamaged)
+
+        let indexedAfterUnrelatedCorruption = try await DriveArchive.extractPreviewFile(
+            otherDamagedURL,
+            code: code,
+            verified: inspected.summary,
+            itemID: targetItem.id,
+            previewSession: activeSession
+        )
+        defer { try? FileManager.default.removeItem(at: indexedAfterUnrelatedCorruption.directory) }
+        #expect(try Data(contentsOf: indexedAfterUnrelatedCorruption.file) == targetPayload)
+
+        await #expect(throws: DriveError.invalidArchive) {
+            try await DriveArchive.extractPreviewFile(
+                otherDamagedURL,
+                code: code,
+                verified: inspected.summary,
+                itemID: targetItem.id
+            )
+        }
+
+        // Corrupt a target block's .content frame: indexed preview must reject it via AEAD.
+        let targetKey = try #require(targetItem.current?.blocks?.first)
+        let targetLoc = try #require(activeSession.blockLocations[targetKey])
+        var targetDamaged = try Data(contentsOf: archive)
+        targetDamaged[Int(targetLoc.offset) + 4 + 10] ^= 0xff
+        let targetDamagedURL = try source.file("TargetDamaged.atdlock", bytes: targetDamaged)
+
+        await #expect(throws: DriveError.invalidArchive) {
+            try await DriveArchive.extractPreviewFile(
+                targetDamagedURL,
+                code: code,
+                verified: inspected.summary,
+                itemID: targetItem.id,
+                previewSession: activeSession
+            )
+        }
+
+        // Replacing the archive on disk with another valid archive must fail with DriveError.fileChanged.
+        let replacement = try await DriveArchive.export(.drive(imported.catalog, source.disk), code: code, to: source.root)
+        await #expect(throws: DriveError.fileChanged) {
+            try await DriveArchive.extractPreviewFile(
+                replacement,
+                code: code,
+                verified: inspected.summary,
+                itemID: targetItem.id,
+                previewSession: activeSession
+            )
+        }
+    }
+
+    @Test func previewSessionDeallocatesImmediatelyWhenReleased() async throws {
+        let source = try DriveTestDirectory()
+        defer { source.cleanUp() }
+        let saved = try await DriveFiles.text("ephemeral", named: "Key.txt", parent: nil, catalog: DriveCatalog(), storage: source.disk)
+        let code = try LabyrinthFrames.generateCode()
+        let archive = try await DriveArchive.export(.drive(saved.catalog, source.disk), code: code, to: source.root)
+
+        weak var weakSession: DriveArchive.PreviewSession?
+        do {
+            let inspected = try await DriveArchive.inspectWithSession(archive, code: code)
+            let session = try #require(inspected.previewSession)
+            weakSession = session
+            #expect(weakSession != nil)
+        }
+        #expect(weakSession == nil)
+    }
+
     @Test func copyFeedbackCountdownTracksElapsedSecondsAndClearsOnExpiry() {
         let t0 = Date(timeIntervalSince1970: 1_760_000_000)
         var feedback = DriveCodeCopyFeedback()
@@ -1124,6 +1259,118 @@ struct DriveArchiveTests {
         ).environment(accountStore)
         try await renderPNG(privateView, size: CGSize(width: 960, height: 680), dark: true, filename: "private-app-state-dark.png")
         try await renderPNG(privateView, size: CGSize(width: 960, height: 680), dark: false, filename: "private-app-state-light.png")
+    }
+
+    @Test func restoreToAnyDriveStorageCommitsFilesVersionsAndTrashWithoutPublishingDamagedArchives() async throws {
+        let source = try DriveTestDirectory()
+        defer { source.cleanUp() }
+        let first = try await DriveFiles.text("cloud edition v1", named: "Plan.txt", parent: nil, catalog: DriveCatalog(), storage: source.disk)
+        let fileID = try #require(first.selection.first)
+        let secondFile = try source.file("v2", bytes: Data("cloud edition v2".utf8))
+        var changes = try await DriveFiles.importItems([secondFile], into: nil, catalog: first.catalog,
+                                                       storage: source.disk, replacing: fileID).catalog
+        let folder = try changes.createFolder(named: "Archived Folder", parent: nil)
+        try changes.star([fileID], value: true)
+        try changes.trash([folder])
+        let snapshot = try await source.disk.save(changes)
+
+        let code = try LabyrinthFrames.generateCode()
+        let exported = try await DriveArchive.exportVerified(.drive(snapshot, source.disk), code: code, to: source.root)
+        #expect(exported.summary.kind == .drive)
+        #expect(exported.summary.count == 2)
+
+        let cloudTarget = DriveTestSpace().drive()
+        let result = try await DriveArchive.restore(
+            exported.url,
+            code: code,
+            to: cloudTarget,
+            repositories: source.root,
+            verified: exported.summary
+        )
+        guard case .drive(let change) = result else {
+            Issue.record("Expected Drive restore result")
+            return
+        }
+        let loaded = try await cloudTarget.load()
+        #expect(change.catalog == loaded)
+        let restoredFile = try #require(loaded.items.values.first { $0.name == "Plan.txt" })
+        #expect(restoredFile.starred && restoredFile.versions.count == 2)
+        #expect(loaded.items.values.contains { $0.name == "Archived Folder" && $0.trashedAt != nil })
+        #expect(try await DriveFiles.read(restoredFile.versions[0], from: cloudTarget, maximum: 1024) == Data("cloud edition v1".utf8))
+        #expect(try await DriveFiles.read(restoredFile.versions[1], from: cloudTarget, maximum: 1024) == Data("cloud edition v2".utf8))
+
+        // Corrupt ciphertext must never commit to cloud storage.
+        var corrupted = try Data(contentsOf: exported.url)
+        corrupted[corrupted.count / 2] ^= 0xff
+        let badURL = try source.file("damaged-cloud.atdlock", bytes: corrupted)
+        let cleanCloud = DriveTestSpace().drive()
+        await #expect(throws: (any Error).self) {
+            try await DriveArchive.restore(badURL, code: code, to: cleanCloud, repositories: source.root)
+        }
+        #expect(try await cleanCloud.load() == DriveCatalog())
+    }
+
+    @Test func shelfTrashRemovesArchiveAndClearsVerificationHistory() async throws {
+        let source = try DriveTestDirectory()
+        defer { source.cleanUp() }
+        let shelf = DriveBackupShelf(root: source.root.appendingPathComponent("Backups"))
+        let folder = try await shelf.directory()
+        let saved = try await DriveFiles.text("shelf payload", named: "Memo.txt", parent: nil, catalog: DriveCatalog(), storage: source.disk)
+        let code = try LabyrinthFrames.generateCode()
+        let exported = try await DriveArchive.exportVerified(.drive(saved.catalog, source.disk), code: code, to: folder)
+        try await shelf.recordVerification(for: exported.url, summary: exported.summary)
+
+        let listed = try await shelf.list()
+        let entry = try #require(listed.first)
+        #expect(listed.count == 1)
+        #expect(entry.verification?.itemCount == 1)
+
+        try await shelf.removeVerification(for: exported.url)
+        #expect(try await shelf.list().first?.verification == nil)
+
+        try await shelf.recordVerification(for: exported.url, summary: exported.summary)
+        let verifiedEntry = try #require(try await shelf.list().first)
+        #expect(verifiedEntry.verification != nil)
+
+        try await shelf.trash(verifiedEntry)
+        #expect(try await shelf.list().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: exported.url.path))
+    }
+
+    @Test func restoreDestinationMapsBrowserSourceAndBlocksLockedOrReadOnlyTargets() {
+        #expect(DriveArchiveRestoreDestination.local.browserSource == .global(.localDrive))
+        #expect(!DriveArchiveRestoreDestination.local.isCloud)
+
+        let cloud = DriveArchiveRestoreDestination.cloudDrive(accountDID: "did:plc:alice", handle: "alice.bsky.social")
+        #expect(cloud.browserSource == .account(did: "did:plc:alice", destination: .drive))
+        #expect(cloud.shortName == "My Drive — @alice.bsky.social")
+        #expect(cloud.isCloud)
+
+        let teamMeta = TeamDriveMetadata(
+            spaceURI: "at:space/did:plc:group/blue.catbird.drive.team/design",
+            groupDID: "did:plc:group",
+            groupHandle: "design.groups.example",
+            groupDisplayName: "Design Group",
+            driveName: "Design Team Drive",
+            roleGrants: [],
+            publicRead: false,
+            unlisted: true,
+            canWrite: true
+        )
+        let team = DriveArchiveRestoreDestination.teamDrive(
+            accountDID: "did:plc:alice",
+            accountHandle: "alice.bsky.social",
+            metadata: teamMeta
+        )
+        #expect(team.browserSource == .account(did: "did:plc:alice", destination: .teamDrives))
+        #expect(team.shortName == "Design Team Drive")
+
+        #expect(DriveArchiveRestoreReadiness.ready.isReady)
+        #expect(DriveArchiveRestoreReadiness.ready.blockingMessage == nil)
+        #expect(!DriveArchiveRestoreReadiness.locked.isReady)
+        #expect(DriveArchiveRestoreReadiness.locked.blockingMessage != nil)
+        #expect(!DriveArchiveRestoreReadiness.readOnly.isReady)
+        #expect(DriveArchiveRestoreReadiness.readOnly.blockingMessage != nil)
     }
 
     private struct UnverifiedUpload: DriveStorage {

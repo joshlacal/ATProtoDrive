@@ -7,6 +7,41 @@ enum DriveSharedContainer {
     static let fallbackAppGroupIdentifier = "44U2ZPNQPK.blue.catbird.atprotodrive"
     static let syncAgentPlistName = "blue.catbird.atprotodrive.syncagent.plist"
 
+    #if os(iOS)
+    static func mobileGroups(app: String?, keychain: String?) -> (app: String, keychain: String)? {
+        guard let app, let keychain,
+              app.hasPrefix("group."), app.count > 6,
+              let prefix = keychain.split(separator: ".", omittingEmptySubsequences: false).first,
+              prefix.count == 10, prefix.allSatisfy({ $0.isUppercase || $0.isNumber }),
+              keychain.count > 11, keychain.contains("."), !keychain.hasSuffix("."),
+              !app.contains(".."), !keychain.contains(".."),
+              [app, keychain].allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isLetter || $0.isNumber || ".-".contains($0) } })
+        else { return nil }
+        return (app, keychain)
+    }
+
+    private static var groups: (app: String, keychain: String)? {
+        mobileGroups(app: Bundle.main.object(forInfoDictionaryKey: "ATProtoDriveAppGroup") as? String,
+                     keychain: Bundle.main.object(forInfoDictionaryKey: "ATProtoDriveKeychainGroup") as? String)
+    }
+
+    static var mobileRoot: URL? {
+        guard let groups,
+              let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groups.app)
+        else { return nil }
+        // A read-only probe distinguishes an empty shared group from missing access.
+        let query: [CFString: Any] = [kSecClass: kSecClassGenericPassword,
+            kSecAttrService: "blue.catbird.atprotodrive.access-check", kSecAttrAccessGroup: groups.keychain,
+            kSecReturnAttributes: true]
+        let status = SecItemCopyMatching(query as CFDictionary, nil)
+        guard status == errSecSuccess || status == errSecItemNotFound else { return nil }
+        return container.appending(path: "ATProtoDrive", directoryHint: .isDirectory)
+    }
+
+    static var appGroupIdentifier: String { groups?.app ?? "" }
+    // Never pass nil to Keychain on iOS. nil would select the process's private group.
+    static var keychainAccessGroup: String? { groups?.keychain ?? "invalid.unconfigured" }
+    #else
     static var appGroupIdentifier: String {
         if let raw = Bundle.main.object(forInfoDictionaryKey: "ATProtoDriveAppGroup") as? String {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -30,6 +65,8 @@ enum DriveSharedContainer {
         return first
     }
 
+    #endif
+
     static func isFixtureEnvironment() -> Bool {
         #if DEBUG
         return isFixtureEnvironment(environment: ProcessInfo.processInfo.environment)
@@ -49,10 +86,16 @@ enum DriveSharedContainer {
     }
 
     static func sharedRootURL() -> URL {
+        #if os(iOS)
+        // Nonthrowing legacy constructors need an inert path. The host and provider
+        // also check availability before accepting any operation.
+        return mobileRoot ?? URL(fileURLWithPath: "/dev/null/ATProtoDrive")
+        #else
         if let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupIdentifier) {
             return container.appending(path: "ATProtoDrive", directoryHint: .isDirectory)
         }
         return URL.applicationSupportDirectory.appending(path: "ATProtoDrive", directoryHint: .isDirectory)
+        #endif
     }
 
     static func libraryRootURL() -> URL {

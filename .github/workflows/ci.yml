@@ -5,6 +5,9 @@ on:
     branches: [main]
   push:
     branches: [main]
+  schedule:
+    # Daily RustSec advisory and dependency-policy check.
+    - cron: '0 6 * * *'
   workflow_dispatch:
 
 permissions:
@@ -29,18 +32,26 @@ jobs:
           path: ATProtoDrive
           persist-credentials: false
 
-      - name: Validate sibling pins, CI helper scripts, and XCTest isolation
+      - name: Validate sibling pins, dependency provenance, CI helpers, XCTest isolation, and Stitch manifest
         working-directory: ATProtoDrive
         run: |
           set -euo pipefail
           python3 .github/scripts/check-sibling-pins.py
+          python3 script/verify_dependency_pins.py
+          python3 script/test_verify_dependency_pins.py
           python3 .github/scripts/test-sibling-helpers.py
+          python3 .github/scripts/test-summarize-xcresult.py
           bash -n .github/scripts/checkout-siblings.sh
           shellcheck .github/scripts/checkout-siblings.sh
           python3 -m py_compile \
+            script/verify_dependency_pins.py \
+            script/test_verify_dependency_pins.py \
             .github/scripts/check-sibling-pins.py \
-            .github/scripts/test-sibling-helpers.py
+            .github/scripts/test-sibling-helpers.py \
+            .github/scripts/summarize-xcresult.py \
+            .github/scripts/test-summarize-xcresult.py
           ./script/verify_release_no_xctest.sh
+          python3 script/verify_stitch_manifest.py
 
       - name: Checkout pinned Rust siblings
         working-directory: ATProtoDrive
@@ -50,7 +61,7 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-          components: clippy
+          components: rustfmt, clippy
 
       - name: Verify Rust >= 1.89
         run: |
@@ -67,6 +78,15 @@ jobs:
           assert (major, minor) >= (1, 89), f"Rust >= 1.89 required, got {out}"
           PY
 
+      - name: Install cargo-audit and cargo-deny
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
+        with:
+          tool: cargo-audit,cargo-deny
+
+      - name: Test build_labyrinth.sh
+        working-directory: ATProtoDrive
+        run: python3 script/test_build_labyrinth.py
+
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -74,10 +94,26 @@ jobs:
           key: ${{ hashFiles('ATProtoDrive/.github/sibling-pins.json', 'ATProtoDrive/DriveLabyrinth/Cargo.lock') }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Check Rust lints and tests
+      - name: Run cargo deny (bans and sources policy gate)
+        working-directory: ATProtoDrive
+        run: cargo deny --manifest-path DriveLabyrinth/Cargo.toml check bans sources
+
+      - name: Report RustSec advisories (no suppressions committed)
+        # Advisory suppressions require separate review/approval; keep upstream
+        # transitive advisories (e.g. RUSTSEC-2026-0387 in labyrinth -> p256 0.13)
+        # visible in CI logs without committing waivers in this PR.
+        continue-on-error: true
+        working-directory: ATProtoDrive
+        run: |
+          set -euo pipefail
+          cargo audit --file DriveLabyrinth/Cargo.lock
+          cargo deny --manifest-path DriveLabyrinth/Cargo.toml check advisories
+
+      - name: Check Rust formatting, lints, and tests
         working-directory: ATProtoDrive/DriveLabyrinth
         run: |
           set -euo pipefail
+          cargo fmt --check
           cargo clippy --locked --all-features --all-targets -- -D warnings
           cargo test --locked --all-features
 
@@ -92,11 +128,13 @@ jobs:
 
   macos:
     name: macOS Build, Tests & Recovery
+    needs: linux
+    if: github.event_name != 'schedule'
     # The pinned Petrel manifest requires Swift tools 6.4.
     runs-on: xcode-27
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - name: Checkout ATProtoDrive
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -121,8 +159,9 @@ jobs:
           key: ${{ hashFiles('ATProtoDrive/.github/sibling-pins.json', 'ATProtoDrive/DriveLabyrinth/Cargo.lock') }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Cache SwiftPM checkouts and DerivedData
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore SwiftPM checkouts and DerivedData
+        id: swiftpm-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/Library/Caches/org.swift.swiftpm
@@ -134,13 +173,54 @@ jobs:
             ${{ runner.os }}-xcode-swiftpm-${{ hashFiles('ATProtoDrive/.github/sibling-pins.json', 'ATProtoDrive/ATProtoDrive.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}-
             ${{ runner.os }}-xcode-swiftpm-
 
-      - name: Build and run headless ATProtoDriveUnitTests (parallel, randomized)
+      - name: Resolve Xcode SwiftPM package graph with pinned siblings
         working-directory: ATProtoDrive
         run: |
           set -euo pipefail
           xcodebuild -version
+          xcodebuild -resolvePackageDependencies \
+            -project ATProtoDrive.xcodeproj \
+            -scheme ATProtoDrive \
+            -skipMacroValidation \
+            -derivedDataPath .build/DerivedData
+
+      - name: Build ATProtoDrive, test bundles, and atd-recover
+        working-directory: ATProtoDrive
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcodebuild build-for-testing \
+            -project ATProtoDrive.xcodeproj \
+            -scheme ATProtoDrive \
+            -testPlan ATProtoDrive \
+            -destination 'platform=macOS' \
+            -skipMacroValidation \
+            -derivedDataPath .build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+          cargo build --locked --release --manifest-path DriveLabyrinth/Cargo.toml --features recovery-cli --bin atd-recover
+          # Compilation succeeded; allow Swatinem/rust-cache post-step to persist
+          # the macOS Cargo cache on main even if a unit test subsequently fails.
+          echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"
+
+      - name: Save SwiftPM checkouts and DerivedData
+        if: github.ref == 'refs/heads/main' && steps.swiftpm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            ATProtoDrive/.build/DerivedData/SourcePackages
+            ATProtoDrive/.build/DerivedData/Build/Intermediates.noindex
+            ATProtoDrive/.build/DerivedData/ModuleCache.noindex
+          key: ${{ steps.swiftpm-cache.outputs.cache-primary-key }}
+
+      - name: Run headless ATProtoDriveUnitTests (parallel, randomized)
+        working-directory: ATProtoDrive
+        run: |
+          set -euo pipefail
           rm -rf .build/UnitTestResults.xcresult
-          xcodebuild test \
+          xcodebuild test-without-building \
             -project ATProtoDrive.xcodeproj \
             -scheme ATProtoDrive \
             -testPlan ATProtoDrive \
@@ -150,6 +230,9 @@ jobs:
             -skipMacroValidation \
             -derivedDataPath .build/DerivedData \
             -resultBundlePath .build/UnitTestResults.xcresult \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 120 \
+            -maximum-test-execution-time-allowance 300 \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
@@ -159,7 +242,7 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf .build/PresentationTestResults.xcresult
-          xcodebuild test \
+          xcodebuild test-without-building \
             -project ATProtoDrive.xcodeproj \
             -scheme ATProtoDrive \
             -testPlan ATProtoDrive \
@@ -169,15 +252,34 @@ jobs:
             -skipMacroValidation \
             -derivedDataPath .build/DerivedData \
             -resultBundlePath .build/PresentationTestResults.xcresult \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 120 \
+            -maximum-test-execution-time-allowance 300 \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
 
-      - name: Build atd-recover and verify exported recovery fixtures
+      - name: Build Release bundle and verify no XCTest references in compiled binaries
         working-directory: ATProtoDrive
         run: |
           set -euo pipefail
-          cargo build --locked --release --manifest-path DriveLabyrinth/Cargo.toml --features recovery-cli --bin atd-recover
+          xcodebuild build \
+            -project ATProtoDrive.xcodeproj \
+            -scheme ATProtoDrive \
+            -configuration Release \
+            -destination 'platform=macOS' \
+            -skipMacroValidation \
+            -derivedDataPath .build/DerivedDataRelease \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+          ./script/verify_release_no_xctest.sh \
+            --products-dir .build/DerivedDataRelease/Build/Products/Release
+
+      - name: Verify exported recovery fixtures
+        working-directory: ATProtoDrive
+        run: |
+          set -euo pipefail
           rm -rf .build/recovery-attachments
           xcrun xcresulttool export attachments \
             --path .build/UnitTestResults.xcresult \
@@ -185,3 +287,64 @@ jobs:
           python3 script/test_recovery.py \
             DriveLabyrinth/target/release/atd-recover \
             .build/recovery-attachments
+
+      - name: Summarize XCTest results
+        if: always()
+        working-directory: ATProtoDrive
+        run: |
+          set -euo pipefail
+          for bundle in .build/UnitTestResults.xcresult .build/PresentationTestResults.xcresult; do
+            if [[ ! -e "$bundle" ]]; then
+              continue
+            fi
+            summary_json="$(mktemp)"
+            if xcrun xcresulttool get test-results summary --path "$bundle" > "$summary_json"; then
+              python3 .github/scripts/summarize-xcresult.py "$summary_json" | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              {
+                echo "### macOS Test Results Summary ($bundle)"
+                echo ""
+                echo "Unable to extract summary from \`$bundle\` via \`xcrun xcresulttool\`."
+              } | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+            rm -f "$summary_json"
+          done
+
+      - name: Upload XCTest result bundle on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-test-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ATProtoDrive/.build/UnitTestResults.xcresult
+            ATProtoDrive/.build/PresentationTestResults.xcresult
+          if-no-files-found: ignore
+          retention-days: 7
+
+  mobile:
+    name: iOS Files tests and unsigned device build
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ATProtoDrive
+          persist-credentials: false
+      - name: Check out mobile dependencies
+        working-directory: ATProtoDrive
+        run: ./.github/scripts/checkout-siblings.sh labyrinth Petrel catbird-atproto
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - name: Exercise provider and verify embedded binaries
+        working-directory: ATProtoDrive
+        run: |
+          set -euo pipefail
+          simulator=$(xcrun simctl create DriveMobileTests com.apple.CoreSimulator.SimDeviceType.iPhone-17 com.apple.CoreSimulator.SimRuntime.iOS-27-2)
+          args=(-project DriveMobile.xcodeproj -scheme DriveMobile -derivedDataPath .build/Mobile -skipMacroValidation -disableAutomaticPackageResolution)
+          xcodebuild "${args[@]}" -destination "platform=iOS Simulator,id=$simulator" -parallel-testing-enabled NO DRIVE_KEYCHAIN=TESTTEAM01.blue.catbird.atprotodrive.shared test
+          xcodebuild "${args[@]}" -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
+          python3 script/verify_mobile.py .build/Mobile

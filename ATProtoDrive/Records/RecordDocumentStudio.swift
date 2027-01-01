@@ -139,7 +139,13 @@ public struct RecordDocumentStudio: View {
                 session.requestClose(onClose: onClose)
             }
         }
+        .onAppear {
+            session.saveHandler = {
+                await commitRecord()
+            }
+        }
         .onDisappear {
+            session.saveHandler = nil
             session.cancelPendingDiff()
         }
         .fileImporter(
@@ -247,8 +253,7 @@ public struct RecordDocumentStudio: View {
                             .help(uri)
                         Button {
                             #if os(macOS)
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(uri, forType: .string)
+                            PasteboardHelper.copyString(uri)
                             flashCopied("uri")
                             #endif
                         } label: {
@@ -297,7 +302,7 @@ public struct RecordDocumentStudio: View {
                 }
 
                 Button("Revert") {
-                    session.revertDraft()
+                    session.requestRevert()
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -306,7 +311,7 @@ public struct RecordDocumentStudio: View {
 
                 Button(session.isEditing ? "Save Record" : "Create Record") {
                     Task {
-                        await commitRecord()
+                        _ = await commitRecord()
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -1070,8 +1075,7 @@ public struct RecordDocumentStudio: View {
 
                 Button {
                     #if os(macOS)
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(session.workingJSON, forType: .string)
+                    PasteboardHelper.copyString(session.workingJSON)
                     flashCopied("raw-json")
                     #endif
                 } label: {
@@ -1197,12 +1201,13 @@ public struct RecordDocumentStudio: View {
         }
     }
 
-    private func commitRecord() async {
+    @discardableResult
+    private func commitRecord() async -> Bool {
         session.conflictMessage = nil
         session.apiError = nil
         session.revalidate()
         await session.flushPendingDiff()
-        guard session.canSave else { return }
+        guard session.canSave else { return false }
 
         session.isSubmitting = true
         defer { session.isSubmitting = false }
@@ -1289,18 +1294,21 @@ public struct RecordDocumentStudio: View {
             if !session.isEditing {
                 onClose()
             }
+            return true
         } catch let mutationError as PublicRecordMutationError {
             if case .conflictDetected(let message) = mutationError {
                 session.conflictMessage = message
             } else {
                 session.apiError = mutationError.localizedDescription
             }
+            return false
         } catch {
             if let xrpc = error as? ATProtoXRPCError {
                 session.apiError = xrpc.errorDescription ?? xrpc.error
             } else {
                 session.apiError = error.localizedDescription
             }
+            return false
         }
     }
 

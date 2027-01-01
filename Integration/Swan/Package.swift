@@ -11,7 +11,7 @@ let package = Package(
         .package(url: "https://github.com/hummingbird-project/hummingbird.git", exact: "2.25.1"),
         .package(url: "https://github.com/apple/swift-http-types.git", exact: "1.6.0"),
         .package(url: "https://github.com/apple/swift-crypto.git", exact: "3.15.1"),
-        .package(url: "https://github.com/apple/swift-log.git", from: "1.6.0"),
+        .package(url: "https://github.com/apple/swift-log.git", exact: "1.15.1"),
         .package(url: "https://github.com/apple/swift-nio.git", exact: "2.101.3")
     ],
     targets: [
