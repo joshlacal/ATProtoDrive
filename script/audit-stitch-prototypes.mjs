@@ -22,6 +22,8 @@ const MANIFEST_PATH = path.join(PROTOTYPES_DIR, 'manifest.json');
 
 const EXPECTED_WIDTH = 2560;
 const EXPECTED_HEIGHT = 1600;
+const OBSIDIAN_AUDIT_WAVES = new Set(['flagship', 'core']);
+const EXPECTED_OBSIDIAN_SCREEN_COUNT = 13;
 const MAX_PNG_BYTES = 1024 * 1024; // Matches .pre-commit-config.yaml --maxkb=1024
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -188,14 +190,22 @@ function main() {
   } else {
     const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
     const screens = Array.isArray(manifest.screens) ? manifest.screens : [];
+    const obsidianScreens = screens.filter((s) => OBSIDIAN_AUDIT_WAVES.has(s.wave));
+    const trackedCoreViews = screens.filter(
+      (s) => typeof s.trackedCoreView === 'string' && s.trackedCoreView.trim().length > 0
+    );
 
-    if (screens.length !== 13) {
-      fail('manifest.json', `Expected 13 screens, found ${screens.length}`);
-    }
-    if (manifest.coreViewCoverage !== `${screens.length}/${screens.length}`) {
+    if (obsidianScreens.length !== EXPECTED_OBSIDIAN_SCREEN_COUNT) {
       fail(
         'manifest.json',
-        `coreViewCoverage is "${manifest.coreViewCoverage}", expected "${screens.length}/${screens.length}"`
+        `Expected ${EXPECTED_OBSIDIAN_SCREEN_COUNT} flagship/core Obsidian screens, found ${obsidianScreens.length}`
+      );
+    }
+    const expectedCoverage = `${trackedCoreViews.length}/${trackedCoreViews.length}`;
+    if (manifest.coreViewCoverage !== expectedCoverage) {
+      fail(
+        'manifest.json',
+        `coreViewCoverage is "${manifest.coreViewCoverage}", expected "${expectedCoverage}"`
       );
     }
     if (
@@ -210,14 +220,15 @@ function main() {
 
     for (const screen of screens) {
       const slug = screen.slug;
+      const isObsidianCore = OBSIDIAN_AUDIT_WAVES.has(screen.wave);
       const htmlPath = path.join(REPO_ROOT, screen.html);
       const pngPath = path.join(REPO_ROOT, screen.png);
       const sourcePath = path.join(REPO_ROOT, screen.sourceFile);
 
-      if (slug === 'storage-overview' && screen.sourceFile !== 'ATProtoDrive/Drive/DriveWorkspaceLensViews.swift') {
+      if (slug === 'storage-overview' && screen.sourceFile !== 'ATProtoDrive/Drive/DriveUsage.swift') {
         fail(
           'manifest.json',
-          `storage-overview sourceFile is "${screen.sourceFile}", expected "ATProtoDrive/Drive/DriveWorkspaceLensViews.swift"`
+          `storage-overview sourceFile is "${screen.sourceFile}", expected "ATProtoDrive/Drive/DriveUsage.swift"`
         );
       }
 
@@ -225,19 +236,21 @@ function main() {
         fail('manifest.json', `${slug} sourceFile does not exist: ${screen.sourceFile}`);
       }
 
-      if (
-        screen.imageSize?.width !== EXPECTED_WIDTH ||
-        screen.imageSize?.height !== EXPECTED_HEIGHT
-      ) {
-        fail(
-          'manifest.json',
-          `${slug} imageSize is ${screen.imageSize?.width}x${screen.imageSize?.height}, expected ${EXPECTED_WIDTH}x${EXPECTED_HEIGHT}`
-        );
+      if (isObsidianCore) {
+        if (
+          screen.imageSize?.width !== EXPECTED_WIDTH ||
+          screen.imageSize?.height !== EXPECTED_HEIGHT
+        ) {
+          fail(
+            'manifest.json',
+            `${slug} imageSize is ${screen.imageSize?.width}x${screen.imageSize?.height}, expected ${EXPECTED_WIDTH}x${EXPECTED_HEIGHT}`
+          );
+        }
       }
 
       if (!fs.existsSync(htmlPath)) {
         fail(slug, `Missing HTML file: ${screen.html}`);
-      } else {
+      } else if (isObsidianCore) {
         const html = fs.readFileSync(htmlPath, 'utf8');
         if (!html.includes('../_shared/obsidian-tokens.css')) {
           fail(slug, 'Does not link ../_shared/obsidian-tokens.css');
@@ -260,10 +273,12 @@ function main() {
         if (!info.valid) {
           fail(slug, `Invalid PNG header: ${screen.png}`);
         } else {
-          if (info.width !== EXPECTED_WIDTH || info.height !== EXPECTED_HEIGHT) {
+          const expectedW = isObsidianCore ? EXPECTED_WIDTH : screen.imageSize?.width;
+          const expectedH = isObsidianCore ? EXPECTED_HEIGHT : screen.imageSize?.height;
+          if (info.width !== expectedW || info.height !== expectedH) {
             fail(
               slug,
-              `PNG dimensions are ${info.width}x${info.height}, expected ${EXPECTED_WIDTH}x${EXPECTED_HEIGHT} (16:10 full-bleed)`
+              `PNG dimensions are ${info.width}x${info.height}, expected ${expectedW}x${expectedH}`
             );
           }
           if (info.size > MAX_PNG_BYTES) {
@@ -286,7 +301,7 @@ function main() {
   }
 
   console.log(
-    `Prototype audit PASSED: 13/13 screens verified against Obsidian Workspace tokens, native macOS chrome, full-bleed ${EXPECTED_WIDTH}x${EXPECTED_HEIGHT} PNGs, and manifest.json.`
+    `Prototype audit PASSED: ${EXPECTED_OBSIDIAN_SCREEN_COUNT}/${EXPECTED_OBSIDIAN_SCREEN_COUNT} Obsidian screens verified (${EXPECTED_WIDTH}x${EXPECTED_HEIGHT}) and all manifest assets validated.`
   );
 }
 

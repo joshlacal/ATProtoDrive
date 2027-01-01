@@ -215,3 +215,23 @@ sync that was cut short could otherwise see its own half-finished work as someon
 Rejected: ordering the commits so that no step looks odd, because it can't cover a file saved again after the
 interruption. Consequence: after a failed sync the offline copy may already show other Macs' changes.
 Reversible until: the app branch is merged. Override by: changing `exchange` in `DriveReplica.swift`.
+
+## 2026-12-30 · ATProtoDrive · Personal Files on iOS 18
+
+Chose: A separate DriveMobile Xcode project compiles the existing account, replica, storage and File Provider sources against Petrel. Only an enabled personal account with a matching hashed identifier and an unlocked encrypted drive can serve files. The existing iOS Data Protection Keychain has no macOS file-based store to migrate. Device and simulator builds select separate Rust targets. Hosted Apple jobs use Xcode 27.2 because the pinned Petrel manifest requires Swift 6.4.
+
+Rejected: Copying sync logic, depending on Swan server products, trusting domain metadata on iOS, opening an unencrypted drive, starting a desktop login agent, or falling back to app-private storage when sharing fails.
+
+Reversible until: Registering production identifiers and distributing a signed build. The mobile project does not change the server protocol or migrate Mac data.
+
+Override by: Reviewing [mobile setup and acceptance](mobile-files.md) before changing domain scope, storage, or signing. Keep the existing Mac project and its entitlements independent.
+
+## 2026-12-30 · ATProtoDrive · Preserve the Files location on sign-out
+
+Chose: Wait for Files to acknowledge changes under the root, check the replica before and after locking, then disable access and sign out while retaining the registered location.
+
+Rejected: Removing the domain based on an empty replica pending set. Files may still hold undelivered writes. The iOS SDK lacks the macOS removal mode that preserves dirty data.
+
+Reversible until: A future explicit location removal feature is qualified with concurrent edits and recovery on a signed device.
+
+Override by: Independent storage review and the [offline disconnect acceptance cases](mobile-files.md).

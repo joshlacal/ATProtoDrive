@@ -197,7 +197,7 @@ struct TeamDrivesAccountView: View {
     private var content: some View {
         if let uri = openedSpaceURI,
            let drive = resolvedMetadata(for: uri),
-           let storage = try? model.makeStorage(for: drive, account: account) {
+           let storage = try? model.makeStorage(for: drive, account: account, library: library) {
             VStack(spacing: 0) {
                 openedHeader(for: drive)
                 Divider()
