@@ -15,6 +15,7 @@ import SwiftUI
 @MainActor
 @Observable
 final class DriveAppCoordinator {
+    let lifecycle = AppLifecycleCoordinator()
     var selectedSettingsTab: DriveSettingsTab = .general
     var highlightedSettingsAccountDID: String?
     var pendingDeepLink: DriveDeepLinkRoute?
@@ -251,6 +252,13 @@ private struct BrowserSceneRoot: View {
             )
             #endif
         }
+        .background(
+            WindowLifecycleBridge(
+                session: session,
+                isDocumentEdited: session.hasUnsavedChanges,
+                coordinator: appCoordinator.lifecycle
+            )
+        )
         .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
         .onOpenURL { url in
             if let backup = DriveArchive.OpenFile(url) {
@@ -277,9 +285,13 @@ private struct BrowserSceneRoot: View {
             }
         }
         .onAppear {
+            appCoordinator.lifecycle.registerWindow(session: session)
             if let route = appCoordinator.consumePendingDeepLink() {
                 handleDeepLink(route, allowDeferUntilRestore: true)
             }
+        }
+        .onDisappear {
+            appCoordinator.lifecycle.unregisterWindow(id: session.windowID)
         }
         .onChange(of: appCoordinator.hasCompletedInitialRestore) { _, restored in
             guard restored else { return }
@@ -335,8 +347,8 @@ private struct BrowserSceneRoot: View {
             }
         }
         .sheet(item: $pendingArchive) { file in
-            DriveArchiveSheet(source: nil, library: library, store: backupStore, queue: transferQueue, initialURL: file.url) {
-                session.selectSource(.global(.localDrive))
+            DriveArchiveSheet(source: nil, library: library, store: backupStore, queue: transferQueue, initialURL: file.url) { destination in
+                session.selectSource(destination)
             }
         }
         #if DEBUG
@@ -653,14 +665,30 @@ private struct BrowserSceneRoot: View {
     }
 }
 
+@MainActor
+final class ATProtoDriveAppDelegate: NSObject, NSApplicationDelegate {
+    static weak var sharedCoordinator: DriveAppCoordinator?
+    weak var coordinator: DriveAppCoordinator?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let activeCoordinator = coordinator ?? Self.sharedCoordinator else {
+            return .terminateNow
+        }
+        return activeCoordinator.lifecycle.handleApplicationShouldTerminate { shouldTerminate in
+            sender.reply(toApplicationShouldTerminate: shouldTerminate)
+        }
+    }
+}
+
 @main
 struct ATProtoDriveApp: App {
+    @NSApplicationDelegateAdaptor(ATProtoDriveAppDelegate.self) private var appDelegate
     @State private var accountStore: AccountStore
     @State private var transferQueue: TransferQueue
     @State private var backupStore: BackupStore
     @State private var driveLibrary: DriveLibrary
     @State private var finderController: DriveFinderController
-    @State private var appCoordinator = DriveAppCoordinator()
+    @State private var appCoordinator: DriveAppCoordinator
     private let publicRepositoryService: any PublicRepositoryServing
     private let publicBlobService: any PublicBlobServing
     private let recentRepositoryStore: RecentRepositoryStore
@@ -717,8 +745,10 @@ struct ATProtoDriveApp: App {
         }
         #endif
 
+        let coordinator = DriveAppCoordinator()
+        let queue: TransferQueue
         if fixtureMode || isTesting {
-            let queue = TransferQueue.inMemory()
+            queue = TransferQueue.inMemory()
             let ephemeralBackupsDir = FileManager.default.temporaryDirectory
                 .appendingPathComponent("ATProtoDrive-EphemeralBackups-\(UUID().uuidString)", isDirectory: true)
             _backupStore = State(initialValue: BackupStore(rootDirectory: ephemeralBackupsDir))
@@ -732,19 +762,21 @@ struct ATProtoDriveApp: App {
             }
             #endif
             queue.registerDriveDescriptorReplayer(library: sampleLibrary, accountStore: accounts)
-            _transferQueue = State(initialValue: queue)
             _driveLibrary = State(initialValue: sampleLibrary)
             _finderController = State(initialValue: DriveFinderController(library: sampleLibrary, isDisabled: true))
         } else {
             DriveSharedContainer.migrateLegacyLibraryIfNeeded()
-            let queue = TransferQueue(restoreOnInit: false)
+            queue = TransferQueue(restoreOnInit: false)
             _backupStore = State(initialValue: BackupStore())
             let liveLibrary = DriveLibrary()
             queue.registerDriveDescriptorReplayer(library: liveLibrary, accountStore: accounts)
-            _transferQueue = State(initialValue: queue)
             _driveLibrary = State(initialValue: liveLibrary)
             _finderController = State(initialValue: DriveFinderController(library: liveLibrary, isDisabled: false))
         }
+        coordinator.lifecycle.attachTransferQueue(queue)
+        ATProtoDriveAppDelegate.sharedCoordinator = coordinator
+        _transferQueue = State(initialValue: queue)
+        _appCoordinator = State(initialValue: coordinator)
     }
 
     var body: some Scene {
@@ -762,6 +794,8 @@ struct ATProtoDriveApp: App {
             .environment(finderController)
             .environment(appCoordinator)
             .task {
+                appDelegate.coordinator = appCoordinator
+                appCoordinator.lifecycle.attachTransferQueue(transferQueue)
                 let isTesting = DriveSharedContainer.isTestingEnvironment()
                 if !isTesting {
                     Task.detached(priority: .utility) {
@@ -807,7 +841,10 @@ struct ATProtoDriveApp: App {
         }
         .defaultSize(width: 1280, height: 800)
         .commands {
-            BrowserCommands()
+            BrowserCommands(
+                accountStore: accountStore,
+                recentRepositoryStore: recentRepositoryStore
+            )
         }
 
         Settings {
@@ -816,6 +853,7 @@ struct ATProtoDriveApp: App {
                 .environment(finderController)
                 .environment(driveLibrary)
                 .environment(appCoordinator)
+                .environment(transferQueue)
         }
 
         MenuBarExtra(
@@ -1251,10 +1289,49 @@ private struct DriveFinderSettingsTab: View {
 }
 
 private struct DriveAccountsSettingsTab: View {
+    private struct PendingAccountRemoval: Identifiable {
+        let id: String
+        let handle: String
+    }
+
     @Environment(AccountStore.self) private var accountStore
     @Environment(DriveAppCoordinator.self) private var appCoordinator
+    @Environment(TransferQueue.self) private var transferQueue: TransferQueue?
     let openMainWindow: () -> Void
     @State private var isAddAccountSheetPresented = false
+    @State private var retryingRestoreDIDs: Set<String> = []
+    @State private var reconnectingDIDs: Set<String> = []
+    @State private var removingDIDs: Set<String> = []
+    @State private var feedbackMessages: [String: String] = [:]
+    @State private var errorMessages: [String: String] = [:]
+    @State private var pendingRemovalAccount: PendingAccountRemoval?
+
+    private func isRowBusy(for did: String) -> Bool {
+        retryingRestoreDIDs.contains(did)
+            || reconnectingDIDs.contains(did)
+            || removingDIDs.contains(did)
+            || accountStore.isAwaitingOAuth(for: did)
+    }
+
+    private func displayHandle(for handle: String, did: String) -> String {
+        let raw = handle.isEmpty ? did : handle
+        if raw.hasPrefix("did:") || raw.hasPrefix("@") {
+            return raw
+        }
+        return "@\(raw)"
+    }
+
+    private func effectiveErrorMessage(for did: String) -> String? {
+        if let inline = errorMessages[did] {
+            return inline
+        }
+        if case .failed(let targetDID, let message) = accountStore.oauthAttemptState,
+           targetDID == did,
+           !message.isEmpty {
+            return message
+        }
+        return nil
+    }
 
     var body: some View {
         Form {
@@ -1271,60 +1348,142 @@ private struct DriveAccountsSettingsTab: View {
                 }
 
                 ForEach(accountStore.accounts) { account in
-                    HStack(spacing: 10) {
-                        Image(systemName: "person.crop.circle.fill")
-                            .font(.title3)
-                            .foregroundStyle(DriveTheme.systemAccent)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(account.handle)
-                                .font(.body.weight(.medium))
-                                .lineLimit(1)
-                            Text(account.id)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                    let isBusy = isRowBusy(for: account.id)
+                    let isRemoving = removingDIDs.contains(account.id)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "person.crop.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(DriveTheme.systemAccent)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(account.handle)
+                                    .font(.body.weight(.medium))
+                                    .lineLimit(1)
+                                Text(account.id)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer(minLength: 8)
                         }
-                        Spacer(minLength: 8)
-                        Button("Open Drive") {
-                            openMainWindow()
-                            appCoordinator.dispatch(.reveal(
-                                target: DriveDeepLinkTarget(accountDID: account.id),
-                                folderID: nil,
-                                itemID: nil,
-                                section: "files"
-                            ))
+
+                        HStack(spacing: 8) {
+                            Button("Open Drive") {
+                                openMainWindow()
+                                appCoordinator.dispatch(.reveal(
+                                    target: DriveDeepLinkTarget(accountDID: account.id),
+                                    folderID: nil,
+                                    itemID: nil,
+                                    section: "files"
+                                ))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isBusy)
+
+                            Button("Server & Account") {
+                                openMainWindow()
+                                appCoordinator.dispatch(.reconnect(accountDID: account.id))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isBusy)
+
+                            Spacer(minLength: 0)
+
+                            Button(isRemoving ? "Removing…" : "Remove Account", role: .destructive) {
+                                pendingRemovalAccount = PendingAccountRemoval(id: account.id, handle: account.handle)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isBusy)
                         }
-                        .controlSize(.small)
+
+                        rowStatusMessages(for: account.id)
                     }
+                    .padding(.vertical, 2)
                 }
 
                 ForEach(accountStore.reconnectRequiredAccounts) { account in
-                    let isBusy = accountStore.isAwaitingOAuth(for: account.id)
+                    let disconnected = accountStore.disconnectedAccount(for: account.id)
+                    let isTransient = disconnected?.reason.isPotentiallyTransient ?? false
+                    let isRetrying = retryingRestoreDIDs.contains(account.id)
+                    let isReconnecting = reconnectingDIDs.contains(account.id) || accountStore.isAwaitingOAuth(for: account.id)
+                    let isRemoving = removingDIDs.contains(account.id)
+                    let isBusy = isRowBusy(for: account.id)
                     let highlighted = appCoordinator.highlightedSettingsAccountDID == account.id
-                    HStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(DriveTheme.conflictAmber)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(account.handle.isEmpty ? account.id : account.handle)
-                                .font(.body.weight(.medium))
-                                .lineLimit(1)
-                            Text("Reconnect Required · \(account.reason)")
-                                .font(.caption)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundStyle(DriveTheme.conflictAmber)
-                                .lineLimit(2)
-                        }
-                        Spacer(minLength: 8)
-                        Button(isBusy ? "Reconnecting…" : "Reconnect…") {
-                            Task {
-                                try? await accountStore.reconnect(did: account.id)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(account.handle.isEmpty ? account.id : account.handle)
+                                    .font(.body.weight(.medium))
+                                    .lineLimit(1)
+                                Text("Reconnect Required · \(account.reason)")
+                                    .font(.caption)
+                                    .foregroundStyle(DriveTheme.conflictAmber)
+                                    .lineLimit(2)
                             }
+                            Spacer(minLength: 8)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(isBusy)
+
+                        HStack(spacing: 8) {
+                            if isTransient {
+                                Button(isRetrying ? "Retrying…" : "Retry Restore") {
+                                    performRetryRestore(for: account.id, handle: account.handle)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(isBusy)
+                            } else {
+                                Button(isRetrying ? "Retrying…" : "Retry Restore") {
+                                    performRetryRestore(for: account.id, handle: account.handle)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(isBusy)
+                            }
+
+                            if isTransient {
+                                Button(isReconnecting ? "Reconnecting…" : "Reconnect…") {
+                                    performReconnect(for: account.id, handle: account.handle)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(isBusy)
+                            } else {
+                                Button(isReconnecting ? "Reconnecting…" : "Reconnect…") {
+                                    performReconnect(for: account.id, handle: account.handle)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(isBusy)
+                            }
+
+                            Button("Server & Account") {
+                                openMainWindow()
+                                appCoordinator.dispatch(.reconnect(accountDID: account.id))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isBusy)
+
+                            Spacer(minLength: 0)
+
+                            Button(isRemoving ? "Removing…" : "Remove Account", role: .destructive) {
+                                pendingRemovalAccount = PendingAccountRemoval(id: account.id, handle: account.handle)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isBusy)
+                        }
+
+                        rowStatusMessages(for: account.id)
                     }
-                    .padding(.vertical, highlighted ? 4 : 0)
+                    .padding(.vertical, highlighted ? 6 : 2)
                 }
 
                 HStack {
@@ -1353,6 +1512,39 @@ private struct DriveAccountsSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+        .onChange(of: accountStore.oauthAttemptState) { _, newState in
+            switch newState {
+            case .awaitingCallback(let targetDID, _, _, _):
+                if let targetDID {
+                    errorMessages.removeValue(forKey: targetDID)
+                    feedbackMessages.removeValue(forKey: targetDID)
+                }
+            case .succeeded(let accountDID):
+                errorMessages.removeValue(forKey: accountDID)
+            case .idle, .failed:
+                break
+            }
+        }
+        .confirmationDialog(
+            "Remove from ATProtoDrive",
+            isPresented: Binding(
+                get: { pendingRemovalAccount != nil },
+                set: { if !$0 { pendingRemovalAccount = nil } }
+            ),
+            presenting: pendingRemovalAccount
+        ) { target in
+            Button("Remove from ATProtoDrive", role: .destructive) {
+                pendingRemovalAccount = nil
+                performRemove(did: target.id)
+            }
+            Button("Cancel", role: .cancel) {
+                pendingRemovalAccount = nil
+            }
+        } message: { target in
+            Text(ServerAndAccountView.removeConfirmationMessage(
+                for: target.handle.isEmpty ? target.id : target.handle
+            ))
+        }
         .sheet(isPresented: $isAddAccountSheetPresented) {
             AddAccountView { did, _ in
                 openMainWindow()
@@ -1364,6 +1556,78 @@ private struct DriveAccountsSettingsTab: View {
                 ))
             }
             .environment(accountStore)
+        }
+    }
+
+    @ViewBuilder
+    private func rowStatusMessages(for did: String) -> some View {
+        if let feedback = feedbackMessages[did] {
+            Label(feedback, systemImage: "checkmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(DriveTheme.encryptedGreen)
+        }
+        if let error = effectiveErrorMessage(for: did) {
+            Label(error, systemImage: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(DriveTheme.destructiveRed)
+        }
+    }
+
+    private func performRetryRestore(for did: String, handle: String) {
+        retryingRestoreDIDs.insert(did)
+        errorMessages.removeValue(forKey: did)
+        feedbackMessages.removeValue(forKey: did)
+        let displayName = displayHandle(for: handle, did: did)
+
+        Task {
+            defer { retryingRestoreDIDs.remove(did) }
+            let restored = await accountStore.retryRestore(did: did)
+            if restored {
+                errorMessages.removeValue(forKey: did)
+                feedbackMessages[did] = "Restored \(displayName)."
+            } else {
+                errorMessages[did] = "Couldn’t restore the saved session. Try Reconnect to sign in again."
+            }
+        }
+    }
+
+    private func performReconnect(for did: String, handle: String) {
+        reconnectingDIDs.insert(did)
+        errorMessages.removeValue(forKey: did)
+        feedbackMessages.removeValue(forKey: did)
+        let displayName = displayHandle(for: handle, did: did)
+
+        Task {
+            defer { reconnectingDIDs.remove(did) }
+            do {
+                try await accountStore.reconnect(did: did)
+                errorMessages.removeValue(forKey: did)
+                feedbackMessages[did] = "Reconnected \(displayName)."
+            } catch DriveOAuthError.userCancelled {
+                errorMessages[did] = "Reconnect was canceled."
+            } catch {
+                errorMessages[did] = "Reconnect failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func performRemove(did: String) {
+        guard appCoordinator.lifecycle.dirtyDraftNames().isEmpty else {
+            errorMessages[did] = "Save or discard open drafts before removing an account."
+            return
+        }
+        removingDIDs.insert(did)
+        errorMessages.removeValue(forKey: did)
+        feedbackMessages.removeValue(forKey: did)
+        let queue = transferQueue
+
+        Task {
+            defer { removingDIDs.remove(did) }
+            await accountStore.removeAccountSafely(did: did) { accountDIDs in
+                _ = await queue?.markAccountsUnavailable(accountDIDs)
+            }
+            errorMessages.removeValue(forKey: did)
+            feedbackMessages.removeValue(forKey: did)
         }
     }
 }

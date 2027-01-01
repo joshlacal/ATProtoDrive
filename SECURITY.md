@@ -35,23 +35,33 @@ If you cannot access GitHub Security Advisories, contact the repository maintain
 
 ATProtoDrive builds against local sibling checkouts of its core AT Protocol, Spaces, OAuth, and Labyrinth encryption repositories alongside locked transitive manifests (`Package.resolved` and `DriveLabyrinth/Cargo.lock`):
 
-- **SwiftPM (`ATProtoDrive.xcodeproj/project.pbxproj`, `Package.resolved`, `Integration/Swan/**/Package.swift`):** `../Petrel` and `../Swan`.
-- **Cargo (`DriveLabyrinth/Cargo.toml`, `DriveLabyrinth/Cargo.lock`, `DriveLabyrinth/deny.toml`):** `../../labyrinth`, `../../catbird-atproto/atproto-spaces`, and `../../Petrel/rust/*`.
+- **SwiftPM (`ATProtoDrive.xcodeproj/project.pbxproj`, `Package.resolved`, `Integration/Swan/**/Package.swift`):** `../Petrel` and `../Swan`, pinned to exact 40-character commit SHAs in `.github/sibling-pins.json` for CI checkouts via `.github/scripts/checkout-siblings.sh`, with exact version pins for remote transitive dependencies in `Integration/Swan/Package.swift`.
+- **Cargo (`DriveLabyrinth/Cargo.toml`, `DriveLabyrinth/Cargo.lock`, `DriveLabyrinth/deny.toml`):** `../../labyrinth`, `../../catbird-atproto/atproto-spaces`, and `../../Petrel/rust/*`, pinned in `.github/sibling-pins.json` for CI checkouts and guarded by `DriveLabyrinth/deny.toml` (`wildcards = "warn"`, `allow-wildcard-paths = true`, `unknown-git = "deny"`, `unknown-registry = "deny"`).
+
+### Automated CI Security Gates
+
+GitHub Actions (`.github/workflows/ci.yml`) runs on every pull request targeting `main`, on every push to `main`, and on a daily schedule (`0 6 * * *`) with `permissions: { contents: read }` and commit-SHA-pinned actions:
+
+- **Dependency provenance & sibling pin check (`script/verify_dependency_pins.py`, `.github/scripts/check-sibling-pins.py`):** validates `.github/sibling-pins.json`, ensures local sibling references in `project.pbxproj`, `Integration/Swan/**/Package.swift`, and `DriveLabyrinth/Cargo.toml` point only to pinned siblings, rejects Cargo wildcard versions and floating SwiftPM ranges, checks `Cargo.lock` integrity and `deny.toml` policy, and rejects hardcoded sibling SHAs or inline sibling checkouts in workflows.
+- **Rust policy & advisory checks:** enforces `cargo deny --manifest-path DriveLabyrinth/Cargo.toml check bans sources` as a hard gate and reports RustSec advisories (`cargo audit --file DriveLabyrinth/Cargo.lock` and `cargo deny check advisories`) without committed advisory suppressions.
+- **Release `XCTest` safety gate (`script/verify_release_no_xctest.sh`):** verifies production Swift sources on every PR and verifies compiled Release binaries (`ATProtoDrive`, `ATProtoDriveFileProvider`, `ATProtoDriveSyncAgent`) on macOS CI builds.
 
 ### Auditing and Updating Dependencies
 
 When updating any cryptographic or protocol dependency:
 
 1. **Review upstream changes:** Inspect the exact diff in `Petrel`, `Swan`, `labyrinth`, or `catbird-atproto`, paying particular attention to key derivation, AEAD/DNDK-GCM framing, OAuth/DPoP token handling, and `.atdlock` recovery parsing.
-2. **Run advisory and policy checks:**
+2. **Run provenance, advisory, and policy checks:**
    ```bash
+   python3 script/verify_dependency_pins.py
    cargo audit --file DriveLabyrinth/Cargo.lock
    cargo deny --manifest-path DriveLabyrinth/Cargo.toml check advisories bans sources
    ```
-3. **Verify locked builds, clippy, Swan integration, and recovery interoperability:**
+3. **Verify locked builds, clippy, release safety, Swan integration, and recovery interoperability:**
    ```bash
    cargo test --locked --all-features --manifest-path DriveLabyrinth/Cargo.toml
    cargo clippy --locked --all-targets --all-features --manifest-path DriveLabyrinth/Cargo.toml -- -D warnings
+   ./script/verify_release_no_xctest.sh
    bash script/test_swan.sh
    python3 script/test_recovery.py DriveLabyrinth/target/debug/atd-recover <exported-xcresult-attachments-dir>
    ```

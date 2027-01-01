@@ -28,6 +28,7 @@ enum LabyrinthFrames {
     /// Session-scoped archive key derived once from a recovery code and 24-byte header.
     /// Zeroizes and frees the underlying Rust key material on deinitialization.
     final class Session: @unchecked Sendable {
+        let header: Data
         private let raw: OpaquePointer
 
         init(code: String, header: Data, open: Bool) throws {
@@ -43,6 +44,7 @@ enum LabyrinthFrames {
                 )
             }
             guard let pointer else { throw open ? DriveError.invalidArchive : DriveError.invalidCode }
+            self.header = header
             self.raw = pointer
         }
 
@@ -112,8 +114,9 @@ enum LabyrinthFrames {
     struct Reader {
         let file: FileHandle
         let header: Data
-        private let session: Session
-        private var index: UInt64 = 0
+        let session: Session
+        private(set) var index: UInt64 = 0
+        private(set) var offset: UInt64 = 24
 
         init(file: FileHandle, code: String) throws {
             self.file = file
@@ -124,16 +127,46 @@ enum LabyrinthFrames {
             self.session = try Session(code: code, header: header, open: true)
         }
 
-        mutating func read(_ kind: Kind, expected: Int? = nil) throws -> Data {
+        init(file: FileHandle, session: Session) throws {
+            self.file = file
+            guard let header = try file.read(upToCount: 24), header.count == 24, header.starts(with: magic) else {
+                throw DriveError.unsupportedArchive
+            }
+            guard header == session.header else {
+                throw DriveError.fileChanged
+            }
+            self.header = header
+            self.session = session
+        }
+
+        private func readPayload(index frameIndex: UInt64, kind: Kind, expected: Int?) throws -> (data: Data, frameBytes: UInt64) {
             try Task.checkCancellation()
             guard let prefix = try file.read(upToCount: 4), prefix.count == 4 else { throw DriveError.invalidArchive }
             let count = prefix.reduce(0) { ($0 << 8) | Int($1) }
             guard (overhead + 1...maximum + overhead).contains(count),
                   expected == nil || expected == count - overhead,
                   let bytes = try file.read(upToCount: count), bytes.count == count else { throw DriveError.invalidArchive }
-            let data = try session.transform(open: true, index: index, kind: kind, input: bytes)
+            let data = try session.transform(open: true, index: frameIndex, kind: kind, input: bytes)
+            return (data, UInt64(4 + count))
+        }
+
+        mutating func read(_ kind: Kind, expected: Int? = nil) throws -> Data {
+            let (data, frameBytes) = try readPayload(index: index, kind: kind, expected: expected)
             index += 1
+            offset += frameBytes
             return data
+        }
+
+        /// Seeks directly to a frame's file offset and authenticates/decrypts it using
+        /// its exact frame index, kind, and expected plaintext length.
+        func readFrame(atOffset frameOffset: UInt64, index frameIndex: UInt64, kind: Kind, expected: Int? = nil) throws -> Data {
+            try Task.checkCancellation()
+            do {
+                try file.seek(toOffset: frameOffset)
+            } catch {
+                throw DriveError.invalidArchive
+            }
+            return try readPayload(index: frameIndex, kind: kind, expected: expected).data
         }
 
         mutating func readChunks(_ kind: Kind, count: Int) throws -> Data {

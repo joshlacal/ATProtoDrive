@@ -100,6 +100,11 @@ enum DriveCrossProcessLock {
         return locksRoot.appendingPathComponent("\(key).remote.lock")
     }
 
+    static func vaultRotationLockURL(forSpaceURI spaceURI: String, locksRoot: URL = DriveSharedContainer.locksRootURL()) -> URL {
+        let key = DriveFormat.digest(Data(spaceURI.utf8))
+        return locksRoot.appendingPathComponent("\(key).vault-rotation.lock")
+    }
+
     static func domainStateLockURL(forDomainID domainID: String, root: URL = DriveSharedContainer.syncStateRootURL()) -> URL {
         let safe = DriveFormat.digest(Data(domainID.utf8))
         return root.appending(path: "domain-state", directoryHint: .isDirectory)

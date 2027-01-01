@@ -253,6 +253,26 @@ actor DriveBackupShelf {
         try saveHistory(history)
     }
 
+    /// Moves a managed `.atdlock` archive to the macOS Trash and removes its verification and sidecar metadata records.
+    func trash(_ entry: Entry) throws {
+        let key = canonicalKey(for: entry.url)
+        var trashedURL: NSURL?
+        try FileManager.default.trashItem(at: entry.url, resultingItemURL: &trashedURL)
+        try removeVerification(forCanonicalKey: key)
+        try? metadataStore.remove(filename: entry.url.lastPathComponent)
+    }
+
+    /// Removes any persisted verification record for `url`.
+    func removeVerification(for url: URL) throws {
+        try removeVerification(forCanonicalKey: canonicalKey(for: url))
+    }
+
+    private func removeVerification(forCanonicalKey key: String) throws {
+        var history = loadHistory()
+        guard history.removeValue(forKey: key) != nil else { return }
+        try saveHistory(history)
+    }
+
     private func canonicalKey(for url: URL) -> String {
         url.standardizedFileURL.resolvingSymlinksInPath().path
     }

@@ -409,13 +409,26 @@ enum DriveDomainDescriptor: Equatable, Hashable, Sendable {
     }
 
     #if canImport(FileProvider)
+    #if os(iOS)
+    static func unlockedSpace(for did: String, vault: any DriveVaultKeyStore) throws -> String {
+        let v3 = try DriveLocator.v3Space(did).uriString()
+        let current = try DriveLocator.currentSpace(did).uriString()
+        let uri = try vault.vaultState(for: v3) != nil ? v3 : current
+        guard try vault.vaultState(for: uri) == .encrypted,
+              try vault.recoveryCode(for: uri) != nil else { throw DriveError.vaultLocked }
+        return uri
+    }
+    #endif
+
     static func makeLocalDomain() -> NSFileProviderDomain {
         let domain = NSFileProviderDomain(
             identifier: NSFileProviderDomainIdentifier(rawValue: localDomainRawID),
             displayName: localDisplayName
         )
         domain.supportsSyncingTrash = true
+        #if os(macOS)
         domain.userInfo = [userInfoKindKey: "local"]
+        #endif
         return domain
     }
 
@@ -425,10 +438,12 @@ enum DriveDomainDescriptor: Equatable, Hashable, Sendable {
             displayName: displayName(forAccountHandle: handle, did: did)
         )
         domain.supportsSyncingTrash = true
+        #if os(macOS)
         domain.userInfo = [
             userInfoKindKey: "account",
             userInfoAccountDIDKey: did,
         ]
+        #endif
         return domain
     }
 
@@ -443,12 +458,14 @@ enum DriveDomainDescriptor: Equatable, Hashable, Sendable {
             displayName: Self.displayName(forTeamDrive: displayName, groupDID: groupDID)
         )
         domain.supportsSyncingTrash = true
+        #if os(macOS)
         domain.userInfo = [
             userInfoKindKey: "team",
             userInfoSpaceURIKey: spaceURI,
             userInfoGroupDIDKey: groupDID,
             userInfoAccountDIDKey: accountDID,
         ]
+        #endif
         return domain
     }
     #endif
@@ -580,6 +597,15 @@ struct DriveSharedConfigStore: Sendable {
         DriveCrossProcessLock.domainStatusLockURL(forDomainID: domainID, root: root)
     }
 
+    func personalAccount(for domainID: String) -> String? {
+        let enabled = loadConfig().enabledAccountDIDs
+        let matches = loadAccounts().filter {
+            $0.id.hasPrefix("did:") && enabled.contains($0.id)
+                && DriveDomainDescriptor.domainRawID(forAccountDID: $0.id) == domainID
+        }
+        return matches.count == 1 ? matches[0].id : nil
+    }
+
     func loadAccounts() -> [DrivePersistedAccountRecord] {
         guard let data = try? DiskDriveStorage.readBounded(accountsURL, maximum: Self.maxFileBytes),
               let records = try? JSONDecoder().decode([DrivePersistedAccountRecord].self, from: data)
@@ -605,6 +631,7 @@ struct DriveSharedConfigStore: Sendable {
         return config
     }
 
+#if DEBUG
     func saveConfig(_ config: DriveFinderConfig) async throws {
         var sanitized = config
         sanitized.sanitize()
@@ -616,6 +643,7 @@ struct DriveSharedConfigStore: Sendable {
             try PrivateFileStorage.writePrivateFile(data, to: configURL)
         }
     }
+#endif
 
     func updateConfig(_ mutate: @Sendable (inout DriveFinderConfig) -> Void) async throws -> DriveFinderConfig {
         try await DriveCrossProcessLock.withLock(at: lockURL) {
@@ -680,6 +708,28 @@ struct DriveSharedConfigStore: Sendable {
         return try DriveCrossProcessLock.withSyncLock(at: lock) {
             let existing = loadStatus(for: domainID)
             var next = build(existing)
+            next.boundTransferItems()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            let data = try encoder.encode(next)
+            guard data.count <= Self.maxFileBytes else { throw DriveError.tooLarge }
+            try PrivateFileStorage.writePrivateFile(data, to: url)
+            return next
+        }
+    }
+
+    /// Atomically reads, mutates, and persists the sync status for `domainID` under a
+    /// per-domain advisory `flock(2)` when a status file already exists.
+    @discardableResult
+    func updateExistingStatus(
+        for domainID: String,
+        _ mutate: (DriveDomainSyncStatus) -> DriveDomainSyncStatus
+    ) throws -> DriveDomainSyncStatus? {
+        let url = statusURL(for: domainID)
+        let lock = statusLockURL(for: domainID)
+        return try DriveCrossProcessLock.withSyncLock(at: lock) {
+            guard let existing = loadStatus(for: domainID) else { return nil }
+            var next = mutate(existing)
             next.boundTransferItems()
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]

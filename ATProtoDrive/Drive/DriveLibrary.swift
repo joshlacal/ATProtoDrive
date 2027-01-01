@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import Petrel
 
 /// The library owns storage and publishes invalidations. Navigation and selection
 /// stay in their own window. Sign-in is never required to recover to this Mac.
@@ -9,9 +10,17 @@ final class DriveLibrary {
     let backups: DriveBackupShelf
     private(set) var backupGeneration = 0
     private let offlineRoot: URL
+    private struct TeamDriveCacheKey: Hashable {
+        let accountID: String
+        let spaceURI: String
+    }
+
     @ObservationIgnored private var replicas: [String: DriveReplica] = [:]
     @ObservationIgnored private var cloudDrives: [String: (client: ObjectIdentifier, drive: any DriveCloudStorage)] = [:]
+    @ObservationIgnored private var teamDrives: [TeamDriveCacheKey: (client: ObjectIdentifier, storage: TeamDriveStorage)] = [:]
     private(set) var changes: [String: Int] = [:]
+    /// Counts how often each account's drive was deleted here, so that no window keeps showing the old one.
+    private var restartCounts: [String: Int] = [:]
     /// When each account's server takes requests again, while something waits for it.
     private var waiting: [String: Date] = [:]
     let isSample: Bool
@@ -51,12 +60,14 @@ final class DriveLibrary {
     /// one gets a storage v3 drive that still has to be created. Its requests wait when the server's limit is reached.
     func cloudDrive(for account: AccountStore.Account) async throws -> any DriveCloudStorage {
         if let open = openDrive(for: account) { return open }
-        let id = account.id
+        let id = account.id, restart = restarts(id)
         let (location, drive) = try await findDrive(for: account, policy: .wait { [weak self] until in
             await self?.setWaiting(until, for: id)
         })
         // Another window may have found it first.
         if let open = openDrive(for: account) { return open }
+        // It may have been deleted during the search.
+        guard restart == restarts(id) else { return try await cloudDrive(for: account) }
         if location != .none { keep(drive, for: account) }
         return drive
     }
@@ -70,14 +81,70 @@ final class DriveLibrary {
         cloudDrives[account.id] = (ObjectIdentifier(account.client), drive)
     }
 
+    /// Returns a cached `TeamDriveStorage` for `spaceURI` if opened for this account and active client.
+    func openTeamDrive(for spaceURI: String, account: AccountStore.Account) -> TeamDriveStorage? {
+        let canonical = TeamDriveLocalStore.normalizedSpaceURI(spaceURI)
+        let key = TeamDriveCacheKey(accountID: account.id, spaceURI: canonical)
+        guard let open = teamDrives[key], open.client == ObjectIdentifier(account.client) else { return nil }
+        return open.storage
+    }
+
+    /// Returns a cached `TeamDriveStorage` wired to its isolated team replica (`DriveV3StateFile` and
+    /// `DriveV3Journal`), creating and caching one if none is open for the current client identity.
+    func teamDrive(for drive: TeamDriveMetadata, account: AccountStore.Account) throws -> TeamDriveStorage {
+        try teamDrive(for: drive.spaceURI, groupDID: drive.groupDID, account: account)
+    }
+
+    func teamDrive(
+        for spaceURI: String,
+        groupDID: String,
+        account: AccountStore.Account
+    ) throws -> TeamDriveStorage {
+        let canonical = TeamDriveLocalStore.normalizedSpaceURI(spaceURI)
+        if let open = openTeamDrive(for: canonical, account: account) {
+            return open
+        }
+        let ref = try SpaceRef(uriString: canonical)
+        let canonicalURI = ref.uriString()
+        if let open = openTeamDrive(for: canonicalURI, account: account) {
+            return open
+        }
+        let replica = replica(forTeamSpaceURI: canonicalURI)
+        let calls = DriveV3ClientCalls(client: account.client, did: account.id)
+        let storage = try TeamDriveStorage(
+            space: ref,
+            groupDID: groupDID,
+            calls: calls,
+            replica: replica
+        )
+        keepTeamDrive(storage, for: account)
+        return storage
+    }
+
+    func keepTeamDrive(_ storage: TeamDriveStorage, for account: AccountStore.Account) {
+        let key = TeamDriveCacheKey(accountID: account.id, spaceURI: storage.spaceURI)
+        teamDrives[key] = (ObjectIdentifier(account.client), storage)
+    }
+
     private func findDrive(
         for account: AccountStore.Account, policy: DriveV3PacedHost.Policy
     ) async throws -> (location: DriveLocation, drive: any DriveCloudStorage) {
         let replica = replica(for: account.id)
+        // An offline copy still opens when the server cannot answer.
+        try? await DriveStartOver.live(account: account).finishIfInterrupted()
         let location = try await DriveLocator.live(client: account.client, did: account.id)
             .locate(hasCurrentCopy: replica.copiesCurrentDrive())
         if location == .current { return try (location, DriveSpaces(account: account).personal()) }
         return try (location, DriveV3Storage.personal(client: account.client, did: account.id, replica: replica, policy: policy))
+    }
+
+    func restarts(_ accountID: String) -> Int { restartCounts[accountID] ?? 0 }
+
+    /// Every window looks for the account's drive again.
+    func startedOver(_ accountID: String) {
+        cloudDrives[accountID] = nil
+        restartCounts[accountID, default: 0] += 1
+        changed(accountID)
     }
 
     func setWaiting(_ until: Date?, for accountID: String?) { waiting[accountID ?? "local"] = until }
@@ -90,6 +157,28 @@ final class DriveLibrary {
     func backupsChanged() { backupGeneration += 1 }
 
     func token(_ accountID: String?) -> Int { changes[accountID ?? "local"] ?? 0 }
+}
+
+extension DriveStartOver {
+    static func live(account: AccountStore.Account) throws -> DriveStartOver {
+        let client = account.client, did = account.id, flag = "drive.startingOver.\(did)"
+        let calls = DriveV3ClientCalls(client: client, did: did)
+        return try DriveStartOver(
+            owner: did, spaces: [DriveLocator.currentSpace(did), DriveLocator.v3Space(did)],
+            vaultStore: KeychainDriveVaultKeyStore(), marks: KeychainDriveV3MarkStore(),
+            exists: { space in
+                do {
+                    _ = try await calls.getSpace(.init(space: space))
+                    return true
+                } catch let error as any DriveV3ServerError where error.name == "SpaceNotFound" {
+                    return false
+                }
+            },
+            delete: { try await DriveSpaces(account: account).deletePersonal($0) },
+            isPending: { UserDefaults.standard.bool(forKey: flag) },
+            setPending: { UserDefaults.standard.set($0, forKey: flag) }
+        )
+    }
 }
 
 private actor DriveOutcome<Value: Sendable> {
@@ -140,13 +229,13 @@ extension TransferQueue {
             }
         }
         onStart(id)
-        await withTaskCancellationHandler {
+        let finishedJob = await withTaskCancellationHandler {
             await waitForJob(id: id)
         } onCancel: {
             Task { @MainActor in self.cancel(jobID: id) }
         }
         try Task.checkCancellation()
-        if let state = job(id: id)?.state, state == .cancelled || state == .interrupted { throw CancellationError() }
+        if let state = finishedJob?.state, state == .cancelled || state == .interrupted { throw CancellationError() }
         return try await result.value()
     }
 

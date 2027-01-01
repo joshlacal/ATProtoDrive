@@ -39,6 +39,18 @@ public enum TransferState: String, Codable, Hashable, Sendable, CaseIterable {
         !isActive
     }
 
+    /// Whether the job is disposable finished history (`.completed` or `.cancelled`)
+    /// that can be automatically pruned under history retention limits without losing
+    /// active or recoverable (`.failed` / `.interrupted`) work.
+    public var isDisposableHistory: Bool {
+        switch self {
+        case .completed, .cancelled:
+            true
+        case .queued, .discovering, .waitingForPermission, .running, .paused, .verifying, .interrupted, .failed:
+            false
+        }
+    }
+
     /// Whether the job state permits an explicit user retry.
     public var isRetryable: Bool {
         switch self {
