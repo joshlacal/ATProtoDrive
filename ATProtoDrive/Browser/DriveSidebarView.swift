@@ -100,11 +100,22 @@ public enum DriveSidebarProjection {
     @MainActor
     public static func accountSummaries(
         from accountStore: AccountStore,
-        driveLibrary: DriveLibrary? = nil
+        hasOfflineReplica: (String) -> Bool = { _ in false }
     ) -> [SidebarAccountSummary] {
         accountSummaries(
             connected: accountStore.accounts.map { (id: $0.id, handle: $0.handle) },
             disconnected: accountStore.disconnectedAccounts,
+            hasOfflineReplica: hasOfflineReplica
+        )
+    }
+
+    @MainActor
+    static func accountSummaries(
+        from accountStore: AccountStore,
+        driveLibrary: DriveLibrary?
+    ) -> [SidebarAccountSummary] {
+        accountSummaries(
+            from: accountStore,
             hasOfflineReplica: { driveLibrary?.hasOfflineReplica(for: $0) ?? false }
         )
     }
