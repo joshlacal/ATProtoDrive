@@ -219,7 +219,7 @@ enum DriveDialog: Identifiable {
     case group(Set<UUID>, parent: UUID?)
     case goToFolder
     case compare(DriveItem)
-    case share, shareFolder(DriveItem), manageSharedFolder(DriveItem), sharingIdentitySetup
+    case share, shareLink, shareFolder(DriveItem), manageSharedFolder(DriveItem), sharingIdentitySetup
     case safetyNumber(did: String, handle: String?, localKey: DriveSharingPublicKey, remoteKey: DriveSharingPublicKey)
     case backup, backupSelection(DriveCatalog), recover, openBackup(DriveItem), offline, encryption
     case finderUpdate(DriveFinderUpdate), repair
@@ -234,6 +234,7 @@ enum DriveDialog: Identifiable {
         case .goToFolder: "goToFolder"
         case .compare: "compare"
         case .share: "share"
+        case .shareLink: "shareLink"
         case .shareFolder(let item): "shareFolder-\(item.id.uuidString)"
         case .manageSharedFolder(let item): "manageSharedFolder-\(item.id.uuidString)"
         case .sharingIdentitySetup: "sharingIdentitySetup"

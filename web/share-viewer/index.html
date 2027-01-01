@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src https: http://127.0.0.1:* http://localhost:*; img-src 'self' data:;"
+  />
+  <title>ATProtoDrive — Encrypted Share Link</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <main class="sheet" role="main" aria-labelledby="sheet-title">
+    <header class="sheet-header">
+      <div class="header-identity">
+        <div class="shield-badge" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+            <rect x="9" y="10" width="6" height="5" rx="1" />
+            <path d="M10 10V8a2 2 0 1 1 4 0v2" />
+          </svg>
+        </div>
+        <div class="header-text">
+          <h1 id="sheet-title">Encrypted Share Link</h1>
+          <p id="sheet-subtitle" class="tabular-nums">Loading encrypted snapshot…</p>
+        </div>
+      </div>
+      <a id="open-app-btn" class="btn btn-secondary" href="#" hidden>Open in ATProtoDrive</a>
+    </header>
+
+    <div class="hairline"></div>
+
+    <section class="sheet-body">
+      <div id="view-loading" class="loading-state">
+        <div class="spinner" aria-hidden="true"></div>
+        <span id="loading-text">Resolving sender’s AT Protocol server…</span>
+      </div>
+
+      <div id="view-password" hidden>
+        <p class="prompt-copy">
+          This snapshot is end-to-end encrypted and password protected. Enter the password from the sender to decrypt it locally in your browser.
+        </p>
+        <form id="password-form" class="password-row" autocomplete="off">
+          <div class="input-box">
+            <input
+              id="password-input"
+              type="password"
+              placeholder="Enter link password"
+              aria-label="Link password"
+              required
+            />
+            <button id="toggle-visibility-btn" type="button" class="ghost-btn">Show</button>
+          </div>
+          <button id="unlock-btn" type="submit" class="btn btn-primary">Unlock</button>
+        </form>
+        <div id="password-error" class="error-inline" role="alert" hidden></div>
+      </div>
+
+      <div id="view-files" hidden>
+        <div id="file-list" class="file-list"></div>
+        <div id="download-status" class="status-note" aria-live="polite"></div>
+      </div>
+
+      <div id="view-error" class="error-state" hidden>
+        <h2 id="error-heading">Link Unavailable</h2>
+        <p id="error-body"></p>
+      </div>
+    </section>
+
+    <div class="hairline"></div>
+
+    <footer class="sheet-footer">
+      <span id="file-count-meta">The decryption key stays in the URL fragment and is never sent to a server.</span>
+      <span id="expiry-meta" class="tabular-nums"></span>
+    </footer>
+  </main>
+
+  <p class="brand-footer">ATProtoDrive · Stateless Zero-Knowledge Web Viewer</p>
+  <script type="module" src="./viewer.js"></script>
+</body>
+</html>

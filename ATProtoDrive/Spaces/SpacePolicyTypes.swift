@@ -85,6 +85,7 @@ public enum SpacePolicySummary: Equatable, Hashable, Sendable {
 public enum SpacePolicyOption: String, CaseIterable, Identifiable, Sendable {
     case personal = "personal"
     case memberList = "memberList"
+    case publicRead = "publicRead"
     case `public` = "public"
 
     public var id: String { rawValue }
@@ -92,6 +93,7 @@ public enum SpacePolicyOption: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .personal: return "Personal Space"
         case .memberList: return "Member List Policy"
+        case .publicRead: return "Public Read-Only Policy"
         case .public: return "Public Policy"
         }
     }
@@ -99,13 +101,14 @@ public enum SpacePolicyOption: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .personal: return "Only your account can read and write records."
         case .memberList: return "Only authorized members can read and write records."
+        case .publicRead: return "Anyone can read encrypted records; only your account can write."
         case .public: return "Anyone can read and write records."
         }
     }
     public var appAccessSummary: String {
         switch self {
         case .personal: return "Owner account only"
-        case .memberList, .public: return "All apps allowed (no allowedApps restriction)"
+        case .memberList, .publicRead, .public: return "All apps allowed (no allowedApps restriction)"
         }
     }
 }

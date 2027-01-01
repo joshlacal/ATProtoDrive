@@ -158,6 +158,10 @@ enum DriveDeepLinkResolver {
     static func parseShareLinkURL(_ url: URL) -> SpaceRef? {
         DriveShareLink.parse(url)
     }
+
+    static func parsePublicShareLinkURL(_ url: URL) -> DrivePublicLinkPayload? {
+        DrivePublicLinkURL.parse(url)
+    }
 }
 
 @MainActor
@@ -172,6 +176,7 @@ private struct BrowserSceneRoot: View {
     @Environment(\.openWindow) private var openWindow
     @State private var pendingArchive: DriveArchive.OpenFile?
     @State private var pendingShareLink: SpaceRef?
+    @State private var pendingPublicLink: DrivePublicLinkPayload?
     @State private var shareLinkNotice: String?
     @State private var queuedDeepLink: DriveDeepLinkRoute?
     @State private var session: BrowserSession
@@ -264,6 +269,9 @@ private struct BrowserSceneRoot: View {
             if let backup = DriveArchive.OpenFile(url) {
                 DriveAppCoordinator.activateMainWindow(openWindow: openWindow)
                 pendingArchive = backup
+            } else if let publicLink = DriveDeepLinkResolver.parsePublicShareLinkURL(url) {
+                DriveAppCoordinator.activateMainWindow(openWindow: openWindow)
+                pendingPublicLink = publicLink
             } else if let shareRef = DriveDeepLinkResolver.parseShareLinkURL(url) {
                 DriveAppCoordinator.activateMainWindow(openWindow: openWindow)
                 routeShareLink(shareRef, allowDeferUntilRestore: true)
@@ -349,6 +357,11 @@ private struct BrowserSceneRoot: View {
         .sheet(item: $pendingArchive) { file in
             DriveArchiveSheet(source: nil, library: library, store: backupStore, queue: transferQueue, initialURL: file.url) { destination in
                 session.selectSource(destination)
+            }
+        }
+        .sheet(item: $pendingPublicLink) { payload in
+            DrivePublicLinkViewerSheet(payload: payload) {
+                pendingPublicLink = nil
             }
         }
         #if DEBUG
@@ -833,6 +846,14 @@ struct ATProtoDriveApp: App {
                     }
                 )
                 appCoordinator.hasCompletedInitialRestore = true
+                if runLiveStores {
+                    let restoredAccounts = accountStore.accounts
+                    Task.detached(priority: .utility) {
+                        for account in restoredAccounts {
+                            _ = await DrivePublicLinkService(account: account).cleanupExpiredLinks()
+                        }
+                    }
+                }
             }
         }
         .defaultSize(width: 1280, height: 800)

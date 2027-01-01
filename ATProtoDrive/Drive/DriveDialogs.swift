@@ -142,6 +142,8 @@ struct DriveDialogView: View {
                 DriveDocumentEditor(model: model, draft: DriveTextDraft(item: item, value: value))
             case .share:
                 DriveShareSheet(model: model)
+            case .shareLink:
+                DrivePublicLinkSheet(model: model)
             case .shareFolder(let item):
                 DriveShareFolderSheet(model: model, folder: item)
             case .manageSharedFolder(let item):

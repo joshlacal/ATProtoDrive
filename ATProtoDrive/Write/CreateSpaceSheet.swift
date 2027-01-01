@@ -247,6 +247,7 @@ public struct CreateSpaceSheet: View {
         switch option {
         case .personal: "lock.fill"
         case .memberList: "person.2.fill"
+        case .publicRead: "link.badge.plus"
         case .public: "globe"
         }
     }
@@ -255,6 +256,7 @@ public struct CreateSpaceSheet: View {
         switch option {
         case .personal: .indigo
         case .memberList: DriveTheme.systemAccent
+        case .publicRead: .indigo
         case .public: DriveTheme.conflictAmber
         }
     }
