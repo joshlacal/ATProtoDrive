@@ -493,7 +493,7 @@ struct DriveItemDetails: View {
                 DriveExcerpt(disk: disk, version: version, lineLimit: layout.excerptLineLimit)
                     .id(version)
                 if !DriveTextPreview.comparisonHistory(for: item).isEmpty {
-                    Button("Compare Versions…", systemImage: "arrow.left.arrow.right") { model.dialog = .compare(item) }
+                    Button("Compare Versions…", systemImage: "arrow.left.arrow.right") { model.openVersionHistory(item) }
                         .help("See the changes in this local document without restoring a version")
                 }
             }
@@ -523,21 +523,43 @@ struct DriveItemDetails: View {
             } else {
                 DriveInfoRow("Current size", item.displaySize)
                 if !model.readOnly && !trash {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("Versions").foregroundStyle(.secondary)
-                        Spacer(minLength: 0)
-                        Button {
-                            model.dialog = .versions(item)
-                        } label: {
+                    let isViewingVersionHistory: Bool = {
+                        if case .versionHistory(let active) = model.comparison {
+                            return active.id == item.id
+                        }
+                        return false
+                    }()
+                    Button {
+                        model.openVersionHistory(item)
+                    } label: {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text("Versions")
+                                .foregroundStyle(isViewingVersionHistory ? Color.accentColor : Color.secondary)
+                            Spacer(minLength: 0)
                             HStack(spacing: 4) {
-                                Text(item.versions.count.formatted()).monospacedDigit()
-                                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                                Text(item.versions.count.formatted())
+                                    .monospacedDigit()
+                                    .foregroundStyle(isViewingVersionHistory ? Color.accentColor : Color.primary)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2)
+                                    .foregroundStyle(isViewingVersionHistory ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.tertiary))
                             }
                         }
-                        .buttonStyle(.plain)
-                        .help("Open Version History")
-                        .accessibilityLabel("Version History, \(item.versions.count.formatted())")
+                        .padding(.horizontal, isViewingVersionHistory ? 8 : 0)
+                        .padding(.vertical, isViewingVersionHistory ? 5 : 0)
+                        .background(
+                            isViewingVersionHistory ? DriveTheme.selectionFill : Color.clear,
+                            in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                                .strokeBorder(isViewingVersionHistory ? Color.accentColor.opacity(0.35) : Color.clear, lineWidth: 1)
+                        )
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .help("Open Version History")
+                    .accessibilityLabel("Version History, \(item.versions.count.formatted())")
                 } else {
                     DriveInfoRow("Versions", item.versions.count.formatted())
                 }

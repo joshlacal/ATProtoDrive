@@ -102,42 +102,6 @@ struct DriveDialogView: View {
                 }
             case .recover:
                 DriveArchiveSheet(source: nil, library: model.library, store: backups, queue: model.queue)
-            case .compare(let item):
-                if let disk = DriveTextPreview.localSource(for: item, in: model),
-                   let previous = DriveTextPreview.comparisonHistory(for: item).first, let current = item.current {
-                    DriveVersionComparison(disk: disk, item: item, previous: previous, current: current)
-                } else {
-                    VStack(spacing: 16) {
-                        ContentUnavailableView(
-                            "Comparison Unavailable",
-                            systemImage: "doc.questionmark",
-                            description: Text("This document is no longer available on this Mac.")
-                        )
-                        HStack {
-                            Spacer()
-                            Button("Done") { model.dialog = nil }
-                                .buttonStyle(.borderedProminent)
-                                .keyboardShortcut(.defaultAction)
-                        }
-                    }
-                    .frame(width: 360)
-                    .padding(22)
-                }
-            case .offline:
-                DriveOfflineSheet(model: model)
-            case .encryption:
-                DriveEncryptionSheet(model: model)
-            case .finderUpdate(let plan):
-                DriveFinderUpdateSheet(plan: plan, model: model)
-            case .versions(let item):
-                DriveComparisonCanvas(
-                    mode: .versionHistory(item),
-                    location: model.account != nil ? "My Drive" : (model.library.isSample ? "On My Mac · Sample" : "On My Mac"),
-                    model: model
-                ) {
-                    model.dialog = nil
-                }
-                .frame(minWidth: 880, minHeight: 560)
             case .document(let item, let value):
                 DriveDocumentEditor(model: model, draft: DriveTextDraft(item: item, value: value))
             case .share:
@@ -158,8 +122,6 @@ struct DriveDialogView: View {
                 ) {
                     model.dialog = nil
                 }
-            case .repair:
-                DriveRepairView(model: model, isSheet: true)
             default:
                 VStack(alignment: .leading, spacing: 14) {
                     switch dialog {

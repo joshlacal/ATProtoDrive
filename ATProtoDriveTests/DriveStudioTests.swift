@@ -1274,28 +1274,6 @@ struct DriveStudioTests {
             appearance: .aqua,
             exportURL: exportDir?.appendingPathComponent("move-popover-light.png")
         )
-
-        // 5. Read-Only Version Comparison Sheet in Dark & Light
-        let previousBrief = try #require(DriveTextPreview.comparisonHistory(for: briefItem).first)
-        let currentBrief = try #require(briefItem.current)
-        let versionSheet = DriveVersionComparison(
-            disk: library.disk,
-            item: briefItem,
-            previous: previousBrief,
-            current: currentBrief
-        )
-        try await Self.verifyRenderedSnapshot(
-            versionSheet,
-            size: NSSize(width: 720, height: 500),
-            appearance: .darkAqua,
-            exportURL: exportDir?.appendingPathComponent("version-comparison-dark.png")
-        )
-        try await Self.verifyRenderedSnapshot(
-            versionSheet,
-            size: NSSize(width: 720, height: 500),
-            appearance: .aqua,
-            exportURL: exportDir?.appendingPathComponent("version-comparison-light.png")
-        )
     }
 
     private static func makeSamplePDFData(width: CGFloat, height: CGFloat) throws -> Data {
@@ -1662,7 +1640,7 @@ struct DriveStudioTests {
         #expect(!browser.studioSaveFailed)
         #expect(browser.previewProblem == nil)
 
-        browser.dialog = .encryption
+        browser.dialog = .backup
         #expect(browser.sheetProblem == nil)
 
         browser.recordError("Keychain error", in: .sheet)

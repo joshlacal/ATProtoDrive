@@ -622,9 +622,14 @@ struct LabyrinthVaultCeremonyTests {
         )
         let finderBrowser = DriveBrowser(storage: library.disk, library: library, queue: queue)
         await finderBrowser.load()
-        let finderSheet = DriveFinderUpdateSheet(plan: plan, model: finderBrowser)
-        try await renderSnapshot(finderSheet, size: CGSize(width: 960, height: 620), dark: true, to: outputDir.appendingPathComponent("finder-update-dark.png"))
-        try await renderSnapshot(finderSheet, size: CGSize(width: 960, height: 620), dark: false, to: outputDir.appendingPathComponent("finder-update-light.png"))
+        let finderCanvas = DriveComparisonCanvas(
+            mode: .finderUpdate(plan),
+            location: "On My Mac · Sample",
+            model: finderBrowser,
+            onClose: {}
+        )
+        try await renderSnapshot(finderCanvas, size: CGSize(width: 960, height: 620), dark: true, to: outputDir.appendingPathComponent("finder-update-dark.png"))
+        try await renderSnapshot(finderCanvas, size: CGSize(width: 960, height: 620), dark: false, to: outputDir.appendingPathComponent("finder-update-light.png"))
 
         // 3. Account Onboarding Sheet (Dark & Light)
         let onboarding = AddAccountView()
@@ -668,13 +673,18 @@ struct LabyrinthVaultCeremonyTests {
             try await Task.sleep(for: .milliseconds(25))
         }
 
-        let encryptionSheet = DriveEncryptionSheet(model: conflictBrowser)
-        try await renderSnapshot(encryptionSheet, size: CGSize(width: 460, height: 590), dark: true, to: outputDir.appendingPathComponent("vault-encryption-sheet-dark.png"))
-        try await renderSnapshot(encryptionSheet, size: CGSize(width: 460, height: 590), dark: false, to: outputDir.appendingPathComponent("vault-encryption-sheet-light.png"))
+        let vaultLens = DriveLabyrinthVaultLensView(model: conflictBrowser, location: "My Drive", close: {})
+        try await renderSnapshot(vaultLens, size: CGSize(width: 720, height: 620), dark: true, to: outputDir.appendingPathComponent("vault-encryption-sheet-dark.png"))
+        try await renderSnapshot(vaultLens, size: CGSize(width: 720, height: 620), dark: false, to: outputDir.appendingPathComponent("vault-encryption-sheet-light.png"))
 
-        let offlineSheet = DriveOfflineSheet(model: conflictBrowser)
-        try await renderSnapshot(offlineSheet, size: CGSize(width: 650, height: 560), dark: true, to: outputDir.appendingPathComponent("offline-conflicts-dark.png"))
-        try await renderSnapshot(offlineSheet, size: CGSize(width: 650, height: 560), dark: false, to: outputDir.appendingPathComponent("offline-conflicts-light.png"))
+        let offlineCanvas = DriveComparisonCanvas(
+            mode: .offlineConflicts(conflictBrowser.offlineConflicts),
+            location: "My Drive",
+            model: conflictBrowser,
+            onClose: {}
+        )
+        try await renderSnapshot(offlineCanvas, size: CGSize(width: 960, height: 620), dark: true, to: outputDir.appendingPathComponent("offline-conflicts-dark.png"))
+        try await renderSnapshot(offlineCanvas, size: CGSize(width: 960, height: 620), dark: false, to: outputDir.appendingPathComponent("offline-conflicts-light.png"))
     }
 
     @MainActor

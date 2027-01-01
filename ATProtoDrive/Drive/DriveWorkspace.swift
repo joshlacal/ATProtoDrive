@@ -529,6 +529,8 @@ struct DriveWorkspace: View {
                         model.closeComparison()
                         filesFocused = true
                     }
+                    Divider()
+                    statusBar
                 } else if let activeLens = model.activeLens {
                     if let problem = model.workspaceProblem { banner(problem, failed: true) { model.clearError(for: .workspace) } }
                     if let notice = model.notice { banner(notice, failed: false) { model.notice = nil } }
@@ -817,7 +819,7 @@ struct DriveWorkspace: View {
                 model.movePopoverPresented = true
             case .inspector, .comparison:
                 session.isInspectorPresented = true
-                if destination == .comparison { model.dialog = .compare(brief) }
+                if destination == .comparison { model.openVersionHistory(brief) }
             }
         }
         #endif

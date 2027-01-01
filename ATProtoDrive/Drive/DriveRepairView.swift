@@ -3,8 +3,6 @@ import SwiftUI
 /// Shown when the server has an older copy than this Mac has seen.
 struct DriveRepairView: View {
     @Bindable var model: DriveBrowser
-    /// In a sheet over an offline copy. Otherwise it takes the place of the files.
-    var isSheet = false
 
     /// Formats the ancestor folder trail for an item inside a repair catalog, or `nil` at root.
     nonisolated static func parentBreadcrumb(for item: DriveItem, in catalog: DriveCatalog?) -> String? {
@@ -138,7 +136,7 @@ struct DriveRepairView: View {
                 }
             }
 
-            if let error = isSheet ? model.sheetProblem : model.workspaceProblem {
+            if let error = model.workspaceProblem {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.callout)
@@ -174,9 +172,6 @@ struct DriveRepairView: View {
 
                 if model.busy != nil {
                     Button("Cancel") { model.cancel() }
-                        .keyboardShortcut(.cancelAction)
-                } else if isSheet {
-                    Button("Not Now") { model.dialog = nil }
                         .keyboardShortcut(.cancelAction)
                 }
 
