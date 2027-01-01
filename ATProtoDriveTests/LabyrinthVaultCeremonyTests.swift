@@ -173,6 +173,149 @@ struct LabyrinthVaultCeremonyTests {
         }
     }
 
+    private struct StubDeviceOwnerAuthenticator: DeviceOwnerAuthenticating {
+        let result: DeviceOwnerAuthenticationResult
+
+        func authenticate(reason: String) async -> DeviceOwnerAuthenticationResult {
+            result
+        }
+    }
+
+    @Test func deviceOwnerAuthGateKeepsSecretHiddenOnCancelAndFailure() async throws {
+        let fetchCount = OSAllocatedUnfairLock(initialState: 0)
+
+        let cancelledOutcome = try await DriveRecoveryAuthGate.revealSecret(
+            using: StubDeviceOwnerAuthenticator(result: .cancelled),
+            fetchSecret: {
+                fetchCount.withLock { $0 += 1 }
+                return Self.sampleSpaceGroupedCode
+            }
+        )
+        #expect(fetchCount.withLock { $0 } == 0)
+        if case .denied(let message) = cancelledOutcome {
+            #expect(message.contains("cancelled"))
+        } else {
+            Issue.record("Expected .denied on cancelled authentication, got \(cancelledOutcome)")
+        }
+
+        let failedOutcome = try await DriveRecoveryAuthGate.revealSecret(
+            using: StubDeviceOwnerAuthenticator(result: .failed("Biometry unavailable")),
+            fetchSecret: {
+                fetchCount.withLock { $0 += 1 }
+                return Self.sampleSpaceGroupedCode
+            }
+        )
+        #expect(fetchCount.withLock { $0 } == 0)
+        if case .denied(let message) = failedOutcome {
+            #expect(message.contains("Biometry unavailable"))
+        } else {
+            Issue.record("Expected .denied on failed authentication, got \(failedOutcome)")
+        }
+
+        let actionCancelled = await DriveRecoveryAuthGate.authorizeAction(
+            using: StubDeviceOwnerAuthenticator(result: .cancelled),
+            reason: "rotate your Labyrinth recovery code"
+        )
+        if case .denied = actionCancelled {
+            // Expected
+        } else {
+            Issue.record("Expected .denied for cancelled action authorization")
+        }
+    }
+
+    @Test func deviceOwnerAuthGateRevealsSecretAndAuthorizesActionOnSuccess() async throws {
+        let fetchCount = OSAllocatedUnfairLock(initialState: 0)
+
+        let revealed = try await DriveRecoveryAuthGate.revealSecret(
+            using: StubDeviceOwnerAuthenticator(result: .authenticated(.touchID)),
+            fetchSecret: {
+                fetchCount.withLock { $0 += 1 }
+                return Self.sampleSpaceGroupedCode
+            }
+        )
+        #expect(fetchCount.withLock { $0 } == 1)
+        #expect(revealed == .revealed(code: Self.sampleSpaceGroupedCode, method: .touchID))
+
+        let authorized = await DriveRecoveryAuthGate.authorizeAction(
+            using: StubDeviceOwnerAuthenticator(result: .authenticated(.password)),
+            reason: "rotate your Labyrinth recovery code"
+        )
+        #expect(authorized == .authorized(.password))
+    }
+
+    @MainActor
+    @Test func driveBrowserEnforcesOwnerAuthenticationBoundaryForRecoveryCodeRevealAndRotation() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+
+        let host = DriveV3FakeHost()
+        let vaultCode = try DriveSpaceCipher.generateRecoveryCode()
+        let desk = try DriveV3Desk(host, in: folder.root.appendingPathComponent("BrowserVaultDesk"), code: vaultCode)
+        let v3Storage = try desk.storage()
+        _ = try await v3Storage.create(recoveryCode: vaultCode)
+
+        let cloudLibrary = DriveLibrary(root: folder.root.appendingPathComponent("BrowserCloudDrive"))
+        let browser = DriveBrowser(
+            storage: v3Storage,
+            library: cloudLibrary,
+            queue: .inMemory(),
+            locksRoot: folder.root.appendingPathComponent("Locks"),
+            syncStateRoot: folder.root.appendingPathComponent("SyncState"),
+            vaultKeyStore: InMemoryDriveVaultKeyStore(),
+            ownerAuthenticator: StubDeviceOwnerAuthenticator(result: .cancelled)
+        )
+
+        // Non-secret presence check works without exposing the secret.
+        #expect(try await browser.hasStoredRecoveryCode())
+
+        // Default denying authenticator blocks both reveal and rotation authorization.
+        let deniedReveal = try await browser.revealStoredRecoveryCode()
+        if case .denied(let message) = deniedReveal {
+            #expect(message.contains("cancelled"))
+        } else {
+            Issue.record("Expected .denied from DriveBrowser.revealStoredRecoveryCode(), got \(deniedReveal)")
+        }
+
+        let deniedRotate = await browser.authorizeRecoveryCodeRotation()
+        if case .denied = deniedRotate {
+            // Expected
+        } else {
+            Issue.record("Expected .denied from DriveBrowser.authorizeRecoveryCodeRotation(), got \(deniedRotate)")
+        }
+
+        // Passing an authenticated owner check reveals the code and authorizes rotation.
+        let revealed = try await browser.revealStoredRecoveryCode(
+            authenticator: StubDeviceOwnerAuthenticator(result: .authenticated(.touchID))
+        )
+        #expect(revealed == .revealed(code: vaultCode, method: .touchID))
+
+        let authorized = await browser.authorizeRecoveryCodeRotation(
+            authenticator: StubDeviceOwnerAuthenticator(result: .authenticated(.password))
+        )
+        #expect(authorized == .authorized(.password))
+    }
+
+    @Test func archiveRecoveryCardIncludesFilenameAndRoundTripsToCanonicalV2Code() throws {
+        let generated = try LabyrinthFrames.generateCode()
+        let parsed = try #require(LabyrinthRecoveryCode.parse(generated))
+        let archiveFilename = "ATProtoDrive 2026-12-28 1A2B3C4D.atdlock"
+
+        let cardText = LabyrinthRecoveryCode.formatRecoveryCardText(
+            code: parsed,
+            archiveFilename: archiveFilename
+        )
+        #expect(cardText.contains("Encrypted Backup Recovery Card"))
+        #expect(cardText.contains(archiveFilename))
+        #expect(cardText.contains(parsed.groupedHyphenated))
+
+        let defaultCardFile = LabyrinthRecoveryCardExporter.defaultFilename(archiveFilename: archiveFilename)
+        #expect(defaultCardFile == "ATProtoDrive 2026-12-28 1A2B3C4D-Recovery-Card.txt")
+
+        let imported = try #require(LabyrinthRecoveryCode.extract(fromFileContents: cardText))
+        #expect(imported == parsed)
+        #expect(imported.canonicalV2Code == generated)
+    }
+
     @Test func writeCardEnforcesPrivateFilePermissionsAndPreservesParentDirectory() throws {
         let original = try #require(LabyrinthRecoveryCode.parse(Self.sampleSpaceGroupedCode))
         let fm = FileManager.default
@@ -216,8 +359,9 @@ struct LabyrinthVaultCeremonyTests {
         let pasteboard = InMemoryPasteboard()
         let scheduled = ScheduledBox()
 
-        let generation = LabyrinthRecoveryCardView.copyRecoveryCode(
+        let generation = PasteboardHelper.copySecret(
             Self.sampleHyphenGroupedCode,
+            clearAfter: TimeInterval(DriveCodeCopyFeedback.lifetime),
             pasteboard: pasteboard,
             schedule: { delay, block in
                 scheduled.lock.lock()
@@ -311,7 +455,7 @@ struct LabyrinthVaultCeremonyTests {
 
         var feedback = DriveCodeCopyFeedback()
         let firstGeneration = try #require(
-            DriveEncryptionSheet.copyRecoveryCode(
+            PasteboardHelper.copySecret(
                 Self.sampleHyphenGroupedCode,
                 pasteboard: pasteboard,
                 schedule: schedule
@@ -324,19 +468,20 @@ struct LabyrinthVaultCeremonyTests {
         #expect(pasteboard.markerTypes.contains(SecurePasteboard.concealedType))
         #expect(pasteboard.markerTypes.contains(SecurePasteboard.transientType))
 
-        feedback.refresh(observing: firstGeneration, current: pasteboard.changeCount)
+        feedback.refresh(observing: firstGeneration, current: PasteboardHelper.changeCount(pasteboard: pasteboard))
         #expect(feedback.generation == firstGeneration)
 
         // Overwriting the clipboard before expiry clears the transient "Copied" state.
-        #expect(pasteboard.copyString("unrelated clipboard entry"))
-        feedback.refresh(observing: firstGeneration, current: pasteboard.changeCount)
+        #expect(PasteboardHelper.copyString("unrelated clipboard entry", pasteboard: pasteboard))
+        feedback.refresh(observing: firstGeneration, current: PasteboardHelper.changeCount(pasteboard: pasteboard))
         #expect(feedback.generation == nil)
         #expect(feedback.hasCopied)
 
-        // Copying via LabyrinthRecoveryCardView also marks concealed/transient and clears on expiry.
+        // Copying with DriveCodeCopyFeedback.lifetime also marks concealed/transient and clears on expiry.
         let secondGeneration = try #require(
-            LabyrinthRecoveryCardView.copyRecoveryCode(
+            PasteboardHelper.copySecret(
                 Self.sampleHyphenGroupedCode,
+                clearAfter: TimeInterval(DriveCodeCopyFeedback.lifetime),
                 pasteboard: pasteboard,
                 schedule: schedule
             )
@@ -349,7 +494,7 @@ struct LabyrinthVaultCeremonyTests {
         let autoClear = try #require(scheduledActions.withLock { $0.last })
         autoClear()
         #expect(pasteboard.readString() == nil)
-        feedback.refresh(observing: secondGeneration, current: pasteboard.changeCount)
+        feedback.refresh(observing: secondGeneration, current: PasteboardHelper.changeCount(pasteboard: pasteboard))
         #expect(feedback.generation == nil)
     }
 

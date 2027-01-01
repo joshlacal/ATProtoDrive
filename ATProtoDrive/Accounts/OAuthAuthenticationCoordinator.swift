@@ -8,6 +8,8 @@ import Foundation
 import os
 #if os(macOS)
 import AppKit
+#elseif os(iOS)
+import UIKit
 #endif
 
 /// Abstraction over interactive OAuth session presentation so flows can be tested deterministically.
@@ -21,6 +23,11 @@ public protocol OAuthSessionPresenting: Sendable {
 public final class ASWebAuthenticationSessionCoordinator: NSObject, OAuthSessionPresenting, ASWebAuthenticationPresentationContextProviding {
     public static let shared = ASWebAuthenticationSessionCoordinator()
 
+    #if os(iOS)
+    weak var presentingWindow: UIWindow?
+    private var sessionWindow: UIWindow?
+    #endif
+
     private var activeSession: ASWebAuthenticationSession?
 
     public override init() {
@@ -33,7 +40,16 @@ public final class ASWebAuthenticationSessionCoordinator: NSObject, OAuthSession
             throw DriveOAuthError.invalidCallbackScheme
         }
 
+        #if os(iOS)
+        guard activeSession == nil, let window = presentingWindow, window.isKeyWindow,
+              window.windowScene?.activationState == .foregroundActive else {
+            throw DriveOAuthError.sessionStartFailed
+        }
+        sessionWindow = window
+        defer { sessionWindow = nil }
+        #else
         cancelActiveSession()
+        #endif
 
         defer {
             activeSession = nil
@@ -41,48 +57,50 @@ public final class ASWebAuthenticationSessionCoordinator: NSObject, OAuthSession
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, any Error>) in
-                let hasResumed = OSAllocatedUnfairLock(initialState: false)
-                let finish: @Sendable (Result<URL, any Error>) -> Void = { result in
-                    let shouldResume = hasResumed.withLock { alreadyResumed -> Bool in
-                        if alreadyResumed { return false }
-                        alreadyResumed = true
-                        return true
-                    }
-                    guard shouldResume else { return }
-                    continuation.resume(with: result)
-                }
-
+                let complete = Self.makeCompletion(resuming: continuation)
                 let session = ASWebAuthenticationSession(
                     url: validURL,
-                    callback: .customScheme(callbackScheme)
-                ) { callbackURL, error in
-                    if let error {
-                        if let authError = error as? ASWebAuthenticationSessionError,
-                           authError.code == .canceledLogin {
-                            finish(.failure(DriveOAuthError.userCancelled))
-                        } else {
-                            finish(.failure(error))
-                        }
-                        return
-                    }
-                    guard let callbackURL else {
-                        finish(.failure(DriveOAuthError.missingCallbackURL))
-                        return
-                    }
-                    finish(.success(callbackURL))
-                }
+                    callback: .customScheme(callbackScheme),
+                    completionHandler: complete
+                )
                 session.presentationContextProvider = self
                 session.prefersEphemeralWebBrowserSession = false
                 self.activeSession = session
 
                 if !session.start() {
                     self.activeSession = nil
-                    finish(.failure(DriveOAuthError.sessionStartFailed))
+                    complete(nil, DriveOAuthError.sessionStartFailed)
                 }
             }
         } onCancel: {
             Task { @MainActor [weak self] in
                 self?.cancelActiveSession()
+            }
+        }
+    }
+
+    /// Safari can finish on its XPC queue. Only the suspended task should return
+    /// to the main actor. A synchronous start failure may race that callback.
+    nonisolated static func makeCompletion(
+        resuming continuation: CheckedContinuation<URL, any Error>
+    ) -> @Sendable (URL?, (any Error)?) -> Void {
+        let pending = OSAllocatedUnfairLock<CheckedContinuation<URL, any Error>?>(initialState: continuation)
+        return { callbackURL, error in
+            let first = pending.withLock { current in
+                defer { current = nil }
+                return current
+            }
+            guard let first else { return }
+            if let error {
+                if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin {
+                    first.resume(throwing: DriveOAuthError.userCancelled)
+                } else {
+                    first.resume(throwing: error)
+                }
+            } else if let callbackURL {
+                first.resume(returning: callbackURL)
+            } else {
+                first.resume(throwing: DriveOAuthError.missingCallbackURL)
             }
         }
     }
@@ -99,6 +117,9 @@ public final class ASWebAuthenticationSessionCoordinator: NSObject, OAuthSession
             ?? NSApp.windows.first(where: \.isVisible)
             ?? NSApp.windows.first
             ?? ASPresentationAnchor()
+        #elseif os(iOS)
+        // Retained from the initiating scene for the duration of authenticate().
+        return sessionWindow!
         #else
         return ASPresentationAnchor()
         #endif

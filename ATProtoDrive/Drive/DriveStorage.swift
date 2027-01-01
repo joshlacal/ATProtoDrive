@@ -180,6 +180,9 @@ public enum PrivateFileStorage {
             attributes: [.posixPermissions: directoryPermissions]
         )
         try fm.setAttributes([.posixPermissions: directoryPermissions], ofItemAtPath: directory.path)
+        #if os(iOS)
+        try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: directory.path)
+        #endif
         try excludeFromBackup(directory)
     }
 
@@ -198,10 +201,14 @@ public enum PrivateFileStorage {
             try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         }
         let stage = folder.appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).tmp", isDirectory: false)
+        var attributes: [FileAttributeKey: Any] = [.posixPermissions: filePermissions]
+        #if os(iOS)
+        attributes[.protectionKey] = FileProtectionType.complete
+        #endif
         guard fm.createFile(
             atPath: stage.path,
             contents: data,
-            attributes: [.posixPermissions: filePermissions]
+            attributes: attributes
         ) else {
             throw CocoaError(.fileWriteUnknown)
         }
