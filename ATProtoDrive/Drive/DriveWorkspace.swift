@@ -886,11 +886,11 @@ struct DriveWorkspace: View {
     }
 
     private func importRecoveryFileForUnlock() {
-        guard let result = LabyrinthRecoveryFileImporter.importRecoveryCode() else { return }
+        guard let result = LabyrinthRecoveryFileImporter.importRecoveryCard() else { return }
         switch result {
-        case .success(let parsed):
-            unlockCode = parsed
-            unlockValidationMessage = nil
+        case .success(let card):
+            unlockCode = card.code
+            unlockValidationMessage = card.mismatch(with: model.recoveryCardDestination)
             model.clearError(for: .workspace)
         case .failure(let error):
             unlockValidationMessage = error.message

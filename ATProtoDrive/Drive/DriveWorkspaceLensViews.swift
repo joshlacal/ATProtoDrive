@@ -1407,11 +1407,11 @@ private struct LabyrinthVaultInlineContent: View {
     }
 
     private func importCodeForVerification() {
-        guard let result = LabyrinthRecoveryFileImporter.importRecoveryCode() else { return }
+        guard let result = LabyrinthRecoveryFileImporter.importRecoveryCard() else { return }
         switch result {
-        case .success(let parsed):
-            verifyCode = parsed
-            verifyValidationMessage = nil
+        case .success(let card):
+            verifyCode = card.code
+            verifyValidationMessage = card.mismatch(with: model.recoveryCardDestination)
             verificationStatus = nil
         case .failure(let error):
             verifyValidationMessage = error.message

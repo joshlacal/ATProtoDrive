@@ -2348,11 +2348,11 @@ struct DriveArchiveSheet: View {
     }
 
     private func importRecoveryCardForArchive() {
-        guard let result = LabyrinthRecoveryFileImporter.importRecoveryCode() else { return }
+        guard let result = LabyrinthRecoveryFileImporter.importRecoveryCard() else { return }
         switch result {
-        case .success(let parsed):
-            recoveryInputCode = parsed
-            recoveryValidationMessage = nil
+        case .success(let card):
+            recoveryInputCode = card.code
+            recoveryValidationMessage = card.mismatch(with: .backup)
             problem = nil
             clearVerification()
         case .failure(let error):
