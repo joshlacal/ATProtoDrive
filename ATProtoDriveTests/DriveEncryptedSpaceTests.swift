@@ -547,6 +547,31 @@ struct DriveEncryptedSpaceTests {
         #expect(backend.recordedOperations.allSatisfy { $0.dataProtection })
     }
 
+    /// Uses the real Keychain with made-up items, because the fake one cannot show how macOS reads a query.
+    @Test(.enabled(if: DriveSharedContainer.keychainAccessGroup != nil, "Needs a build signed for the Keychain group"))
+    func theRealKeychainKeepsWhatWasSaved() throws {
+        let store = KeychainDriveVaultKeyStore(), marks = KeychainDriveV3MarkStore()
+        let space = "test://\(UUID().uuidString)"
+        defer {
+            try? store.removeRecoveryCode(for: space)
+            try? store.setVaultState(nil, for: space)
+            try? marks.setMark(nil, for: space)
+        }
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let mark = DriveV3Mark(sequence: 2, digest: Data([1, 2]))
+
+        try store.setRecoveryCode(code, for: space)
+        try store.setVaultState(.encrypted, for: space)
+        try marks.setMark(mark, for: space)
+
+        #expect(try KeychainDriveVaultKeyStore().recoveryCode(for: space) == code)
+        #expect(try KeychainDriveVaultKeyStore().vaultState(for: space) == .encrypted)
+        #expect(try KeychainDriveV3MarkStore().mark(for: space) == mark)
+
+        try store.removeRecoveryCode(for: space)
+        #expect(try store.recoveryCode(for: space) == nil)
+    }
+
     @Test func writingToDataProtectionRemovesStaleLegacyCopy() throws {
         let backend = MockDriveKeychainBackend()
         let accessGroup = "44U2ZPNQPK.blue.catbird.atprotodrive"
@@ -1844,6 +1869,12 @@ final class MockDriveKeychainBackend: DriveKeychainBackend, @unchecked Sendable 
         ))
     }
 
+    /// Like macOS, a query that does not say which Keychain it means reaches both.
+    private func targets(_ query: [String: Any]) -> (modern: Bool, legacy: Bool) {
+        guard let modern = query[kSecUseDataProtectionKeychain as String] as? Bool else { return (true, true) }
+        return (modern, !modern)
+    }
+
     private func key(from query: [String: Any]) -> Key? {
         guard let service = query[kSecAttrService as String] as? String,
               let account = query[kSecAttrAccount as String] as? String else { return nil }
@@ -1859,9 +1890,10 @@ final class MockDriveKeychainBackend: DriveKeychainBackend, @unchecked Sendable 
                 return (forced, nil)
             }
             guard let k = key(from: query) else { return (errSecParam, nil) }
-            let isDP = (query[kSecUseDataProtectionKeychain as String] as? Bool) == true
-            let dict = isDP ? dataProtectionItems : legacyItems
-            guard let data = dict[k] else { return (errSecItemNotFound, nil) }
+            let (modern, legacy) = targets(query)
+            guard let data = (modern ? dataProtectionItems[k] : nil) ?? (legacy ? legacyItems[k] : nil) else {
+                return (errSecItemNotFound, nil)
+            }
             return (errSecSuccess, data)
         }
     }
@@ -1911,19 +1943,17 @@ final class MockDriveKeychainBackend: DriveKeychainBackend, @unchecked Sendable 
             record(.delete, query: query)
             guard let service = query[kSecAttrService as String] as? String else { return errSecParam }
             let group = query[kSecAttrAccessGroup as String] as? String ?? ""
-            let isDP = (query[kSecUseDataProtectionKeychain as String] as? Bool) == true
+            let (modern, legacy) = targets(query)
 
             if let account = query[kSecAttrAccount as String] as? String {
                 let k = Key(service: service, account: account, accessGroup: group)
-                if isDP {
-                    return dataProtectionItems.removeValue(forKey: k) != nil ? errSecSuccess : errSecItemNotFound
-                } else {
-                    return legacyItems.removeValue(forKey: k) != nil ? errSecSuccess : errSecItemNotFound
-                }
+                let removedModern = modern && dataProtectionItems.removeValue(forKey: k) != nil
+                let removedLegacy = legacy && legacyItems.removeValue(forKey: k) != nil
+                return removedModern || removedLegacy ? errSecSuccess : errSecItemNotFound
             }
 
             // Bulk delete by service + accessGroup.
-            if isDP {
+            if modern {
                 let matching = dataProtectionItems.keys.filter { $0.service == service && $0.accessGroup == group }
                 guard !matching.isEmpty else { return errSecItemNotFound }
                 for k in matching { dataProtectionItems.removeValue(forKey: k) }
