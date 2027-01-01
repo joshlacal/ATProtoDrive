@@ -236,7 +236,6 @@ struct TeamDrivesAccountView: View {
     }
 
     private func makeTeamStorage(for drive: TeamDriveMetadata) -> TeamDriveStorage? {
-        let replica = library.replica(forTeamSpaceURI: drive.spaceURI)
         let personalDrive = library.openDrive(for: account) as? DriveV3Storage
         let memberKeyProvider = TeamDrivesModel.makeMemberKeyProvider(
             for: account,
@@ -245,7 +244,7 @@ struct TeamDrivesAccountView: View {
         return try? model.makeStorage(
             for: drive,
             account: account,
-            replica: replica,
+            library: library,
             memberKeyProvider: memberKeyProvider
         )
     }

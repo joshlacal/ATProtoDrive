@@ -1197,11 +1197,411 @@ struct TeamDriveTests {
             _ = try await carolStorage.load()
         }
     }
+
+    // MARK: - Storage Caching, Lazy Journal, Incremental State & Single-RPC Policy
+
+    @MainActor
+    @Test("DriveLibrary caches TeamDriveStorage per account, client identity, and Space URI and attaches isolated replicas")
+    func driveLibraryCachesTeamDriveStorageAndInvalidatesOnClientChange() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let library = DriveLibrary(root: dir.root)
+        let model = TeamDrivesModel()
+        let clientA = await ATProtoClient(baseURL: try #require(URL(string: "https://example.invalid")))
+        let resolverA = SpaceHostResolver(didResolver: ClientDIDResolver(client: clientA))
+        let accountA = AccountStore.Account(
+            id: Self.accountDID,
+            handle: "member.example",
+            client: clientA,
+            credentials: SpaceCredentialManager(client: clientA, resolver: resolverA),
+            authMode: .publicOAuth
+        )
+
+        let drive1 = TeamDriveMetadata(
+            spaceURI: Self.spaceURI,
+            groupDID: Self.groupDID,
+            groupHandle: "eng.groups.example",
+            groupDisplayName: "Engineering",
+            driveName: "Design Docs",
+            roleGrants: [SpaceGroupRoleGrant(role: "member", read: true, write: true)],
+            publicRead: false,
+            unlisted: true,
+            canWrite: true
+        )
+        let drive2URI = "at:space/\(Self.groupDID)/\(DriveV3GroupHost.teamDriveSpaceType)/brand-assets"
+        let drive2 = TeamDriveMetadata(
+            spaceURI: drive2URI,
+            groupDID: Self.groupDID,
+            groupHandle: "eng.groups.example",
+            groupDisplayName: "Engineering",
+            driveName: "Brand Assets",
+            roleGrants: [SpaceGroupRoleGrant(role: "member", read: true, write: true)],
+            publicRead: false,
+            unlisted: true,
+            canWrite: true
+        )
+
+        // Repeated makeStorage calls (e.g. SwiftUI body re-evaluations) return the exact same actor instance.
+        let first = try model.makeStorage(for: drive1, account: accountA, library: library)
+        let second = try model.makeStorage(for: drive1, account: accountA, library: library)
+        #expect(first === second)
+        #expect(library.openTeamDrive(for: Self.spaceURI, account: accountA) === first)
+
+        // Distinct Team Drive Space URIs get isolated storage actors and distinct replicas.
+        let otherDrive = try model.makeStorage(for: drive2, account: accountA, library: library)
+        #expect(otherDrive !== first)
+        #expect(library.replica(forTeamSpaceURI: Self.spaceURI).stateFile != library.replica(forTeamSpaceURI: drive2URI).stateFile)
+        #expect(library.replica(forTeamSpaceURI: Self.spaceURI).stateFile != library.replica(for: Self.accountDID).stateFile)
+
+        // Replacing the account's ATProtoClient invalidates the cached TeamDriveStorage.
+        let clientB = await ATProtoClient(baseURL: try #require(URL(string: "https://example.invalid")))
+        let resolverB = SpaceHostResolver(didResolver: ClientDIDResolver(client: clientB))
+        let reconnectedAccount = AccountStore.Account(
+            id: Self.accountDID,
+            handle: "member.example",
+            client: clientB,
+            credentials: SpaceCredentialManager(client: clientB, resolver: resolverB),
+            authMode: .publicOAuth
+        )
+        #expect(library.openTeamDrive(for: Self.spaceURI, account: reconnectedAccount) == nil)
+        let refreshed = try model.makeStorage(for: drive1, account: reconnectedAccount, library: library)
+        #expect(refreshed !== first)
+    }
+
+    @Test("DriveV3Journal defers disk loading off init until first actor access")
+    func driveV3JournalDefersDiskLoadingUntilFirstActorAccess() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let journalFile = dir.root.appendingPathComponent("lazy-journal.json")
+        let keys = DriveV3Keys.generate(space: Self.spaceURI)
+        let version = UUID()
+        let blob = Blob(ref: ATProtoLink(cid: CID.fromBlob(Data(repeating: 1, count: 64))), mimeType: "application/octet-stream", size: 64)
+        let rawKey = Data(repeating: 0x33, count: 32)
+
+        let writer = try DriveV3Journal(file: journalFile)
+        try await writer.add(
+            DriveV3Upload(version: version, firstBlock: 0, hashes: Data(repeating: 7, count: 32), key: rawKey, blob: blob),
+            keys: keys
+        )
+
+        // Constructing a new journal does not synchronously read disk in init.
+        let lazy = try DriveV3Journal(file: journalFile)
+        #expect(await lazy.isLoadedForTesting == false)
+
+        // First actor access loads the persisted sealed entry off the caller's thread.
+        let restored = await lazy.uploads(for: version, keys: keys)
+        #expect(await lazy.isLoadedForTesting == true)
+        #expect(restored.count == 1)
+        #expect(restored.first?.key == rawKey)
+    }
+
+    @MainActor
+    @Test("TeamDriveStorage wired to DriveLibrary replica persists DriveV3StateFile and resumes incrementally across reopens")
+    func teamDriveStoragePersistsStateFileAndResumesIncrementallyAcrossReopens() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let library = DriveLibrary(root: dir.root)
+        let replica = library.replica(forTeamSpaceURI: Self.spaceURI)
+        let space = try Self.makeSpaceRef()
+        let calls = TeamDriveTestCalls(policy: Self.makeGroupPolicy(publicRead: false))
+        await calls.setLatestCommitRev("3kq2w7hxyzs2a")
+        let vaultStore = InMemoryDriveVaultKeyStore()
+        let marks = InMemoryDriveV3MarkStore()
+        let registry = SpaceVaultLockRegistry(notificationCenter: NotificationCenter())
+
+        // Initial remote writer creates the vault and folder so firstOpen performs a full initial sync
+        // and persists both sequence and rev into replica.stateFile.
+        let creator = try TeamDriveStorage(
+            space: space,
+            groupDID: Self.groupDID,
+            calls: calls,
+            vaultStore: vaultStore,
+            marks: marks,
+            lockRegistry: registry
+        )
+        let recoveryCode = try DriveSpaceCipher.generateRecoveryCode()
+        var catalog = try await creator.initializeVault(recoveryCode: recoveryCode)
+        let before = catalog
+        _ = try catalog.createFolder(named: "Architecture", parent: nil)
+        _ = try await creator.save(catalog, replacing: before)
+
+        // First open wired to replica: syncs remote state and persists DriveV3StateFile with rev + sequence.
+        let firstOpen = try TeamDriveStorage(
+            space: space,
+            groupDID: Self.groupDID,
+            calls: calls,
+            vaultStore: vaultStore,
+            marks: marks,
+            replica: replica,
+            lockRegistry: registry
+        )
+        _ = try await firstOpen.load()
+
+        let persistedState = DriveV3StateFile(url: replica.stateFile, space: Self.spaceURI).read()
+        #expect(persistedState?.sequence == 2)
+        #expect(persistedState?.rev == "3kq2w7hxyzs2a")
+
+        // Second open (simulating app relaunch): unchanged head reuses persisted DriveV3StateFile with zero item list scans.
+        await calls.resetCounters()
+        let reopened = try TeamDriveStorage(
+            space: space,
+            groupDID: Self.groupDID,
+            calls: calls,
+            vaultStore: vaultStore,
+            marks: marks,
+            replica: replica,
+            lockRegistry: registry
+        )
+        let reopenedCatalog = try await reopened.load()
+        #expect(reopenedCatalog.items.values.contains { $0.name == "Architecture" })
+        #expect(await calls.itemListCallCount() == 0)
+
+        // When another member advances the remote head, a fresh reopen consults listRepoOps incrementally.
+        let remoteWriter = try TeamDriveStorage(
+            space: space,
+            groupDID: Self.groupDID,
+            calls: calls,
+            vaultStore: vaultStore,
+            marks: marks,
+            lockRegistry: registry
+        )
+        let current = try await remoteWriter.load()
+        var edited = current
+        _ = try edited.createFolder(named: "ReleaseNotes", parent: nil)
+        await calls.setLatestCommitRev("3kq2w7hxyzs2b")
+        _ = try await remoteWriter.save(edited, replacing: current)
+
+        await calls.resetCounters()
+        let incrementalReopen = try TeamDriveStorage(
+            space: space,
+            groupDID: Self.groupDID,
+            calls: calls,
+            vaultStore: vaultStore,
+            marks: marks,
+            replica: replica,
+            lockRegistry: registry
+        )
+        let synced = try await incrementalReopen.load()
+        #expect(synced.items.values.contains { $0.name == "ReleaseNotes" })
+        #expect(await calls.listRepoOpsCallCount() >= 1)
+    }
+
+    @MainActor
+    @Test("openCustomSpace, initializeVault, multi-block commit, and DriveReplica.exchange avoid duplicate getSpace RPCs within policy TTL")
+    func singlePolicyRPCPerOperationWithinTTL() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let suiteName = "TeamDriveTests.singleRPC.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let space = try Self.makeSpaceRef()
+
+        // 1. openCustomSpace issues exactly 1 getSpace RPC and still fails closed on invalid policy.
+        let customCalls = TeamDriveTestCalls(policy: Self.makeGroupPolicy(publicRead: false))
+        let model = TeamDrivesModel(userDefaults: defaults)
+        let opened = try await model.openCustomSpace(uri: Self.spaceURI, accountDID: Self.accountDID, calls: customCalls)
+        #expect(opened.inspectionStatus == .valid)
+        #expect(await customCalls.getSpaceCallCount() == 1)
+
+        let invalidCustomCalls = TeamDriveTestCalls(policy: Self.makeGroupPolicy(publicRead: true))
+        await #expect(throws: DriveError.wrongPolicy) {
+            _ = try await model.openCustomSpace(uri: Self.spaceURI, accountDID: Self.accountDID, calls: invalidCustomCalls)
+        }
+        #expect(await invalidCustomCalls.getSpaceCallCount() == 1)
+
+        // 2. initializeVault issues at most 1 getSpace RPC.
+        let vaultCalls = TeamDriveTestCalls(policy: Self.makeGroupPolicy(publicRead: false))
+        let replica = DriveReplica(root: dir.root.appendingPathComponent("Offline"), account: TeamDriveMetadata.replicaKey(for: Self.spaceURI))
+        let storage = try TeamDriveStorage(
+            space: space,
+            groupDID: Self.groupDID,
+            calls: vaultCalls,
+            vaultStore: InMemoryDriveVaultKeyStore(),
+            marks: InMemoryDriveV3MarkStore(),
+            replica: replica,
+            lockRegistry: SpaceVaultLockRegistry(notificationCenter: NotificationCenter()),
+            policyCacheTTL: .seconds(30)
+        )
+        let recoveryCode = try DriveSpaceCipher.generateRecoveryCode()
+        var catalog = try await storage.initializeVault(recoveryCode: recoveryCode)
+        #expect(await vaultCalls.getSpaceCallCount() == 1)
+
+        // 3. Multi-block commit after cache invalidation issues at most 1 getSpace RPC across prepare + commit batches.
+        await storage.invalidatePolicyCache()
+        await vaultCalls.resetCounters()
+        let before = catalog
+        let payload = Data(repeating: 0xAB, count: DriveFormat.blockSize * 2 + 512)
+        let source = DriveMemoryBlocks(payload)
+        let version = DriveVersion(size: Int64(payload.count), blocks: source.keys)
+        try catalog.insert(DriveItem(parent: nil, name: "MultiBlock.bin", kind: .file, versions: [version]))
+        catalog = try await storage.save(catalog, replacing: before, from: source)
+        #expect(catalog.items.values.contains { $0.name == "MultiBlock.bin" })
+        #expect(await vaultCalls.getSpaceCallCount() == 1)
+
+        // 4. DriveReplica.exchange issues at most 1 getSpace RPC within the policy TTL.
+        await storage.invalidatePolicyCache()
+        await vaultCalls.resetCounters()
+        let snapshot = try await replica.sync(
+            with: storage,
+            owner: replica.ownerKey,
+            enable: true,
+            downloadAllBlocks: false,
+            waitForLock: .seconds(5)
+        )
+        #expect(snapshot.catalog.items.values.contains { $0.name == "MultiBlock.bin" })
+        #expect(await vaultCalls.getSpaceCallCount() == 1)
+    }
+
+    @MainActor
+    @Test("TeamDrivesModel.load runs bounded parallel discovery off MainActor with deterministic sorting and fail-closed error handling")
+    func boundedParallelDiscoveryOffMainActorAndDeterministicSorting() async throws {
+        let suiteName = "TeamDriveTests.parallelDiscovery.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        actor ConcurrencyTracker {
+            private var activeGroups = 0
+            private var peakGroups = 0
+            private var groupCallbacksOnMainThread = 0
+
+            func beginGroup(isMainThread: Bool) {
+                activeGroups += 1
+                peakGroups = max(peakGroups, activeGroups)
+                if isMainThread { groupCallbacksOnMainThread += 1 }
+            }
+
+            func endGroup() {
+                activeGroups -= 1
+            }
+
+            func stats() -> (peakGroups: Int, onMainThread: Int) {
+                (peakGroups, groupCallbacksOnMainThread)
+            }
+        }
+
+        let tracker = ConcurrencyTracker()
+        let groupSpecs: [(did: String, name: String, skey: String, failInspect: Bool)] = [
+            ("did:plc:teamgroup000000000000006", "Zeta Ops", "zeta", false),
+            ("did:plc:teamgroup000000000000001", "Alpha Core", "alpha", false),
+            ("did:plc:teamgroup000000000000004", "Delta Infra", "delta", true),
+            ("did:plc:teamgroup000000000000002", "Beta Design", "beta", false),
+            ("did:plc:teamgroup000000000000005", "Epsilon QA", "epsilon", false),
+            ("did:plc:teamgroup000000000000003", "Gamma Product", "gamma", false),
+        ]
+
+        let baseGroups = groupSpecs.map { spec in
+            DiscoveredAtmosphereGroup(
+                did: spec.did,
+                handle: "\(spec.skey).groups.example",
+                displayName: spec.name,
+                description: nil,
+                roles: ["member"],
+                spaceURIs: ["at:space/\(spec.did)/\(DriveV3GroupHost.teamDriveSpaceType)/\(spec.skey)"]
+            )
+        }
+
+        let failingSpaceURI = "at:space/did:plc:teamgroup000000000000005/\(DriveV3GroupHost.teamDriveSpaceType)/epsilon"
+        let publicSpaceURI = "at:space/did:plc:teamgroup000000000000003/\(DriveV3GroupHost.teamDriveSpaceType)/gamma"
+        let calls = TeamDriveTestCalls(policy: Self.makeGroupPolicy(publicRead: false))
+        await calls.setGetSpaceDelay(.milliseconds(35))
+        await calls.setPolicy(Self.makeGroupPolicy(publicRead: true), forSpaceURI: publicSpaceURI)
+        await calls.setError(URLError(.timedOut), forSpaceURI: failingSpaceURI)
+
+        let model = TeamDrivesModel(userDefaults: defaults)
+        await model.load(
+            accountID: Self.accountDID,
+            accountHandle: "member.example",
+            calls: calls,
+            knownSpaces: [],
+            maxConcurrency: 3,
+            listGroups: { baseGroups },
+            inspectGroup: { group in
+                await tracker.beginGroup(isMainThread: currentThreadIsMain())
+                do {
+                    try await Task.sleep(for: .milliseconds(35))
+                    if group.did == "did:plc:teamgroup000000000000004" {
+                        throw URLError(.networkConnectionLost)
+                    }
+                    await tracker.endGroup()
+                    return group
+                } catch {
+                    await tracker.endGroup()
+                    throw error
+                }
+            }
+        )
+
+        let groupStats = await tracker.stats()
+        #expect(groupStats.peakGroups > 1)
+        #expect(groupStats.peakGroups <= 3)
+        #expect(groupStats.onMainThread == 0)
+
+        let spaceStats = await calls.concurrencyStats()
+        #expect(spaceStats.peakGetSpace > 1)
+        #expect(spaceStats.peakGetSpace <= 3)
+        #expect(spaceStats.getSpaceOnMainThread == 0)
+
+        // Deterministic alphabetical sorting for both groups and drives.
+        #expect(model.groups.map(\.displayName) == [
+            "Alpha Core",
+            "Beta Design",
+            "Delta Infra",
+            "Epsilon QA",
+            "Gamma Product",
+            "Zeta Ops",
+        ])
+        #expect(model.drives.map(\.driveName) == [
+            "Team Drive · alpha",
+            "Team Drive · beta",
+            "Team Drive · delta",
+            "Team Drive · epsilon",
+            "Team Drive · gamma",
+            "Team Drive · zeta",
+        ])
+
+        // Individual Space errors fail closed without breaking other discovered drives.
+        let alphaDrive = try #require(model.drives.first { $0.driveName == "Team Drive · alpha" })
+        #expect(alphaDrive.inspectionStatus == .valid)
+        #expect(alphaDrive.canWrite == true)
+
+        let gammaDrive = try #require(model.drive(for: publicSpaceURI))
+        if case .policyInvalid = gammaDrive.inspectionStatus {
+            #expect(gammaDrive.canWrite == false)
+        } else {
+            Issue.record("Expected .policyInvalid for publicRead space, got \(gammaDrive.inspectionStatus)")
+        }
+
+        let epsilonDrive = try #require(model.drive(for: failingSpaceURI))
+        if case .fetchFailed = epsilonDrive.inspectionStatus {
+            #expect(epsilonDrive.canWrite == false)
+        } else {
+            Issue.record("Expected .fetchFailed for timedOut space, got \(epsilonDrive.inspectionStatus)")
+        }
+    }
+}
+
+private func currentThreadIsMain() -> Bool {
+    Thread.isMainThread
 }
 
 private actor TeamDriveTestCalls: DriveV3Calls {
     private let policy: ComAtprotoSpaceGetSpace.OutputPolicyUnion
+    private var policyBySpaceURI: [String: ComAtprotoSpaceGetSpace.OutputPolicyUnion] = [:]
+    private var errorBySpaceURI: [String: any Error] = [:]
     private var getSpaceError: (any Error)?
+    private var getSpaceDelay: Duration?
+    private var getSpaceCalls = 0
+    private var activeGetSpace = 0
+    private var peakGetSpace = 0
+    private var getSpaceOnMainThread = 0
+    private var itemListCalls = 0
+    private var listRepoOpsCalls = 0
+    private var latestCommitRev: String?
     private var records: [String: (collection: NSID, rkey: RecordKey, value: ATProtocolUnknown)] = [:]
     private var blobs: [String: Data] = [:]
     private var revCounter = 0
@@ -1218,6 +1618,35 @@ private actor TeamDriveTestCalls: DriveV3Calls {
         self.getSpaceError = error
     }
 
+    func setPolicy(_ policy: ComAtprotoSpaceGetSpace.OutputPolicyUnion, forSpaceURI spaceURI: String) {
+        self.policyBySpaceURI[spaceURI] = policy
+    }
+
+    func setError(_ error: (any Error)?, forSpaceURI spaceURI: String) {
+        self.errorBySpaceURI[spaceURI] = error
+    }
+
+    func setGetSpaceDelay(_ delay: Duration?) {
+        self.getSpaceDelay = delay
+    }
+
+    func setLatestCommitRev(_ rev: String?) {
+        self.latestCommitRev = rev
+    }
+
+    func resetCounters() {
+        getSpaceCalls = 0
+        itemListCalls = 0
+        listRepoOpsCalls = 0
+    }
+
+    func getSpaceCallCount() -> Int { getSpaceCalls }
+    func itemListCallCount() -> Int { itemListCalls }
+    func listRepoOpsCallCount() -> Int { listRepoOpsCalls }
+    func concurrencyStats() -> (peakGetSpace: Int, getSpaceOnMainThread: Int) {
+        (peakGetSpace, getSpaceOnMainThread)
+    }
+
     func serializedPayloadString() throws -> String {
         let encodedRecords = try JSONEncoder().encode(Array(records.values.map(\.value)))
         var combined = Data(encodedRecords)
@@ -1228,13 +1657,28 @@ private actor TeamDriveTestCalls: DriveV3Calls {
     }
 
     func getSpace(_ input: ComAtprotoSpaceGetSpace.Parameters) async throws -> ComAtprotoSpaceGetSpace.Output {
+        getSpaceCalls += 1
+        activeGetSpace += 1
+        peakGetSpace = max(peakGetSpace, activeGetSpace)
+        if currentThreadIsMain() { getSpaceOnMainThread += 1 }
+        defer { activeGetSpace -= 1 }
+        if let getSpaceDelay {
+            try await Task.sleep(for: getSpaceDelay)
+        }
+        let uri = input.space.uriString()
+        if let specificError = errorBySpaceURI[uri] {
+            throw specificError
+        }
         if let getSpaceError {
             throw getSpaceError
         }
-        return ComAtprotoSpaceGetSpace.Output(space: input.space, policy: policy)
+        return ComAtprotoSpaceGetSpace.Output(space: input.space, policy: policyBySpaceURI[uri] ?? policy)
     }
 
     func listRecords(_ input: ComAtprotoSpaceListRecords.Parameters) async throws -> ComAtprotoSpaceListRecords.Output {
+        if input.collection?.description == DriveV3Kind.item.collection {
+            itemListCalls += 1
+        }
         let prefix = input.collection.map { "\(input.repo.didString())|\($0.description)|" } ?? "\(input.repo.didString())|"
         let matching = try records
             .filter { $0.key.hasPrefix(prefix) }
@@ -1268,11 +1712,23 @@ private actor TeamDriveTestCalls: DriveV3Calls {
     }
 
     func listRepoOps(_ input: ComAtprotoSpaceListRepoOps.Parameters) async throws -> ComAtprotoSpaceListRepoOps.Output {
-        throw ATProtoXRPCError(error: "RepoNotFound", statusCode: 404)
+        listRepoOpsCalls += 1
+        throw ATProtoXRPCError(error: "InvalidCursor", statusCode: 400)
     }
 
     func getLatestCommit(_ input: ComAtprotoSpaceGetLatestCommit.Parameters) async throws -> ComAtprotoSpaceGetLatestCommit.Output {
-        throw ATProtoXRPCError(error: "RepoNotFound", statusCode: 404)
+        guard let latestCommitRev else {
+            throw ATProtoXRPCError(error: "RepoNotFound", statusCode: 404)
+        }
+        return ComAtprotoSpaceGetLatestCommit.Output(
+            commit: ComAtprotoSpaceDefs.Commit(
+                ver: 1,
+                repo: input.repo,
+                space: input.space,
+                rev: try TID(tidString: latestCommitRev),
+                data: Bytes(data: Data([1]))
+            )
+        )
     }
 
     func applyWrites(_ input: ComAtprotoSpaceApplyWrites.Input) async throws {
