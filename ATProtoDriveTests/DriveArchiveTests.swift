@@ -1274,44 +1274,44 @@ struct DriveArchiveTests {
         try await renderPNG(inlineWorkspace, size: CGSize(width: 1050, height: 760), dark: false, filename: "drive-archive-inline-workspace-light.png")
     }
 
-    @MainActor
-    func testBrowserSessionInlineArchiveSessionLifecycle() {
+    @Test @MainActor
+    func browserSessionInlineArchiveSessionLifecycle() {
         let session = BrowserSession(selectedSource: .global(.backups))
-        XCTAssertNil(session.activeArchiveSession)
-        XCTAssertFalse(session.supportsInspector)
+        #expect(session.activeArchiveSession == nil)
+        #expect(!session.supportsInspector)
 
         let archiveSession = ActiveArchiveSession(
             source: nil,
             originLabel: "Backups"
         )
         session.openArchiveSession(archiveSession)
-        XCTAssertEqual(session.activeArchiveSession?.id, archiveSession.id)
-        XCTAssertTrue(session.supportsInspector)
-        XCTAssertEqual(session.selectedSource, .global(.backups))
+        #expect(session.activeArchiveSession?.id == archiveSession.id)
+        #expect(session.supportsInspector)
+        #expect(session.selectedSource == .global(.backups))
 
         // Navigation guard blocks leaving while an archive operation is in progress.
         let guardOwner = UUID()
         var allowLeave = false
         session.navigationGuard = BrowserSession.NavigationGuard(ownerID: guardOwner) { _ in allowLeave }
         session.selectSource(.global(.localDrive))
-        XCTAssertEqual(session.activeArchiveSession?.id, archiveSession.id)
-        XCTAssertEqual(session.selectedSource, .global(.backups))
+        #expect(session.activeArchiveSession?.id == archiveSession.id)
+        #expect(session.selectedSource == .global(.backups))
 
         // Re-clicking the active sidebar item while unlocked exits the inline archive canvas.
         allowLeave = true
         session.selectSource(.global(.backups))
-        XCTAssertNil(session.activeArchiveSession)
+        #expect(session.activeArchiveSession == nil)
 
         // Opening again and navigating to another source clears activeArchiveSession.
         session.openArchiveSession(archiveSession)
         session.selectSource(.global(.localDrive))
-        XCTAssertNil(session.activeArchiveSession)
-        XCTAssertEqual(session.selectedSource, .global(.localDrive))
+        #expect(session.activeArchiveSession == nil)
+        #expect(session.selectedSource == .global(.localDrive))
         session.navigationGuard = nil
     }
 
-    @MainActor
-    func testArchiveTreeLocalMatchesAndStatusFilter() throws {
+    @Test @MainActor
+    func archiveTreeLocalMatchesAndStatusFilter() throws {
         let now = Date()
         let earlier = now.addingTimeInterval(-3600)
 
@@ -1374,35 +1374,35 @@ struct DriveArchiveTests {
         ))
 
         let tree = DriveArchiveTree.build(archive: archive, local: local)
-        XCTAssertEqual(tree.conflictCount, 1)
-        XCTAssertEqual(tree.localMatch(for: conflictID)?.id, localConflictID)
-        XCTAssertEqual(tree.localMatch(for: identicalID)?.id, localIdenticalID)
-        XCTAssertNil(tree.localMatch(for: newID))
-        XCTAssertEqual(tree.firstConflictOrFileID(), conflictID)
+        #expect(tree.conflictCount == 1)
+        #expect(tree.localMatch(for: conflictID)?.id == localConflictID)
+        #expect(tree.localMatch(for: identicalID)?.id == localIdenticalID)
+        #expect(tree.localMatch(for: newID) == nil)
+        #expect(tree.firstConflictOrFileID() == conflictID)
 
         let explorer = DriveArchiveExplorerState()
         explorer.load(tree: tree, initialExpanded: tree.expandableFolderIDs)
-        XCTAssertEqual(explorer.statusFilter, .all)
-        XCTAssertFalse(explorer.conflictsOnly)
-        XCTAssertEqual(explorer.filesRows.count, 4)
+        #expect(explorer.statusFilter == .all)
+        #expect(!explorer.conflictsOnly)
+        #expect(explorer.filesRows.count == 4)
 
         explorer.statusFilter = .conflicts
-        XCTAssertTrue(explorer.conflictsOnly)
-        XCTAssertEqual(explorer.filesRows.map(\.id), [folderID, conflictID])
+        #expect(explorer.conflictsOnly)
+        #expect(explorer.filesRows.map(\.id) == [folderID, conflictID])
 
         explorer.statusFilter = .new
-        XCTAssertFalse(explorer.conflictsOnly)
-        XCTAssertEqual(explorer.filesRows.map(\.id), [folderID, newID])
+        #expect(!explorer.conflictsOnly)
+        #expect(explorer.filesRows.map(\.id) == [folderID, newID])
 
         explorer.conflictsOnly = true
-        XCTAssertEqual(explorer.statusFilter, .conflicts)
+        #expect(explorer.statusFilter == .conflicts)
         explorer.resetFilters()
-        XCTAssertEqual(explorer.statusFilter, .all)
-        XCTAssertEqual(explorer.filesRows.count, 4)
+        #expect(explorer.statusFilter == .all)
+        #expect(explorer.filesRows.count == 4)
     }
 
-    @MainActor
-    func testArchiveExplorerConflictResolutionRestorePlan() throws {
+    @Test @MainActor
+    func archiveExplorerConflictResolutionRestorePlan() throws {
         let now = Date()
         let earlier = now.addingTimeInterval(-3600)
 
@@ -1450,31 +1450,31 @@ struct DriveArchiveTests {
         explorer.load(tree: tree, initialExpanded: tree.expandableFolderIDs)
 
         // Default resolution is Restore Copy (full archive, no local replacements).
-        XCTAssertEqual(explorer.resolution(for: conflictID), .restoreCopy)
+        #expect(explorer.resolution(for: conflictID) == .restoreCopy)
         let defaultPlan = explorer.resolvedRestorePlan()
-        XCTAssertNil(defaultPlan.selection)
-        XCTAssertTrue(defaultPlan.localIDsToReplace.isEmpty)
-        XCTAssertFalse(defaultPlan.isEmptySelection)
+        #expect(defaultPlan.selection == nil)
+        #expect(defaultPlan.localIDsToReplace.isEmpty)
+        #expect(!defaultPlan.isEmptySelection)
 
         // Replace targets the local item ID for Trashing before restore.
         explorer.setResolution(.replace, for: conflictID)
         let replacePlan = explorer.resolvedRestorePlan()
-        XCTAssertNil(replacePlan.selection)
-        XCTAssertEqual(replacePlan.localIDsToReplace, [localConflictID])
-        XCTAssertFalse(replacePlan.isEmptySelection)
+        #expect(replacePlan.selection == nil)
+        #expect(replacePlan.localIDsToReplace == [localConflictID])
+        #expect(!replacePlan.isEmptySelection)
 
         // Keep Local excludes the conflicting file AND its ancestor folder so recoverySelection
         // only restores the surviving sibling without pulling the excluded file back in.
         explorer.setResolution(.keepLocal, for: conflictID)
         let keepLocalPlan = explorer.resolvedRestorePlan()
-        XCTAssertEqual(keepLocalPlan.selection, [siblingID])
-        XCTAssertTrue(keepLocalPlan.localIDsToReplace.isEmpty)
-        XCTAssertFalse(keepLocalPlan.isEmptySelection)
+        #expect(keepLocalPlan.selection == [siblingID])
+        #expect(keepLocalPlan.localIDsToReplace.isEmpty)
+        #expect(!keepLocalPlan.isEmptySelection)
 
         // When only the conflicting file is selected and marked Keep Local, plan is empty.
         explorer.toggleSelection(of: conflictID)
         let emptyPlan = explorer.resolvedRestorePlan()
-        XCTAssertTrue(emptyPlan.isEmptySelection)
+        #expect(emptyPlan.isEmptySelection)
     }
 
     @Test func restoreToAnyDriveStorageCommitsFilesVersionsAndTrashWithoutPublishingDamagedArchives() async throws {

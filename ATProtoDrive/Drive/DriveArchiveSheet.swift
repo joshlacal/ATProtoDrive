@@ -1137,7 +1137,7 @@ struct DriveArchiveSheet: View {
     var isSelection = false
     var attachment: DriveArchive.Attachment?
     var initialURL: URL?
-    var onRestoredFiles: ((BrowserSource) -> Void)?
+    var onRestoredFiles: (@MainActor (BrowserSource) -> Void)?
 
     #if DEBUG
     private let previewSummary: DriveArchive.Summary?
@@ -1157,7 +1157,7 @@ struct DriveArchiveSheet: View {
         isSelection: Bool = false,
         attachment: DriveArchive.Attachment? = nil,
         initialURL: URL? = nil,
-        onRestoredFiles: ((BrowserSource) -> Void)? = nil
+        onRestoredFiles: (@MainActor (BrowserSource) -> Void)? = nil
     ) {
         self.source = source
         self.library = library
