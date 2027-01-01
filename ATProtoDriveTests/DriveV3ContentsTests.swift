@@ -595,8 +595,8 @@ struct DriveV3ContentsTests {
         try handle.close()
 
         let reloaded = try DriveV3Journal(file: journalFile)
-        #expect(await reloaded.compactionCountForTesting == 1)
         #expect(await reloaded.recent(keys: keys).count == 4)
+        #expect(await reloaded.compactionCountForTesting == 1)
 
         await host.setUploadsLeft(.max)
         await host.clearRequests()
@@ -640,8 +640,8 @@ struct DriveV3ContentsTests {
         try encoded.write(to: legacyFile)
 
         let journal = try DriveV3Journal(file: legacyFile)
-        #expect(await journal.compactionCountForTesting == 1)
         let loaded = await journal.uploads(for: version, keys: keys)
+        #expect(await journal.compactionCountForTesting == 1)
         #expect(loaded.count == 1)
         #expect(loaded.first?.key == partKey)
 

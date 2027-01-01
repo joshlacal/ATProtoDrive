@@ -10,10 +10,16 @@ public struct SidebarView: View {
     @Environment(AccountStore.self) private var accountStore
     @Binding public var selectedSpace: SpaceItem?
     @Binding public var showingAddAccount: Bool
+    public var onRequestCreateSpace: ((AccountStore.Account) -> Void)?
 
-    public init(selectedSpace: Binding<SpaceItem?>, showingAddAccount: Binding<Bool>) {
+    public init(
+        selectedSpace: Binding<SpaceItem?>,
+        showingAddAccount: Binding<Bool>,
+        onRequestCreateSpace: ((AccountStore.Account) -> Void)? = nil
+    ) {
         self._selectedSpace = selectedSpace
         self._showingAddAccount = showingAddAccount
+        self.onRequestCreateSpace = onRequestCreateSpace
     }
 
     public var body: some View {
@@ -34,7 +40,8 @@ public struct SidebarView: View {
                 ForEach(accountStore.accounts) { account in
                     AccountSpacesSection(
                         account: account,
-                        selectedSpace: $selectedSpace
+                        selectedSpace: $selectedSpace,
+                        onRequestCreateSpace: onRequestCreateSpace
                     )
                 }
             }
@@ -49,6 +56,7 @@ struct AccountSpacesSection: View {
     @Environment(AccountStore.self) private var accountStore
     let account: AccountStore.Account
     @Binding var selectedSpace: SpaceItem?
+    var onRequestCreateSpace: ((AccountStore.Account) -> Void)?
     private var model: SpaceListModel {
         accountStore.spaceModel(for: account.id)
     }
@@ -57,6 +65,27 @@ struct AccountSpacesSection: View {
 
     var body: some View {
         Section {
+            if showingCreateSpace {
+                InlineCreateSpaceBand(
+                    account: account,
+                    compact: true,
+                    onCancel: {
+                        showingCreateSpace = false
+                    },
+                    onCreated: { createdRef in
+                        showingCreateSpace = false
+                        Task {
+                            await model.load(account: account)
+                            if let createdItem = model.spaces.first(where: { $0.ref.uriString() == createdRef.uriString() }) {
+                                selectedSpace = createdItem
+                            } else {
+                                selectedSpace = SpaceItem(ref: createdRef, accountDID: account.id)
+                            }
+                        }
+                    }
+                )
+            }
+
             if model.isLoading && model.spaces.isEmpty {
                 HStack(spacing: 8) {
                     ProgressView()
@@ -108,9 +137,13 @@ struct AccountSpacesSection: View {
                 Spacer()
                 Menu {
                     Button {
-                        showingCreateSpace = true
+                        if let onRequestCreateSpace {
+                            onRequestCreateSpace(account)
+                        } else {
+                            showingCreateSpace = true
+                        }
                     } label: {
-                        Label("New Space…", systemImage: "plus")
+                        Label("New Space", systemImage: "plus")
                     }
                 } label: {
                     Image(systemName: "plus")
@@ -126,9 +159,13 @@ struct AccountSpacesSection: View {
             }
             .contextMenu {
                 Button {
-                    showingCreateSpace = true
+                    if let onRequestCreateSpace {
+                        onRequestCreateSpace(account)
+                    } else {
+                        showingCreateSpace = true
+                    }
                 } label: {
-                    Label("New Space…", systemImage: "plus")
+                    Label("New Space", systemImage: "plus")
                 }
                 Divider()
                 Button(role: .destructive) {
@@ -145,18 +182,6 @@ struct AccountSpacesSection: View {
         }
         .refreshable {
             await model.load(account: account)
-        }
-        .sheet(isPresented: $showingCreateSpace) {
-            CreateSpaceSheet(account: account) { createdRef in
-                Task {
-                    await model.load(account: account)
-                    if let createdItem = model.spaces.first(where: { $0.ref.uriString() == createdRef.uriString() }) {
-                        selectedSpace = createdItem
-                    } else {
-                        selectedSpace = SpaceItem(ref: createdRef, accountDID: account.id)
-                    }
-                }
-            }
         }
     }
 }

@@ -240,7 +240,7 @@ extension DriveV3Store {
                  .invalidLocation, .readOnly, .wrongPolicy, .unsupportedServer,
                  .notConfigured, .rolledBack, .accountChanged, .groupAuthorityRequired,
                  .expansionLimitExceeded, .unsupportedFile, .duplicateName, .missing,
-                 .previewTooLarge:
+                 .previewTooLarge, .previewFormatNotAllowed:
                 return true
             case .conflict, .disconnected, .offline, .storageFull, .vaultLocked,
                  .syncInProgress, .pendingChanges, .offlineConflict, .cannotWrite,
@@ -249,7 +249,7 @@ extension DriveV3Store {
                  .insufficientDiskSpace, .uploadPermissionMissing, .paused,
                  .sharingIdentityRequired, .recipientSharingNotEnabled,
                  .sharingKeyChanged, .tooManyEditors, .folderKeyOmitted,
-                 .memberRemovalIncomplete:
+                 .memberRemovalIncomplete, .quarantineFailed:
                 return false
             }
         }

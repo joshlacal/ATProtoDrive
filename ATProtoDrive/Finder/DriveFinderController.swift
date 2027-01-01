@@ -17,6 +17,19 @@ struct DriveEvictionResult: Equatable, Sendable {
     let evictedItemCount: Int
     let reclaimedBytes: Int64
     let skippedPendingCount: Int
+    let skippedPinnedCount: Int
+
+    init(
+        evictedItemCount: Int,
+        reclaimedBytes: Int64,
+        skippedPendingCount: Int,
+        skippedPinnedCount: Int = 0
+    ) {
+        self.evictedItemCount = evictedItemCount
+        self.reclaimedBytes = reclaimedBytes
+        self.skippedPendingCount = skippedPendingCount
+        self.skippedPinnedCount = skippedPinnedCount
+    }
 }
 
 /// High-level Menu Bar badge state reflecting both sync health and macOS approval gates.
@@ -98,6 +111,14 @@ final class DriveFinderController {
         var activateFinderSelecting: @Sendable ([URL]) -> Void
         var openLoginItemsSettings: @Sendable () -> Void
 
+        /// File Provider URLs are security-scoped. The sandbox refuses to hand them to Finder
+        /// until the app starts accessing them.
+        private static func withSecurityScope<Result>(_ urls: [URL], _ body: () -> Result) -> Result {
+            let scoped = urls.filter { $0.isFileURL && $0.startAccessingSecurityScopedResource() }
+            defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
+            return body()
+        }
+
         static let live = EnvironmentBridge(
             listDomains: {
                 let domains = try await NSFileProviderManager.domains()
@@ -175,10 +196,10 @@ final class DriveFinderController {
                 NSWorkspace.shared.urlForApplication(toOpen: url) != nil
             },
             openURL: { url in
-                NSWorkspace.shared.open(url)
+                withSecurityScope([url]) { NSWorkspace.shared.open(url) }
             },
             activateFinderSelecting: { urls in
-                NSWorkspace.shared.activateFileViewerSelecting(urls)
+                withSecurityScope(urls) { NSWorkspace.shared.activateFileViewerSelecting(urls) }
             },
             openLoginItemsSettings: {
                 SMAppService.openSystemSettingsLoginItems()
@@ -960,9 +981,7 @@ final class DriveFinderController {
             if enabled {
                 let replica = library.replica(forTeamSpaceURI: drive.spaceURI)
                 if try await replica.snapshot() == nil {
-                    let ref = try SpaceRef(uriString: drive.spaceURI)
-                    let calls = DriveV3ClientCalls(client: account.client, did: account.id)
-                    let remote = try TeamDriveStorage(space: ref, groupDID: drive.groupDID, calls: calls, replica: replica)
+                    let remote = try library.teamDrive(for: drive, account: account)
                     try await DriveCrossProcessLock.withLock(at: DriveCrossProcessLock.remoteLockURL(forTeamSpaceURI: drive.spaceURI)) {
                         _ = try await replica.sync(
                             with: remote,
@@ -1280,7 +1299,9 @@ final class DriveFinderController {
                 lastError = "This drive is not currently mounted in Finder."
                 return
             }
-            _ = bridge.openURL(url)
+            if !bridge.openURL(url) {
+                lastError = "Could not open this drive in Finder."
+            }
         } catch {
             lastError = "Could not open Finder folder: \(error.localizedDescription)"
         }
@@ -1324,6 +1345,14 @@ final class DriveFinderController {
         return await evictDownloadedCopies(domainID: id, replica: replica)
     }
 
+    /// Evicts specific materialized items from Finder when the domain is user-enabled.
+    func evictItemsInFinder(domainID: String, itemIDs: Set<UUID>) async {
+        guard !isDisabled, !itemIDs.isEmpty, userEnabledDomainIDs.contains(domainID) else { return }
+        for itemID in itemIDs {
+            try? await bridge.evictItem(domainID, itemID)
+        }
+    }
+
     private func evictDownloadedCopies(domainID: String, replica: DriveReplica) async -> DriveEvictionResult {
         busyDomainIDs.insert(domainID)
         lastError = nil
@@ -1332,17 +1361,24 @@ final class DriveFinderController {
         guard let readState = try? await replica.readState(),
               (try? await replica.copiesCurrentDrive()) == false
         else {
-            return DriveEvictionResult(evictedItemCount: 0, reclaimedBytes: 0, skippedPendingCount: 0)
+            return DriveEvictionResult(evictedItemCount: 0, reclaimedBytes: 0, skippedPendingCount: 0, skippedPinnedCount: 0)
         }
         let catalog = readState.snapshot.catalog
         let pendingIDs = readState.pendingItemIDs
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: configStore.root)
+        let pinnedIDs = (try? await stateStore.prunePinned(against: catalog)) ?? []
         var evictedCount = 0
         var reclaimedBytes: Int64 = 0
         var skippedPending = 0
+        var skippedPinned = 0
 
         for item in catalog.items.values where !item.isFolder && !catalog.isTrashed(item) {
             if pendingIDs.contains(item.id) {
                 skippedPending += 1
+                continue
+            }
+            if DriveDomainStateStore.isPinned(item: item, pinnedIDs: pinnedIDs, in: catalog) {
+                skippedPinned += 1
                 continue
             }
             var itemEvicted = false
@@ -1370,7 +1406,8 @@ final class DriveFinderController {
         return DriveEvictionResult(
             evictedItemCount: evictedCount,
             reclaimedBytes: reclaimedBytes,
-            skippedPendingCount: skippedPending
+            skippedPendingCount: skippedPending,
+            skippedPinnedCount: skippedPinned
         )
     }
 
@@ -1520,9 +1557,7 @@ final class DriveFinderController {
             if let teamSyncOperation {
                 changed = try await teamSyncOperation(teamDrive, account, id, replica)
             } else {
-                let ref = try SpaceRef(uriString: teamDrive.spaceURI)
-                let calls = DriveV3ClientCalls(client: account.client, did: account.id)
-                let remote = try TeamDriveStorage(space: ref, groupDID: teamDrive.groupDID, calls: calls, replica: replica)
+                let remote = try library.teamDrive(for: teamDrive, account: account)
                 let stateStore = DriveDomainStateStore(domainID: id, root: configStore.root)
                 let domain = DriveDomainDescriptor.makeTeamDomain(
                     spaceURI: teamDrive.spaceURI,

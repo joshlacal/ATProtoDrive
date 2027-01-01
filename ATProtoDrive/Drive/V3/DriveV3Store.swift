@@ -342,13 +342,17 @@ actor DriveV3Store: SpaceVaultLockParticipant {
         }
     }
 
+    func invalidatePolicyCache() {
+        policyVerified = nil
+        inFlightPolicy?.task.cancel()
+        inFlightPolicy = nil
+    }
+
     func invalidatePolicyCacheIfNeeded(for error: any Error) {
         if let driveError = error as? DriveError {
             switch driveError {
             case .wrongPolicy, .uploadPermissionMissing, .readOnly, .notConfigured, .groupAuthorityRequired, .vaultLocked:
-                policyVerified = nil
-                inFlightPolicy?.task.cancel()
-                inFlightPolicy = nil
+                invalidatePolicyCache()
             default:
                 break
             }
@@ -358,9 +362,7 @@ actor DriveV3Store: SpaceVaultLockParticipant {
             if serverError.statusCode == 401
                 || serverError.statusCode == 403
                 || ["SpaceNotFound", "ScopeMissingError", "Unauthorized", "Forbidden"].contains(serverError.name) {
-                policyVerified = nil
-                inFlightPolicy?.task.cancel()
-                inFlightPolicy = nil
+                invalidatePolicyCache()
             }
         }
     }

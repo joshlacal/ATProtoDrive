@@ -61,7 +61,8 @@ actor DriveV3Journal {
     private let file: URL
     private let ttl: TimeInterval
     private let now: @Sendable () -> Date
-    private var entries: [Entry]
+    private var entries: [Entry] = []
+    private var isLoaded = false
     private var cachedKeyFingerprint: Data?
     private var filePrepared = false
     private var needsCompaction = false
@@ -70,6 +71,7 @@ actor DriveV3Journal {
     private(set) var appendCountForTesting = 0
     private(set) var compactionCountForTesting = 0
     private(set) var openJournalCountForTesting = 0
+    var isLoadedForTesting: Bool { isLoaded }
     var cachedUnwrappedCountForTesting: Int {
         entries.reduce(0) { count, entry in
             if case .opened = entry.cachedKey { return count + 1 }
@@ -86,16 +88,20 @@ actor DriveV3Journal {
         self.file = file
         self.ttl = ttl
         self.now = now
+    }
+
+    private func ensureLoaded(at current: Date) {
+        guard !isLoaded else { return }
+        isLoaded = true
         var loaded: [Entry]
         var repaired = false
-        do {
-            let data = try Data(contentsOf: file)
+        if let data = try? Data(contentsOf: file) {
             // A damaged or legacy plaintext journal only costs uploading again.
             (loaded, repaired) = Self.parse(data)
-        } catch CocoaError.fileReadNoSuchFile {
+        } else {
             loaded = []
         }
-        let pruned = Self.prune(&loaded, ttl: ttl, now: now())
+        let pruned = Self.prune(&loaded, ttl: ttl, now: current)
         self.entries = loaded
         if pruned || repaired {
             do {
@@ -118,7 +124,9 @@ actor DriveV3Journal {
     }
 
     func uploads(for version: UUID, keys: DriveV3Keys) -> [DriveV3Upload] {
-        if Self.prune(&entries, ttl: ttl, now: now()) {
+        let current = now()
+        ensureLoaded(at: current)
+        if Self.prune(&entries, ttl: ttl, now: current) {
             try? compactNow()
         }
         ensureCacheKey(keys)
@@ -143,6 +151,7 @@ actor DriveV3Journal {
     /// For any version, because importing the same file again gives it new IDs.
     func recent(now: Date? = nil, keys: DriveV3Keys) -> [DriveV3Upload] {
         let current = now ?? self.now()
+        ensureLoaded(at: current)
         if Self.prune(&entries, ttl: ttl, now: current) {
             try? compactNow()
         }
@@ -167,7 +176,9 @@ actor DriveV3Journal {
     }
 
     func add(_ upload: DriveV3Upload, keys: DriveV3Keys) throws {
-        let pruned = Self.prune(&entries, ttl: ttl, now: now())
+        let current = now()
+        ensureLoaded(at: current)
+        let pruned = Self.prune(&entries, ttl: ttl, now: current)
         ensureCacheKey(keys)
         let sealedKey = try keys.sealJournal(upload.key, version: upload.version)
         let sealed = SealedUpload(
@@ -192,7 +203,9 @@ actor DriveV3Journal {
     }
 
     func finish(_ version: UUID) throws {
-        let pruned = Self.prune(&entries, ttl: ttl, now: now())
+        let current = now()
+        ensureLoaded(at: current)
+        let pruned = Self.prune(&entries, ttl: ttl, now: current)
         let hadVersion = entries.contains { $0.sealed.version == version }
         guard pruned || hadVersion else { return }
         entries.removeAll { $0.sealed.version == version }
@@ -201,7 +214,9 @@ actor DriveV3Journal {
 
     /// Removes journal entries whose unwrapped part key is in `partKeys`, and forgets expired entries.
     func finish(keys partKeys: Set<Data>, v3Keys: DriveV3Keys) throws {
-        let pruned = Self.prune(&entries, ttl: ttl, now: now())
+        let current = now()
+        ensureLoaded(at: current)
+        let pruned = Self.prune(&entries, ttl: ttl, now: current)
         let beforeCount = entries.count
         if !partKeys.isEmpty {
             ensureCacheKey(v3Keys)
