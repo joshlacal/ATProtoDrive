@@ -29,6 +29,11 @@ debug = 0
 [profile.dev.package."*"]
 opt-level = 3
 
+# Without debug info Cargo strips proc-macro dylibs, and the macOS 27 loader
+# rejects some of the stripped files ("mis-aligned LINKEDIT string pool").
+[profile.dev.build-override]
+debug = "line-tables-only"
+
 [profile.release]
 strip = "debuginfo"
 
