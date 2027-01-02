@@ -284,18 +284,18 @@ public enum DriveFiles {
     }
 
     public static func text(_ text: String, named name: String, parent: UUID?, catalog: DriveCatalog,
-                            storage: any DriveStorage, replacing id: UUID? = nil) async throws -> DriveChange {
+                            storage: any DriveStorage, replacing id: UUID? = nil, date: Date = Date()) async throws -> DriveChange {
         let bytes = Data(text.utf8)
         guard bytes.count <= 4 * 1024 * 1024 else { throw DriveError.tooLarge }
         _ = try catalog.folder(parent)
         var result = catalog
         let source = DriveMemoryBlocks(bytes)
-        let version = DriveVersion(size: Int64(bytes.count), blocks: source.keys)
+        let version = DriveVersion(date: date, size: Int64(bytes.count), blocks: source.keys)
         if let id {
             try result.addVersion(version, to: id)
             return DriveChange(try await storage.save(result, replacing: catalog, from: source), [id])
         }
-        let item = DriveItem(parent: parent, name: try catalog.uniqueName(name, in: parent), kind: .file, versions: [version])
+        let item = DriveItem(parent: parent, name: try catalog.uniqueName(name, in: parent), kind: .file, date: date, versions: [version])
         try result.insert(item)
         return DriveChange(try await storage.save(result, replacing: catalog, from: source), [item.id])
     }

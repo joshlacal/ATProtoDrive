@@ -110,10 +110,12 @@ public final class SpaceListModel {
     public private(set) var error: String?
     public private(set) var isLoading: Bool = false
     private var loadGeneration: Int = 0
+    private let userDefaults: UserDefaults
 
-    public init(spaces: [SpaceItem] = [], error: String? = nil) {
+    public init(spaces: [SpaceItem] = [], error: String? = nil, userDefaults: UserDefaults = .standard) {
         self.spaces = spaces
         self.error = error
+        self.userDefaults = userDefaults
     }
     // MARK: - Custom Space Persistence Helpers
 
@@ -209,7 +211,7 @@ public final class SpaceListModel {
             }
         }
 
-        let customURIs = Self.loadCustomSpaceURIs(for: accountDID)
+        let customURIs = Self.loadCustomSpaceURIs(for: accountDID, userDefaults: userDefaults)
         let persistedItems = customURIs.compactMap { uri -> SpaceItem? in
             guard let ref = try? SpaceRef(uriString: uri) else { return nil }
             return SpaceItem(ref: ref, accountDID: accountDID)
@@ -274,10 +276,10 @@ public final class SpaceListModel {
         }
 
         // Persist the newly created space URI so it appears even before creating a repo in it
-        var customURIs = Self.loadCustomSpaceURIs(for: account.id)
+        var customURIs = Self.loadCustomSpaceURIs(for: account.id, userDefaults: userDefaults)
         if !customURIs.contains(output.space.uriString()) {
             customURIs.append(output.space.uriString())
-            Self.saveCustomSpaceURIs(customURIs, for: account.id)
+            Self.saveCustomSpaceURIs(customURIs, for: account.id, userDefaults: userDefaults)
         }
 
         let listTransport = listSpacesTransport ?? { cursor in
@@ -307,10 +309,10 @@ public final class SpaceListModel {
         guard (200...299).contains(responseCode) else {
             throw ATProtoXRPCError(error: "DeleteSpaceFailed", message: "Failed with HTTP \(responseCode)", statusCode: responseCode)
         }
-        var customURIs = Self.loadCustomSpaceURIs(for: account.id)
+        var customURIs = Self.loadCustomSpaceURIs(for: account.id, userDefaults: userDefaults)
         if customURIs.contains(space.ref.uriString()) {
             customURIs.removeAll { $0 == space.ref.uriString() }
-            Self.saveCustomSpaceURIs(customURIs, for: account.id)
+            Self.saveCustomSpaceURIs(customURIs, for: account.id, userDefaults: userDefaults)
         }
 
 
@@ -323,14 +325,15 @@ public final class SpaceListModel {
         await load(accountDID: account.id, fetchPage: listTransport)
     }
 
-    public func isCustomSpace(_ space: SpaceItem, accountDID: String, userDefaults: UserDefaults = .standard) -> Bool {
-        Self.loadCustomSpaceURIs(for: accountDID, userDefaults: userDefaults).contains(space.ref.uriString())
+    public func isCustomSpace(_ space: SpaceItem, accountDID: String, userDefaults: UserDefaults? = nil) -> Bool {
+        Self.loadCustomSpaceURIs(for: accountDID, userDefaults: userDefaults ?? self.userDefaults).contains(space.ref.uriString())
     }
 
-    public func removeCustomSpace(_ space: SpaceItem, accountDID: String, userDefaults: UserDefaults = .standard) {
-        var customURIs = Self.loadCustomSpaceURIs(for: accountDID, userDefaults: userDefaults)
+    public func removeCustomSpace(_ space: SpaceItem, accountDID: String, userDefaults: UserDefaults? = nil) {
+        let defaults = userDefaults ?? self.userDefaults
+        var customURIs = Self.loadCustomSpaceURIs(for: accountDID, userDefaults: defaults)
         customURIs.removeAll { $0 == space.ref.uriString() }
-        Self.saveCustomSpaceURIs(customURIs, for: accountDID, userDefaults: userDefaults)
+        Self.saveCustomSpaceURIs(customURIs, for: accountDID, userDefaults: defaults)
         spaces.removeAll { $0.id == space.id }
     }
 
@@ -393,10 +396,10 @@ public final class SpaceListModel {
         }
 
         // Step 3: Persist URI across launches for this account
-        var customURIs = Self.loadCustomSpaceURIs(for: accountDID)
+        var customURIs = Self.loadCustomSpaceURIs(for: accountDID, userDefaults: userDefaults)
         if !customURIs.contains(spaceRef.uriString()) {
             customURIs.append(spaceRef.uriString())
-            Self.saveCustomSpaceURIs(customURIs, for: accountDID)
+            Self.saveCustomSpaceURIs(customURIs, for: accountDID, userDefaults: userDefaults)
         }
 
         // Step 4: Reload space list or update state

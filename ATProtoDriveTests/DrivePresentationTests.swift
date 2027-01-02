@@ -110,7 +110,8 @@
             } else {
                 try XCTUnwrap(cell.cancelButtonCell).performClick(field)
             }
-            try await Task.sleep(for: .milliseconds(700))
+            let cleared = await waitUntil(timeout: .seconds(5)) { field.stringValue.isEmpty }
+            XCTAssertTrue(cleared, "Search field did not clear within timeout")
 
             XCTAssertEqual(field.stringValue, "")
         }
@@ -354,11 +355,13 @@
             let old = deleting.versions(olderThan: 90)
             for deletion in [DriveDeletion.trash(Set((0..<12).map { _ in UUID() }), holding: []), .versions(days: 90, old)] {
                 deleting.deletion = deletion
-                try await Task.sleep(for: .milliseconds(600))
+                let sheetPresented = await waitUntil(timeout: .seconds(5)) { window.attachedSheet != nil }
+                XCTAssertTrue(sheetPresented, "Deletion sheet did not attach for \(deletion.title)")
                 XCTAssertNotNil(window.attachedSheet)
                 try await capture(cloudStorage, name: deletion.title)
                 deleting.deletion = nil
-                try await Task.sleep(for: .milliseconds(600))
+                let sheetDismissed = await waitUntil(timeout: .seconds(5)) { window.attachedSheet == nil }
+                XCTAssertTrue(sheetDismissed, "Deletion sheet did not dismiss for \(deletion.title)")
             }
 
             let offline = newLibrary.replica(for: account.id)
@@ -380,11 +383,16 @@
             for (name, library) in [("Repair", newLibrary), ("Repair without a copy", DriveLibrary(root: folder.root.appending(path: "None")))] {
                 let model = DriveBrowser(storage: newDrive, library: library, account: account, queue: queue)
                 await model.load()
-                while model.busy != nil { try await Task.sleep(for: .milliseconds(20)) }
+                let settled = await waitUntil(timeout: .seconds(10)) { model.busy == nil }
+                XCTAssertTrue(settled, "DriveBrowser remained busy for \(name): \(String(describing: model.busy))")
                 XCTAssertTrue(model.rolledBack)
                 let repair = NSHostingView(rootView: DriveRepairView(model: model, isSheet: model.loaded))
                 window.contentView = repair
-                try await Task.sleep(for: .milliseconds(400))
+                let repairLaidOut = await waitUntil(timeout: .seconds(5)) {
+                    repair.layoutSubtreeIfNeeded()
+                    return repair.fittingSize.width > 0 && repair.fittingSize.height > 0
+                }
+                XCTAssertTrue(repairLaidOut, "Repair view did not produce a non-zero fitting size for \(name)")
                 window.setContentSize(repair.fittingSize)
                 try await capture(repair, name: name)
             }
@@ -483,10 +491,6 @@
             window.contentView = view
             window.center()
             window.orderBack(nil)
-            try await Task.sleep(for: .milliseconds(300))
-            draft.requestFind()
-            draft.query = "field"
-
             @MainActor func first<T: NSView>(_ type: T.Type, in root: NSView, matching: (T) -> Bool) -> T? {
                 if let field = root as? T, matching(field) { return field }
                 for child in root.subviews {
@@ -494,6 +498,13 @@
                 }
                 return nil
             }
+            let editorReady = await waitUntil(timeout: .seconds(5)) {
+                view.layoutSubtreeIfNeeded()
+                return first(NSTextView.self, in: view) { !$0.isFieldEditor && $0.isEditable } != nil
+            }
+            XCTAssertTrue(editorReady, "Document editor NSTextView did not mount within timeout")
+            draft.requestFind()
+            draft.query = "field"
             let deadline = ContinuousClock.now + .seconds(4)
             while draft.matchCount == nil && ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(25))
@@ -553,7 +564,8 @@
             window.contentView = view
             window.center()
             window.orderBack(nil)
-            try await Task.sleep(for: .milliseconds(450))
+            let loaded = await waitUntil(timeout: .seconds(5)) { model.loaded }
+            XCTAssertTrue(loaded, "DriveBrowser did not finish loading within timeout")
             XCTAssertTrue(model.loaded)
             // A drive-wide search started in Design includes files in other folders.
             let field = try XCTUnwrap(catalog.items.values.first { $0.name == "Field recordings" })
@@ -592,17 +604,20 @@
             var nested = path
             nested.driveFolder = sketches.id
             session.navigate(to: nested)
-            try await Task.sleep(for: .milliseconds(180))
+            let navigatedToSketches = await waitUntil(timeout: .seconds(5)) { model.query.folder == sketches.id }
+            XCTAssertTrue(navigatedToSketches, "DriveBrowser folder did not navigate to Sketches within timeout")
             XCTAssertEqual(model.query.folder, sketches.id)
             session.requestEnclosingFolder()
             try await capture(view, name: "Enclosing folder list")
             XCTAssertEqual(model.query.folder, design.id)
             XCTAssertEqual(model.selection, [sketches.id])
             session.goBack()
-            try await Task.sleep(for: .milliseconds(180))
+            let wentBack = await waitUntil(timeout: .seconds(5)) { model.query.folder == sketches.id }
+            XCTAssertTrue(wentBack, "DriveBrowser folder did not restore Sketches on goBack")
             XCTAssertEqual(model.query.folder, sketches.id)
             session.goForward()
-            try await Task.sleep(for: .milliseconds(180))
+            let wentForward = await waitUntil(timeout: .seconds(5)) { model.query.folder == design.id && model.selection == [sketches.id] }
+            XCTAssertTrue(wentForward, "DriveBrowser selection did not restore Sketches on goForward")
             XCTAssertEqual(model.selection, [sketches.id])
             preferences.set(true, forKey: "ATProtoDrive.showGrid")
             session.requestEnclosingFolder()
@@ -611,7 +626,8 @@
             XCTAssertEqual(model.selection, [design.id])
             let count = session.history.count
             session.requestEnclosingFolder()
-            try await Task.sleep(for: .milliseconds(180))
+            await Task.yield()
+            RunLoop.main.run(until: Date())
             XCTAssertEqual(session.history.count, count)
             preferences.set(false, forKey: "ATProtoDrive.showGrid")
             model.query.search = "Site outline"
@@ -832,34 +848,53 @@
             }
             try press(36, "\r")
             try press(125, "\u{F701}")
-            try await Task.sleep(for: .milliseconds(150))
+            await Task.yield()
+            RunLoop.main.run(until: Date())
             try press(7, "x")
             try await capture(view, name: "No matching folders")
             XCTAssertEqual(editor.string, "x")
             try press(36, "\r")
-            try await Task.sleep(for: .milliseconds(150))
+            let noMatchSettled = await waitUntil(timeout: .seconds(5)) { model.busy == nil }
+            XCTAssertTrue(noMatchSettled, "Move dialog remained busy after pressing Return with no matches")
             XCTAssertEqual(model.catalog.items[file.id]?.parent, file.parent)
             try press(51, "\u{7F}")
             try press(1, "s")
             try press(40, "k")
-            try await Task.sleep(for: .milliseconds(150))
+            let typedSK = await waitUntil(timeout: .seconds(5)) { editor.string == "sk" }
+            XCTAssertTrue(typedSK, "Search field did not reflect typed 'sk' query")
             try press(125, "\u{F701}")
             try await capture(view, name: "Move to Sketches")
             XCTAssertEqual(editor.string, "sk")
             try press(36, "\r")
-            try await Task.sleep(for: .milliseconds(450))
+            let moved = await waitUntil(timeout: .seconds(5)) {
+                guard model.busy == nil else { return false }
+                let saved = try? await library.disk.load()
+                return saved?.items[file.id]?.parent == target.id
+            }
+            XCTAssertTrue(moved, "Keyboard move did not persist file under Sketches within timeout")
             let saved = try await library.disk.load()
             XCTAssertEqual(saved.items[file.id]?.parent, target.id)
         }
 
         @MainActor
         private func capture(_ view: NSView, name: String) async throws {
-            // Allow the SwiftUI task to load its catalog and AppKit to lay out table rows.
-            try await Task.sleep(for: .milliseconds(450))
             let host = try XCTUnwrap(view.window)
+            var matchedWindow: SCWindow?
+            let ready = await waitUntil(timeout: .seconds(5), pollInterval: .milliseconds(25)) {
+                view.layoutSubtreeIfNeeded()
+                host.displayIfNeeded()
+                guard let content = try? await SCShareableContent.currentProcess,
+                      let window = content.windows.first(where: { $0.windowID == CGWindowID(host.windowNumber) }),
+                      window.frame.width > 0, window.frame.height > 0
+                else {
+                    return false
+                }
+                matchedWindow = window
+                return true
+            }
+            XCTAssertTrue(ready, "Fixture window for \(name) did not become shareable within timeout")
             // Capture just the fixture's own window, including native materials and controls.
-            let content = try await SCShareableContent.currentProcess
-            let window = try XCTUnwrap(content.windows.first { $0.windowID == CGWindowID(host.windowNumber) })
+            let window = try XCTUnwrap(matchedWindow)
             let filter = SCContentFilter(desktopIndependentWindow: window)
             let configuration = SCStreamConfiguration()
             configuration.width = Int(filter.contentRect.width * CGFloat(filter.pointPixelScale))

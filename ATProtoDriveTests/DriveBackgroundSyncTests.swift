@@ -210,6 +210,7 @@ struct DriveBackgroundSyncTests {
             configStore: configStore,
             offlineRoot: offlineRoot,
             locksRoot: locksRoot,
+            initialLowPowerMode: false,
             storageFactory: { _ in server },
             signalDomain: { domain in
                 let rawID = domain.identifier.rawValue
@@ -265,7 +266,7 @@ struct DriveBackgroundSyncTests {
         ))
         return DriveBackgroundSyncRunner(
             configStore: configStore, offlineRoot: dir.root.appending(path: "Offline"),
-            locksRoot: dir.root.appending(path: "Locks"), storageFactory: storage, signalDomain: { _ in }
+            locksRoot: dir.root.appending(path: "Locks"), initialLowPowerMode: false, storageFactory: storage, signalDomain: { _ in }
         )
     }
 
@@ -514,9 +515,10 @@ struct DriveBackgroundSyncTests {
     }
 
     @Test func sharedContainerTestingAndFixtureEnvironmentDetection() {
-        #expect(DriveSharedContainer.isTestingEnvironment(environment: [:]) == false)
-        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: [:]) == false)
+        #expect(ATProtoDriveApp.isHostedTestLaunch(environment: [:]) == false)
+        #expect(DriveSharedContainer.isFixtureEnvironment(environment: [:]) == false)
 
+        let explicitTestHostEnv = ["ATPROTODRIVE_TEST_HOST": "1"]
         let xcTestConfigEnv = ["XCTestConfigurationFilePath": "/tmp/fake.xctestconfiguration"]
         let xcTestSessionEnv = ["XCTestSessionIdentifier": "session-123"]
         let publicBrowserFixtureEnv = ["ATPROTODRIVE_FIXTURE_MODE": "public-browser"]
@@ -524,29 +526,24 @@ struct DriveBackgroundSyncTests {
         let unknownFixtureEnv = ["ATPROTODRIVE_FIXTURE_MODE": "unknown"]
 
         #if DEBUG
-        #expect(DriveSharedContainer.isTestingEnvironment(environment: xcTestConfigEnv) == true)
-        #expect(DriveSharedContainer.isTestingEnvironment(environment: xcTestSessionEnv) == true)
-        #expect(DriveSharedContainer.isTestingEnvironment(environment: publicBrowserFixtureEnv) == false)
-        #expect(DriveSharedContainer.isTestingEnvironment(environment: driveFixtureEnv) == false)
+        #expect(ATProtoDriveApp.isHostedTestLaunch(environment: explicitTestHostEnv) == true)
+        #expect(ATProtoDriveApp.isHostedTestLaunch(environment: xcTestConfigEnv) == true)
+        #expect(ATProtoDriveApp.isHostedTestLaunch(environment: xcTestSessionEnv) == true)
+        #expect(ATProtoDriveApp.isHostedTestLaunch(environment: publicBrowserFixtureEnv) == false)
+        #expect(ATProtoDriveApp.isHostedTestLaunch(environment: driveFixtureEnv) == false)
 
-        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: xcTestConfigEnv) == true)
-        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: xcTestSessionEnv) == true)
-        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: publicBrowserFixtureEnv) == true)
-        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: driveFixtureEnv) == true)
-        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: unknownFixtureEnv) == false)
-
-        #expect(DriveSharedContainer.isTestingEnvironment() == true)
-        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment() == true)
+        #expect(DriveSharedContainer.isFixtureEnvironment(environment: xcTestConfigEnv) == false)
+        #expect(DriveSharedContainer.isFixtureEnvironment(environment: xcTestSessionEnv) == false)
+        #expect(DriveSharedContainer.isFixtureEnvironment(environment: publicBrowserFixtureEnv) == true)
+        #expect(DriveSharedContainer.isFixtureEnvironment(environment: driveFixtureEnv) == true)
+        #expect(DriveSharedContainer.isFixtureEnvironment(environment: unknownFixtureEnv) == false)
         #else
-        #expect(DriveSharedContainer.isTestingEnvironment(environment: xcTestConfigEnv) == false)
-        #expect(DriveSharedContainer.isTestingEnvironment(environment: xcTestSessionEnv) == false)
-        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: xcTestConfigEnv) == false)
-        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: xcTestSessionEnv) == false)
-        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: publicBrowserFixtureEnv) == false)
-        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: driveFixtureEnv) == false)
-        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: unknownFixtureEnv) == false)
-        #expect(DriveSharedContainer.isTestingEnvironment() == false)
-        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment() == false)
+        #expect(ATProtoDriveApp.isHostedTestLaunch(environment: explicitTestHostEnv) == false)
+        #expect(ATProtoDriveApp.isHostedTestLaunch(environment: xcTestConfigEnv) == false)
+        #expect(ATProtoDriveApp.isHostedTestLaunch(environment: xcTestSessionEnv) == false)
+        #expect(DriveSharedContainer.isFixtureEnvironment(environment: publicBrowserFixtureEnv) == false)
+        #expect(DriveSharedContainer.isFixtureEnvironment(environment: driveFixtureEnv) == false)
+        #expect(DriveSharedContainer.isFixtureEnvironment(environment: unknownFixtureEnv) == false)
         #endif
     }
 
@@ -898,7 +895,10 @@ struct DriveBackgroundSyncTests {
             )
         }
         cancelProgress.cancellationHandler = { fetchTask.cancel() }
-        try await Task.sleep(for: .milliseconds(40))
+        let fetchStarted = await waitUntil(timeout: .seconds(5)) {
+            await slowRemote.totalGets > 0
+        }
+        #expect(fetchStarted)
         cancelProgress.cancel()
         await #expect(throws: CancellationError.self) {
             _ = try await fetchTask.value
@@ -961,10 +961,14 @@ struct DriveBackgroundSyncTests {
         )
         try await engine.ensureInitialized()
 
-        actor ThumbRecorder {
-            var results: [NSFileProviderItemIdentifier: Data] = [:]
+        final class ThumbRecorder: @unchecked Sendable {
+            private let results = OSAllocatedUnfairLock(initialState: [NSFileProviderItemIdentifier: Data]())
             func record(_ id: NSFileProviderItemIdentifier, _ data: Data?) {
-                if let data { results[id] = data }
+                guard let data else { return }
+                results.withLock { $0[id] = data }
+            }
+            func count() -> Int {
+                results.withLock { $0.count }
             }
         }
         let thumbRecorder = ThumbRecorder()
@@ -978,15 +982,14 @@ struct DriveBackgroundSyncTests {
             requestedSize: CGSize(width: 128, height: 128),
             maxConcurrency: 3
         ) { id, data, _ in
-            Task { await thumbRecorder.record(id, data) }
+            thumbRecorder.record(id, data)
         }
 
         let fileResult = try await fetchedFile
         await thumbsDone
-        try await Task.sleep(for: .milliseconds(50))
 
         #expect(try Data(contentsOf: fileResult.url) == filePayload)
-        #expect(await thumbRecorder.results.count == 6)
+        #expect(thumbRecorder.count() == 6)
         #expect(await remote.maxConcurrentGets >= 2)
         #expect(await remote.lockWasHeldDuringGet == false)
     }
@@ -1176,7 +1179,11 @@ struct DriveBackgroundSyncTests {
         // Unblock remote and await the coalesced background sync
         await gate.open()
         await engine.waitForBackgroundSync()
-        try await Task.sleep(for: .milliseconds(30))
+        let syncFlushed = await waitUntil(timeout: .seconds(5)) {
+            let pendingEmpty = (try? await replica.pendingItemIDs().isEmpty) == true
+            return pendingEmpty && await notifyTracker.workingSetSignals >= 1
+        }
+        #expect(syncFlushed)
 
         // Coalescing avoided running 6 separate syncs; remote now has the pushed edits
         let extraLoads = await remote.totalLoads - loadsAfterInit
@@ -1464,6 +1471,7 @@ struct DriveBackgroundSyncTests {
             configStore: configStore,
             offlineRoot: offlineRoot,
             locksRoot: locksRoot,
+            initialLowPowerMode: false,
             storageFactory: { did in
                 switch did {
                 case slowDID:
@@ -1526,6 +1534,7 @@ struct DriveBackgroundSyncTests {
             configStore: configStore,
             offlineRoot: offlineRoot,
             locksRoot: locksRoot,
+            initialLowPowerMode: false,
             storageFactory: { did in
                 did == accountA ? serverA : serverB
             },
@@ -1650,6 +1659,7 @@ struct DriveBackgroundSyncTests {
             configStore: configStore,
             offlineRoot: offlineRoot,
             locksRoot: locksRoot,
+            initialLowPowerMode: false,
             storageFactory: { _ in server },
             signalDomain: { _ in }
         )
@@ -1672,22 +1682,6 @@ struct DriveBackgroundSyncTests {
         func snapshot() -> [DriveSignalEntry] {
             entries.withLock { $0 }
         }
-    }
-
-    private func waitUntil(
-        timeout: Duration = .seconds(5),
-        pollInterval: Duration = .milliseconds(10),
-        condition: () async -> Bool
-    ) async -> Bool {
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: timeout)
-        while clock.now < deadline {
-            if await condition() {
-                return true
-            }
-            try? await Task.sleep(for: pollInterval)
-        }
-        return await condition()
     }
 
     private actor RecordedInvalidations {
@@ -1776,7 +1770,7 @@ struct DriveBackgroundSyncTests {
             )
             token.pollNow()
         }
-        try await Task.sleep(for: .milliseconds(80))
+        await token.flush()
         #expect(received.snapshot().isEmpty)
 
         // Recording a genuine increment triggers the handler exactly once
@@ -1790,8 +1784,8 @@ struct DriveBackgroundSyncTests {
         }
         #expect(delivered)
 
-        // Brief post-delivery settle check confirming no duplicate delivery fires
-        try await Task.sleep(for: .milliseconds(50))
+        // Drain observer queue confirming no duplicate delivery fires
+        await token.flush()
         let entries = received.snapshot()
         #expect(entries.count == 1)
         #expect(entries.first?.generation == 2)
@@ -1836,8 +1830,9 @@ struct DriveBackgroundSyncTests {
         }
         #expect(delivered)
 
-        // Brief post-delivery settle check confirming no extra or cross-domain signals arrive
-        try await Task.sleep(for: .milliseconds(50))
+        // Drain observer queues confirming no extra or cross-domain signals arrive
+        await tokenA.flush()
+        await tokenB.flush()
         let entriesA = receivedA.snapshot()
         let entriesB = receivedB.snapshot()
         #expect(entriesA.count == 2)
@@ -1887,7 +1882,7 @@ struct DriveBackgroundSyncTests {
         }
         #expect(delivered)
 
-        try await Task.sleep(for: .milliseconds(50))
+        await token.flush()
         let entries = received.snapshot()
         #expect(entries.count == 1)
         #expect(entries.first?.generation == 1)
@@ -1913,8 +1908,11 @@ struct DriveBackgroundSyncTests {
         }
         #expect(delivered)
 
-        // Brief post-delivery settle check confirming no duplicate second batch fires
-        try await Task.sleep(for: .milliseconds(150))
+        // Wait until coalescer returns to idle, confirming no duplicate second batch is pending or running
+        let settledIdle = await waitUntil(timeout: .seconds(5)) {
+            await coalescer.isIdle
+        }
+        #expect(settledIdle)
         let batches = await recorded.snapshot()
         #expect(batches.count == 1)
         #expect(batches.first == [.domain(domainA), .domain(domainB)])
@@ -1960,6 +1958,7 @@ struct DriveBackgroundSyncTests {
             signalLedger: DriveSignalLedger(root: stateRoot, useDarwinWakeup: false),
             offlineRoot: dir.root.appendingPathComponent("Offline"),
             locksRoot: dir.root.appendingPathComponent("Locks"),
+            initialLowPowerMode: false,
             storageFactory: { _ in throw DriveError.offline },
             signalDomain: { _ in },
             invalidateAuthCache: { did in
@@ -3408,6 +3407,7 @@ struct DriveBackgroundSyncTests {
 
         @MainActor
         func renderSnapshot<V: View>(_ view: V, width: CGFloat) -> (size: NSSize, png: Data?) {
+            ensureAppKitInitialized()
             let host = NSHostingView(rootView: view)
             host.appearance = NSAppearance(named: .darkAqua)
             let fitting = host.fittingSize
@@ -3765,6 +3765,7 @@ struct DriveBackgroundSyncTests {
             configStore: configStore,
             offlineRoot: offlineRoot,
             locksRoot: locksRoot,
+            initialLowPowerMode: false,
             storageFactory: { _ in throw DriveSyncAuthError.authenticationRequired },
             teamStorageFactory: { _ in throw DriveSyncAuthError.authenticationRequired },
             signalDomain: { _ in }

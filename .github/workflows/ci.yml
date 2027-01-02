@@ -184,7 +184,7 @@ jobs:
             -skipMacroValidation \
             -derivedDataPath .build/DerivedData
 
-      - name: Build ATProtoDrive, test bundle, and atd-recover
+      - name: Build ATProtoDrive, test bundles, and atd-recover
         working-directory: ATProtoDrive
         run: |
           set -euo pipefail
@@ -192,6 +192,7 @@ jobs:
           xcodebuild build-for-testing \
             -project ATProtoDrive.xcodeproj \
             -scheme ATProtoDrive \
+            -testPlan ATProtoDrive \
             -destination 'platform=macOS' \
             -skipMacroValidation \
             -derivedDataPath .build/DerivedData \
@@ -214,21 +215,43 @@ jobs:
             ATProtoDrive/.build/DerivedData/ModuleCache.noindex
           key: ${{ steps.swiftpm-cache.outputs.cache-primary-key }}
 
-      - name: Run offline ATProtoDriveTests
+      - name: Run headless ATProtoDriveUnitTests (parallel, randomized)
         working-directory: ATProtoDrive
         run: |
           set -euo pipefail
-          rm -rf .build/TestResults.xcresult
-          # Keep independent fixtures from starving each other's deadline-bound
-          # work. Tests still exercise concurrent readers, writers and cancellation.
+          rm -rf .build/UnitTestResults.xcresult
           xcodebuild test-without-building \
-            -parallel-testing-enabled NO \
             -project ATProtoDrive.xcodeproj \
             -scheme ATProtoDrive \
+            -testPlan ATProtoDrive \
+            -only-test-configuration UnitHeadless \
+            -only-testing:ATProtoDriveUnitTests \
             -destination 'platform=macOS' \
             -skipMacroValidation \
             -derivedDataPath .build/DerivedData \
-            -resultBundlePath .build/TestResults.xcresult \
+            -resultBundlePath .build/UnitTestResults.xcresult \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 120 \
+            -maximum-test-execution-time-allowance 300 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Run hosted GUI presentation tests (ATProtoDriveTests)
+        working-directory: ATProtoDrive
+        run: |
+          set -euo pipefail
+          rm -rf .build/PresentationTestResults.xcresult
+          xcodebuild test-without-building \
+            -project ATProtoDrive.xcodeproj \
+            -scheme ATProtoDrive \
+            -testPlan ATProtoDrive \
+            -only-test-configuration HostedPresentation \
+            -only-testing:ATProtoDriveTests \
+            -destination 'platform=macOS' \
+            -skipMacroValidation \
+            -derivedDataPath .build/DerivedData \
+            -resultBundlePath .build/PresentationTestResults.xcresult \
             -test-timeouts-enabled YES \
             -default-test-execution-time-allowance 120 \
             -maximum-test-execution-time-allowance 300 \
@@ -259,7 +282,7 @@ jobs:
           set -euo pipefail
           rm -rf .build/recovery-attachments
           xcrun xcresulttool export attachments \
-            --path .build/TestResults.xcresult \
+            --path .build/UnitTestResults.xcresult \
             --output-path .build/recovery-attachments
           python3 script/test_recovery.py \
             DriveLabyrinth/target/release/atd-recover \
@@ -270,27 +293,31 @@ jobs:
         working-directory: ATProtoDrive
         run: |
           set -euo pipefail
-          if [[ ! -e .build/TestResults.xcresult ]]; then
-            exit 0
-          fi
-          summary_json="$(mktemp)"
-          trap 'rm -f "$summary_json"' EXIT
-          if xcrun xcresulttool get test-results summary --path .build/TestResults.xcresult > "$summary_json"; then
-            python3 .github/scripts/summarize-xcresult.py "$summary_json" | tee -a "$GITHUB_STEP_SUMMARY"
-          else
-            {
-              echo "### macOS Test Results Summary"
-              echo ""
-              echo 'Unable to extract summary from `.build/TestResults.xcresult` via `xcrun xcresulttool`.'
-            } | tee -a "$GITHUB_STEP_SUMMARY"
-          fi
+          for bundle in .build/UnitTestResults.xcresult .build/PresentationTestResults.xcresult; do
+            if [[ ! -e "$bundle" ]]; then
+              continue
+            fi
+            summary_json="$(mktemp)"
+            if xcrun xcresulttool get test-results summary --path "$bundle" > "$summary_json"; then
+              python3 .github/scripts/summarize-xcresult.py "$summary_json" | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              {
+                echo "### macOS Test Results Summary ($bundle)"
+                echo ""
+                echo "Unable to extract summary from \`$bundle\` via \`xcrun xcresulttool\`."
+              } | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+            rm -f "$summary_json"
+          done
 
       - name: Upload XCTest result bundle on failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-test-results-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ATProtoDrive/.build/TestResults.xcresult
+          path: |
+            ATProtoDrive/.build/UnitTestResults.xcresult
+            ATProtoDrive/.build/PresentationTestResults.xcresult
           if-no-files-found: ignore
           retention-days: 7
 

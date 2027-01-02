@@ -85,6 +85,14 @@ public enum DriveSharedContainer {
         #endif
     }
 
+    public static func isFixtureEnvironment() -> Bool {
+        #if DEBUG
+        return isFixtureEnvironment(environment: ProcessInfo.processInfo.environment)
+        #else
+        return false
+        #endif
+    }
+
     public static func isTestingOrFixtureEnvironment() -> Bool {
         #if DEBUG
         return isTestingOrFixtureEnvironment(environment: ProcessInfo.processInfo.environment)
@@ -98,6 +106,15 @@ public enum DriveSharedContainer {
         if isTestingEnvironment(environment: environment) {
             return true
         }
+        return isFixtureEnvironment(environment: environment)
+        #else
+        _ = environment
+        return false
+        #endif
+    }
+
+    public static func isFixtureEnvironment(environment: [String: String]) -> Bool {
+        #if DEBUG
         return environment["ATPROTODRIVE_FIXTURE_MODE"] == "public-browser"
             || environment["ATPROTODRIVE_FIXTURE_MODE"] == "drive"
         #else

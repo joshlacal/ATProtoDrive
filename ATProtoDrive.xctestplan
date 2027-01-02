@@ -1,0 +1,60 @@
+{
+  "configurations" : [
+    {
+      "id" : "8F2D6B4A-1E3C-4A90-9B12-100000000001",
+      "name" : "UnitHeadless",
+      "options" : {
+        "testExecutionOrdering" : "random"
+      }
+    },
+    {
+      "id" : "8F2D6B4A-1E3C-4A90-9B12-100000000002",
+      "name" : "HostedPresentation",
+      "options" : {
+        "environmentVariableEntries" : [
+          {
+            "key" : "ATPROTODRIVE_TEST_HOST",
+            "value" : "1"
+          }
+        ],
+        "testExecutionOrdering" : "random"
+      }
+    },
+    {
+      "id" : "8F2D6B4A-1E3C-4A90-9B12-100000000003",
+      "name" : "ThreadSanitizer",
+      "options" : {
+        "testExecutionOrdering" : "random",
+        "threadSanitizerEnabled" : true
+      }
+    }
+  ],
+  "defaultOptions" : {
+    "environmentVariableEntries" : [
+      {
+        "key" : "ATPROTODRIVE_TEST_HOST",
+        "value" : "1"
+      }
+    ],
+    "testExecutionOrdering" : "random"
+  },
+  "testTargets" : [
+    {
+      "parallelizable" : true,
+      "target" : {
+        "containerPath" : "container:ATProtoDrive.xcodeproj",
+        "identifier" : "C30000000000000000000010",
+        "name" : "ATProtoDriveUnitTests"
+      }
+    },
+    {
+      "parallelizable" : false,
+      "target" : {
+        "containerPath" : "container:ATProtoDrive.xcodeproj",
+        "identifier" : "A10000000000000000000013",
+        "name" : "ATProtoDriveTests"
+      }
+    }
+  ],
+  "version" : 1
+}

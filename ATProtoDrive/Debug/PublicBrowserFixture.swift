@@ -40,7 +40,11 @@ public enum PublicBrowserFixture {
         for file in files {
             let expected = try BlobPayloadService.buildPublicGetBlobURL(did: did, pdsURL: pdsURL, cid: file.cid)
             guard url == expected else { continue }
-            guard let local = Bundle.main.url(forResource: file.name, withExtension: file.fileExtension) else {
+            let local = Bundle.main.url(forResource: file.name, withExtension: file.fileExtension)
+                ?? Bundle.allBundles.lazy
+                    .compactMap { $0.url(forResource: file.name, withExtension: file.fileExtension) }
+                    .first
+            guard let local else {
                 throw BlobPayloadError.blobNotFound(cid: file.cid)
             }
             let bytes = try Data(contentsOf: local)

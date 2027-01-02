@@ -765,6 +765,7 @@ struct OmniPaletteTests {
         settleDuration: TimeInterval = 0.12,
         to url: URL
     ) throws {
+        ensureAppKitInitialized()
         let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
         host.frame = CGRect(origin: .zero, size: size)
         host.appearance = appearance

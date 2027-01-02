@@ -478,14 +478,16 @@ public actor SpaceVaultCache: SpaceVaultLockParticipant {
 
 actor SpacePolicyCache {
     private let ttl: Duration
+    private let now: @Sendable () -> ContinuousClock.Instant
     private var verifiedAt: ContinuousClock.Instant?
     private var verifiedSummary: SpacePolicySummary?
     private var generation: UInt64 = 0
     private var inFlight: (id: UUID, task: Task<SpacePolicySummary, any Error>)?
     private var waiters: [UUID: Set<UUID>] = [:]
 
-    init(ttl: Duration) {
+    init(ttl: Duration, now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }) {
         self.ttl = ttl
+        self.now = now
     }
 
     func clear() {
@@ -521,7 +523,7 @@ actor SpacePolicyCache {
            let verifiedAt,
            let verifiedSummary,
            ttl > .zero,
-           ContinuousClock.now < verifiedAt.advanced(by: ttl) {
+           now() < verifiedAt.advanced(by: ttl) {
             return verifiedSummary
         }
         if forceRefresh {
@@ -595,7 +597,7 @@ actor SpacePolicyCache {
             throw error
         }
         if startedGeneration == generation {
-            verifiedAt = ContinuousClock.now
+            verifiedAt = now()
             verifiedSummary = summary
         }
         return summary
@@ -734,8 +736,10 @@ public struct SpaceDriveStorage: DriveBlockStorage {
         spaceURI: String = "",
         vaultStore: any DriveVaultKeyStore = InMemoryDriveVaultKeyStore(),
         policyCacheTTL: Duration = SpaceDriveStorage.defaultPolicyCacheTTL,
+        policyCacheClock: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
         maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
         lockRegistry: SpaceVaultLockRegistry = .shared,
+        vaultCache: SpaceVaultCache? = nil,
         rotationLockURL: URL? = nil
     ) {
         self.access = access
@@ -744,17 +748,11 @@ public struct SpaceDriveStorage: DriveBlockStorage {
         self.vaultStore = vaultStore
         self.maxConcurrency = max(1, maxConcurrency)
         self.lockRegistry = lockRegistry
-        let cache = SpaceVaultCache(spaceURI: spaceURI, lockRegistry: lockRegistry)
+        let cache = vaultCache ?? SpaceVaultCache(spaceURI: spaceURI, lockRegistry: lockRegistry)
         self.vaultCache = cache
         lockRegistry.register(cache, for: spaceURI)
-        self.policyCache = SpacePolicyCache(ttl: policyCacheTTL)
-        if let rotationLockURL {
-            self.rotationLockURL = rotationLockURL
-        } else if !spaceURI.isEmpty, !DriveSharedContainer.isTestingOrFixtureEnvironment() {
-            self.rotationLockURL = DriveCrossProcessLock.vaultRotationLockURL(forSpaceURI: spaceURI)
-        } else {
-            self.rotationLockURL = nil
-        }
+        self.policyCache = SpacePolicyCache(ttl: policyCacheTTL, now: policyCacheClock)
+        self.rotationLockURL = rotationLockURL
     }
 
     public static func revisionKey(_ revision: Int) -> String {
@@ -2178,7 +2176,10 @@ extension SpaceDriveStorage {
                 listRepoOps: repoOps
             ),
             spaceURI: ref.uriString(),
-            vaultStore: vaultStore
+            vaultStore: vaultStore,
+            rotationLockURL: DriveSharedContainer.isFixtureEnvironment()
+                ? nil
+                : DriveCrossProcessLock.vaultRotationLockURL(forSpaceURI: ref.uriString())
         )
     }
 

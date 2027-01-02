@@ -526,16 +526,18 @@ struct DriveArchiveTests {
         let localDir = try DriveTestDirectory()
         defer { archiveDir.cleanUp(); localDir.cleanUp() }
 
+        let archiveDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let newerLocalDate = archiveDate.addingTimeInterval(60)
         // Build archive catalog: Project/{Identical.txt, Changed.txt, OnlyInArchive.txt} + Trash/Old.txt
         var archiveCat = DriveCatalog()
         let projectFolder = try archiveCat.createFolder(named: "Project", parent: nil)
-        let step1 = try await DriveFiles.text("same bytes", named: "Identical.txt", parent: projectFolder, catalog: archiveCat, storage: archiveDir.disk)
+        let step1 = try await DriveFiles.text("same bytes", named: "Identical.txt", parent: projectFolder, catalog: archiveCat, storage: archiveDir.disk, date: archiveDate)
         let identicalID = try #require(step1.selection.first)
-        let step2 = try await DriveFiles.text("archive version", named: "Changed.txt", parent: projectFolder, catalog: step1.catalog, storage: archiveDir.disk)
+        let step2 = try await DriveFiles.text("archive version", named: "Changed.txt", parent: projectFolder, catalog: step1.catalog, storage: archiveDir.disk, date: archiveDate)
         let changedID = try #require(step2.selection.first)
-        let step3 = try await DriveFiles.text("brand new", named: "OnlyInArchive.txt", parent: projectFolder, catalog: step2.catalog, storage: archiveDir.disk)
+        let step3 = try await DriveFiles.text("brand new", named: "OnlyInArchive.txt", parent: projectFolder, catalog: step2.catalog, storage: archiveDir.disk, date: archiveDate)
         let newID = try #require(step3.selection.first)
-        let step4 = try await DriveFiles.text("trashed", named: "Old.txt", parent: nil, catalog: step3.catalog, storage: archiveDir.disk)
+        let step4 = try await DriveFiles.text("trashed", named: "Old.txt", parent: nil, catalog: step3.catalog, storage: archiveDir.disk, date: archiveDate)
         let trashedID = try #require(step4.selection.first)
         var finalArchive = step4.catalog
         try finalArchive.trash([trashedID])
@@ -543,10 +545,8 @@ struct DriveArchiveTests {
         // Build local catalog: Project/{Identical.txt (same bytes), Changed.txt (newer bytes)}
         var localCat = DriveCatalog()
         let localProject = try localCat.createFolder(named: "Project", parent: nil)
-        let local1 = try await DriveFiles.text("same bytes", named: "Identical.txt", parent: localProject, catalog: localCat, storage: localDir.disk)
-        // Sleep briefly so local modification timestamp is strictly newer than archive's Changed.txt
-        try await Task.sleep(nanoseconds: 20_000_000)
-        let local2 = try await DriveFiles.text("newer local version", named: "Changed.txt", parent: localProject, catalog: local1.catalog, storage: localDir.disk)
+        let local1 = try await DriveFiles.text("same bytes", named: "Identical.txt", parent: localProject, catalog: localCat, storage: localDir.disk, date: archiveDate)
+        let local2 = try await DriveFiles.text("newer local version", named: "Changed.txt", parent: localProject, catalog: local1.catalog, storage: localDir.disk, date: newerLocalDate)
 
         let tree = DriveArchiveTree.build(archive: finalArchive, local: local2.catalog)
         #expect(tree.filesRoots.count == 1)
@@ -1167,6 +1167,7 @@ struct DriveArchiveTests {
             dark: Bool,
             filename: String
         ) async throws {
+            ensureAppKitInitialized()
             let appearanceName: NSAppearance.Name = dark ? .darkAqua : .aqua
             let appearance = try #require(NSAppearance(named: appearanceName))
             let wrapped = content

@@ -262,7 +262,7 @@ public final class AppLifecycleCoordinator {
     }
 
     private static func defaultShouldBypassModalPrompts() -> Bool {
-        if DriveSharedContainer.isTestingEnvironment() {
+        if ATProtoDriveApp.isHostedTestLaunch() {
             return true
         }
         #if DEBUG

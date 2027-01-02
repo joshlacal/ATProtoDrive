@@ -132,10 +132,13 @@ private actor MockEncryptedSpaceServer {
         spaceURI: String? = nil,
         vaultStore: any DriveVaultKeyStore,
         access: SpaceDriveStorage.Access = .personal,
-        lockRegistry: SpaceVaultLockRegistry = .shared,
+        lockRegistry: SpaceVaultLockRegistry = SpaceVaultLockRegistry(notificationCenter: NotificationCenter()),
+        vaultCache: SpaceVaultCache? = nil,
         rotationLockURL: URL? = nil
     ) -> SpaceDriveStorage {
-        SpaceDriveStorage(
+        let resolvedURI = spaceURI ?? defaultSpaceURI
+        let resolvedCache = vaultCache ?? SpaceVaultCache(spaceURI: resolvedURI, lockRegistry: lockRegistry)
+        return SpaceDriveStorage(
             access: access,
             wire: .init(
                 policy: { await self.policy },
@@ -149,9 +152,10 @@ private actor MockEncryptedSpaceServer {
                 },
                 vault: { try await self.getVault() }
             ),
-            spaceURI: spaceURI ?? defaultSpaceURI,
+            spaceURI: resolvedURI,
             vaultStore: vaultStore,
             lockRegistry: lockRegistry,
+            vaultCache: resolvedCache,
             rotationLockURL: rotationLockURL
         )
     }

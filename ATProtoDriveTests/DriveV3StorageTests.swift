@@ -4,27 +4,6 @@ import Testing
 @testable import ATProtoDrive
 @testable import DriveCore
 
-/// One Mac with its own Keychain and files.
-struct DriveV3Desk {
-    let mac = DriveV3Mac()
-    let host: DriveV3FakeHost
-    let folder: URL
-    var stateFile: URL { folder.appending(path: "state.json") }
-    var journalFile: URL { folder.appending(path: "uploads.json") }
-
-    init(_ host: DriveV3FakeHost, in root: URL, code: String? = nil) throws {
-        self.host = host
-        folder = root.appending(path: "Desk \(UUID().uuidString)")
-        if let code { try mac.vaults.setRecoveryCode(code, for: DriveV3Mac.space) }
-    }
-
-    /// As after a restart: nothing in memory.
-    func storage() throws -> DriveV3Storage {
-        try DriveV3Storage(store: mac.store(host), vaultStore: mac.vaults, journal: DriveV3Journal(file: journalFile),
-                           known: DriveV3StateFile(url: stateFile, space: DriveV3Mac.space))
-    }
-}
-
 struct DriveV3StorageTests {
     private let host = DriveV3FakeHost()
     private let files: DriveTestDirectory

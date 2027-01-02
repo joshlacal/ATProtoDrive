@@ -223,8 +223,6 @@ actor DriveBackgroundSyncRunner {
         self.selfEmittedTracker = tracker
         if let initialLowPowerMode {
             self.isLowPowerModeEnabled = initialLowPowerMode
-        } else if DriveSharedContainer.isTestingEnvironment() {
-            self.isLowPowerModeEnabled = false
         } else {
             self.isLowPowerModeEnabled = ProcessInfo.processInfo.isLowPowerModeEnabled
         }

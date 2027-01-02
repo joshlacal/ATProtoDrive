@@ -4,59 +4,6 @@ import Testing
 @testable import ATProtoDrive
 @testable import DriveCore
 
-/// Cross the actual Petrel JSON boundary, including $bytes and $type, for every simulated Space call.
-actor DriveTestSpace {
-    private var records: [String: Data] = [:]
-    private var policy: SpacePolicySummary = .personal
-    private var dropReply = false
-    private var refuseAfter: Int?
-
-    func usePolicy(_ policy: SpacePolicySummary) { self.policy = policy }
-    func loseNextCommitReply() { dropReply = true }
-    func refuseWrites(after limit: Int?) { refuseAfter = limit }
-    var recordCount: Int { records.count }
-
-    nonisolated func drive(_ access: SpaceDriveStorage.Access = .personal) -> SpaceDriveStorage {
-        SpaceDriveStorage(access: access, wire: .init(
-            policy: { await self.policy },
-            latest: { try await self.latest() },
-            read: { try await self.read($0, $1) },
-            create: { try await self.create($0, $1, $2) }
-        ))
-    }
-
-    private func read(_ collection: String, _ key: String) throws -> ATProtocolUnknown {
-        guard let data = records["\(collection)/\(key)"] else { throw DriveError.missing }
-        return try JSONDecoder().decode(ATProtocolUnknown.self, from: data)
-    }
-
-    private func latest() throws -> SpaceDriveStorage.Record? {
-        let prefix = SpaceDriveStorage.revisionCollection + "/"
-        guard let path = records.keys.filter({ $0.hasPrefix(prefix) }).max() else { return nil }
-        let key = String(path.dropFirst(prefix.count))
-        return try .init(key: key, value: read(SpaceDriveStorage.revisionCollection, key))
-    }
-
-    private func create(_ collection: String, _ key: String, _ value: ATProtocolUnknown) throws {
-        if let refuseAfter, records.count >= refuseAfter { throw DriveError.unsupportedServer }
-        let path = "\(collection)/\(key)"
-        guard records[path] == nil else { throw DriveError.conflict }
-        let input = try ComAtprotoSpaceCreateRecord.Input(
-            space: SpaceRef(uriString: "at:space/did:plc:ewvi7nxzyoun6zhxrhs64oiz/blue.catbird.drive.library/self"),
-            repo: DID(didString: "did:plc:ewvi7nxzyoun6zhxrhs64oiz"), collection: NSID(nsidString: collection),
-            rkey: RecordKey(keyString: key), validate: false, record: value
-        )
-        let json = try JSONEncoder().encode(input)
-        guard json.count < 1_048_576 else { throw DriveError.tooLarge }
-        let decoded = try JSONDecoder().decode(ComAtprotoSpaceCreateRecord.Input.self, from: json)
-        records[path] = try JSONEncoder().encode(decoded.record)
-        if dropReply && collection == SpaceDriveStorage.revisionCollection {
-            dropReply = false
-            throw URLError(.timedOut)
-        }
-    }
-}
-
 @Suite("Drive Space storage")
 struct DriveSpaceTests {
     @Test func uploadSurvivesLostCommitResponseAndAnotherClientCanRecoverContents() async throws {
@@ -208,6 +155,13 @@ struct DriveSpaceTests {
         #expect(policyCalls.count == 2)
 
         // Short expiration window re-checks policy after expiry and does not share across instances.
+        final class ManualInstant: @unchecked Sendable {
+            private let lock = NSLock()
+            private var current: ContinuousClock.Instant = ContinuousClock.now
+            var now: ContinuousClock.Instant { lock.withLock { current } }
+            func advance(by duration: Duration) { lock.withLock { current = current.advanced(by: duration) } }
+        }
+        let policyClock = ManualInstant()
         let expiringCalls = Counter()
         let expiringDrive = SpaceDriveStorage(
             access: .personal,
@@ -220,12 +174,13 @@ struct DriveSpaceTests {
                 read: baseDrive.wire.read,
                 create: baseDrive.wire.create
             ),
-            policyCacheTTL: .milliseconds(30)
+            policyCacheTTL: .milliseconds(30),
+            policyCacheClock: { policyClock.now }
         )
         _ = try await expiringDrive.store(Data([10, 11, 12]))
         _ = try await expiringDrive.store(Data([13, 14, 15]))
         #expect(expiringCalls.count == 1)
-        try await Task.sleep(for: .milliseconds(50))
+        policyClock.advance(by: .milliseconds(50))
         _ = try await expiringDrive.store(Data([16, 17, 18]))
         #expect(expiringCalls.count == 2)
 

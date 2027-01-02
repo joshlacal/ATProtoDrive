@@ -249,7 +249,7 @@ final class DriveFinderController {
         library: DriveLibrary,
         configStore: DriveSharedConfigStore = DriveSharedConfigStore(),
         signalLedger: DriveSignalLedger? = nil,
-        isDisabled: Bool = DriveSharedContainer.isTestingOrFixtureEnvironment(),
+        isDisabled: Bool = false,
         lockRegistry: SpaceVaultLockRegistry = .shared,
         bridge: EnvironmentBridge = .live,
         maxConcurrentSyncs: Int = DriveFinderController.defaultMaxConcurrentSyncs,

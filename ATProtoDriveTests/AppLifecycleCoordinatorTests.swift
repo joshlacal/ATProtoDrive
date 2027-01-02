@@ -448,6 +448,7 @@ struct AppLifecycleCoordinatorTests {
 
     @Test("ForwardingWindowDelegateProxy forwards selectors, intercepts close, restores delegate, and syncs isDocumentEdited")
     func forwardingDelegateAndDocumentEditedSync() {
+        ensureAppKitInitialized()
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 320, height: 240),
             styleMask: [.titled, .closable, .resizable],
