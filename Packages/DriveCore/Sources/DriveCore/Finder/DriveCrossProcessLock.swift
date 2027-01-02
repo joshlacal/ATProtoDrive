@@ -117,7 +117,7 @@ public enum DriveCrossProcessLock {
             .appendingPathComponent("\(safe).lock")
     }
 
-    static func backupLockURL(forLibraryID libraryID: String, locksRoot: URL = DriveSharedContainer.locksRootURL()) -> URL {
+    public static func backupLockURL(forLibraryID libraryID: String, locksRoot: URL = DriveSharedContainer.locksRootURL()) -> URL {
         let key = DriveFormat.digest(Data(libraryID.utf8))
         return locksRoot.appendingPathComponent("\(key).backup.lock")
     }
