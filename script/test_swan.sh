@@ -2,6 +2,7 @@
 # Both halves run locally, without listening sockets or access to an existing account.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+python3 script/verify_swan_manifest_compat.py
 
 if [[ -n "${CTL_AGENT:-}" && -x "$HOME/.cargo/bin/ctl" ]]; then
     "$HOME/.cargo/bin/ctl" run --slot cargo -- cargo build --locked --manifest-path DriveLabyrinth/Cargo.toml

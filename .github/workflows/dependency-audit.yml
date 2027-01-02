@@ -1,0 +1,88 @@
+name: Dependency Audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependency-audit-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  manifest-compat:
+    name: Drive / Swan SwiftPM Manifest Compatibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout ATProtoDrive
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ATProtoDrive
+          persist-credentials: false
+
+      - name: Checkout pinned Swift sibling repositories
+        working-directory: ATProtoDrive
+        run: ./.github/scripts/checkout-siblings.sh Swan Petrel
+
+      - name: Run manifest compatibility unit tests
+        working-directory: ATProtoDrive
+        run: python3 -m unittest discover -s script -p 'test_swan_manifest_compat.py' -v
+
+      - name: Verify Drive and Swan SwiftPM manifests are resolvable together
+        working-directory: ATProtoDrive
+        run: python3 script/verify_swan_manifest_compat.py
+
+  audit:
+    name: cargo-deny & OSV-Scanner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      OSV_SCANNER_VERSION: "v2.8.1"
+      OSV_SCANNER_SHA256: "57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f"
+    steps:
+      - name: Checkout ATProtoDrive
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ATProtoDrive
+          persist-credentials: false
+
+      - name: Checkout pinned Rust sibling repositories
+        working-directory: ATProtoDrive
+        run: ./.github/scripts/checkout-siblings.sh labyrinth Petrel catbird-atproto
+
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: cargo-deny
+
+      - name: Run cargo-deny advisory check
+        working-directory: ATProtoDrive/DriveLabyrinth
+        run: cargo-deny check advisories
+
+      - name: Install verified osv-scanner
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 -o "${RUNNER_TEMP}/osv-scanner" \
+            "https://github.com/google/osv-scanner/releases/download/${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  ${RUNNER_TEMP}/osv-scanner" | sha256sum -c -
+          chmod +x "${RUNNER_TEMP}/osv-scanner"
+          "${RUNNER_TEMP}/osv-scanner" --version
+          echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
+
+      - name: Run OSV-Scanner on DriveLabyrinth/Cargo.lock
+        working-directory: ATProtoDrive
+        run: >
+          osv-scanner scan source
+          --lockfile=DriveLabyrinth/Cargo.lock
+
+      - name: Run OSV-Scanner on SwiftPM Package.resolved
+        working-directory: ATProtoDrive
+        run: >
+          osv-scanner scan source
+          --lockfile=ATProtoDrive.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
