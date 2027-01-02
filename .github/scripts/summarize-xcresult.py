@@ -44,9 +44,7 @@ def render_summary(raw_text: str) -> str:
     try:
         data = json.loads(raw_text)
     except json.JSONDecodeError as exc:
-        lines.append(
-            f"Unable to parse `xcresulttool` summary JSON (`{exc.msg}`)."
-        )
+        lines.append(f"Unable to parse `xcresulttool` summary JSON (`{exc.msg}`).")
         return "\n".join(lines) + "\n"
 
     if not isinstance(data, dict):

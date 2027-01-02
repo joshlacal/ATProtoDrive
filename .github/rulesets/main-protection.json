@@ -38,6 +38,12 @@
           },
           {
             "context": "macOS Build, Tests & Recovery"
+          },
+          {
+            "context": "Pre-commit checks"
+          },
+          {
+            "context": "Swift Lint & Format"
           }
         ]
       }
