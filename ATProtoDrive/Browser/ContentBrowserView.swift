@@ -280,12 +280,32 @@ public struct ContentBrowserView: View {
                                 .id(ObjectIdentifier(account.client))
                                 .id(destination == .sharedDrive ? "shared|\(did)" : "drive|\(did)")
                         } else if let disconnected = accountStore.disconnectedAccount(for: did) {
-                            disconnectedAccountView(for: disconnected)
-                                .navigationTitle(
-                                    destination == .sharedDrive ? "Shared with Me"
-                                        : destination == .syncAndVault ? "Sync & Vault"
-                                        : "My Drive"
+                            if destination != .sharedDrive, destination != .syncAndVault, driveLibrary.hasOfflineReplica(for: disconnected.id) {
+                                DisconnectedDriveWorkspaceView(
+                                    disconnected: disconnected,
+                                    session: session,
+                                    refreshToken: session.driveRefreshToken,
+                                    library: driveLibrary,
+                                    queue: activeTransferQueue,
+                                    onRetryRestore: { targetDID in
+                                        await accountStore.retryRestore(did: targetDID)
+                                    },
+                                    onReconnect: { targetDID in
+                                        try await accountStore.reconnect(did: targetDID)
+                                    },
+                                    onOpenAccountDetails: {
+                                        session.goToLocation(.account(did: disconnected.id, destination: .serverAndAccount))
+                                    }
                                 )
+                                .id("disconnected-drive|\(did)")
+                            } else {
+                                disconnectedAccountView(for: disconnected)
+                                    .navigationTitle(
+                                        destination == .sharedDrive ? "Shared with Me"
+                                            : destination == .syncAndVault ? "Sync & Vault"
+                                            : "My Drive"
+                                    )
+                            }
                         } else {
                             ContentUnavailableView("Account Disconnected", systemImage: "person.crop.circle.badge.exclamationmark")
                         }
@@ -540,6 +560,9 @@ public struct ContentBrowserView: View {
     private func disconnectedAccountView(for disconnected: AccountStore.DisconnectedAccount) -> some View {
         DisconnectedAccountView(
             account: disconnected,
+            onBrowseOfflineFiles: driveLibrary.hasOfflineReplica(for: disconnected.id) ? {
+                session.goToLocation(.account(did: disconnected.id, destination: .drive))
+            } : nil,
             onRetryRestore: { targetDID in
                 await accountStore.retryRestore(did: targetDID)
             },
@@ -656,6 +679,7 @@ private struct OpenSpaceByURISheet: View {
 
 struct DisconnectedAccountView: View {
     let account: AccountStore.DisconnectedAccount
+    var onBrowseOfflineFiles: (() -> Void)?
     let onRetryRestore: @MainActor (String) async -> Bool
     let onReconnect: @MainActor (String) async throws -> Void
     let onRemoveAccount: @MainActor (String) async throws -> Void
@@ -825,6 +849,36 @@ struct DisconnectedAccountView: View {
                 .fill(DriveTheme.hairlineDivider)
                 .frame(height: 1)
                 .accessibilityHidden(true)
+
+            if let onBrowseOfflineFiles {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Browse Offline Files")
+                            .font(.body.weight(.medium))
+                        Text("Open the read-only local copy of My Drive on this Mac without signing in.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    Button {
+                        onBrowseOfflineFiles()
+                    } label: {
+                        Label("Browse Offline Files", systemImage: "icloud.slash")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isBusy)
+                }
+                .frame(minHeight: 38)
+                .padding(.vertical, 8)
+
+                Rectangle()
+                    .fill(DriveTheme.hairlineDivider)
+                    .frame(height: 1)
+                    .accessibilityHidden(true)
+            }
 
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {

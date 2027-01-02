@@ -139,6 +139,7 @@ struct DriveUnavailableView: View {
 struct DriveWorkspace: View {
     @Bindable var session: BrowserSession
     let refreshToken: Int
+    private let pinnedBanner: AnyView?
     let onCatalogLoaded: (@MainActor (DriveCatalog) -> Void)?
     @State var model: DriveBrowser
     @Environment(AccountStore.self) var accounts
@@ -175,29 +176,52 @@ struct DriveWorkspace: View {
     init(session: BrowserSession, refreshToken: Int, storage: any DriveStorage,
          library: DriveLibrary, queue: TransferQueue, account: AccountStore.Account? = nil,
          readOnly: Bool = false, teamDrive: TeamDriveMetadata? = nil,
+         disconnectedAccount: AccountStore.DisconnectedAccount? = nil,
+         pinnedBanner: AnyView? = nil,
          onCatalogLoaded: (@MainActor (DriveCatalog) -> Void)? = nil) {
-        self.init(session: session, refreshToken: refreshToken,
-                  model: DriveBrowser(storage: storage, library: library, account: account, queue: queue, readOnly: readOnly, teamDrive: teamDrive),
-                  onCatalogLoaded: onCatalogLoaded)
+        self.init(
+            session: session,
+            refreshToken: refreshToken,
+            model: DriveBrowser(
+                storage: storage,
+                library: library,
+                account: account,
+                queue: queue,
+                readOnly: readOnly,
+                teamDrive: teamDrive,
+                disconnectedAccount: disconnectedAccount
+            ),
+            pinnedBanner: pinnedBanner,
+            onCatalogLoaded: onCatalogLoaded
+        )
     }
 
     init(session: BrowserSession, refreshToken: Int, model: DriveBrowser,
+         pinnedBanner: AnyView? = nil,
          onCatalogLoaded: (@MainActor (DriveCatalog) -> Void)? = nil) {
         self.session = session
         self.refreshToken = refreshToken
+        self.pinnedBanner = pinnedBanner
         self.onCatalogLoaded = onCatalogLoaded
         _model = State(initialValue: model)
     }
 
     var location: String {
         if let team = model.teamDrive { return team.displayTitle }
+        if model.disconnectedAccount != nil { return "My Drive" }
         if model.readOnly { return "Shared with Me" }
         if model.account != nil { return "My Drive" }
         return model.library.isSample ? "On My Mac · Sample" : "On My Mac"
     }
 
     private var baseWindowSubtitle: String {
-        model.teamDrive.map { $0.groupHandle ?? $0.groupDID }
+        if let disconnected = model.disconnectedAccount {
+            let label = disconnected.handle.isEmpty
+                ? disconnected.id
+                : (disconnected.handle.hasPrefix("@") ? disconnected.handle : "@\(disconnected.handle)")
+            return "\(label) · Offline Copy (Read Only)"
+        }
+        return model.teamDrive.map { $0.groupHandle ?? $0.groupDID }
             ?? model.account?.handle
             ?? (model.library.isSample ? "Temporary library" : "Local files")
     }
@@ -559,7 +583,7 @@ struct DriveWorkspace: View {
                     case .storage:
                         DriveStorageLensView(
                             model: model,
-                            location: (model.readOnly && model.teamDrive == nil) ? "Shared copy" : location,
+                            location: (model.readOnly && model.teamDrive == nil && model.disconnectedAccount == nil) ? "Shared copy" : location,
                             showLensSwitcher: model.supportsSyncAndVaultLenses || model.supportsVaultLens,
                             selectLens: openWorkspaceLens,
                             close: {
@@ -577,6 +601,10 @@ struct DriveWorkspace: View {
                 } else {
                     fileToolbar
                     Divider()
+                    if let pinnedBanner {
+                        pinnedBanner
+                        Divider()
+                    }
                     if let problem = model.workspaceProblem { banner(problem, failed: true) { model.clearError(for: .workspace) } }
                     if model.rolledBack { repairBanner }
                     if let result = model.hiddenResult {
@@ -600,6 +628,10 @@ struct DriveWorkspace: View {
             } else if model.rolledBack {
                 unloadedRollbackRepairView
             } else if let error = model.workspaceProblem {
+                if let pinnedBanner {
+                    pinnedBanner
+                    Divider()
+                }
                 DriveUnavailableView(
                     title: "Drive unavailable",
                     error: error,
@@ -1416,9 +1448,11 @@ struct DriveWorkspace: View {
                                 .labelStyle(.iconOnly)
                                 .help("Move selected items to another folder")
                         }
+                        let selectionHasUncached = model.selectionContainsUncachedItems(model.selection)
                         Button("Save to Finder", systemImage: "square.and.arrow.down") { saveToFinder() }
                             .labelStyle(.iconOnly)
-                            .help("Save selected items to Finder")
+                            .disabled(selectionHasUncached)
+                            .help(selectionHasUncached ? "Reconnect to download selected items" : "Save selected items to Finder")
                     }
                     Menu { actions(model.selection) } label: { Image(systemName: "ellipsis.circle") }
                         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
@@ -1535,7 +1569,7 @@ struct DriveWorkspace: View {
         let dropState = model.dropState
         return HStack(spacing: 6) {
             DriveBreadcrumbDropSegment(
-                title: (model.readOnly && model.teamDrive == nil) ? "Shared copy" : location,
+                title: (model.readOnly && model.teamDrive == nil && model.disconnectedAccount == nil) ? "Shared copy" : location,
                 targetFolder: nil,
                 font: .headline,
                 isDropEnabled: DriveDropPolicy.canDropOnBreadcrumb(
@@ -1691,13 +1725,17 @@ struct DriveWorkspace: View {
         session: BrowserSession
     ) {
         guard var source = session.selectedSource else { return }
-        if model.account == nil {
+        if let did = model.disconnectedAccount?.id {
+            source = section.accountSource(for: did)
+        } else if model.account == nil {
             source = section.localSource
         } else if !model.readOnly, model.teamDrive == nil, let did = model.account?.id {
             source = section.accountSource(for: did)
         }
         var path = BrowserPath(source: source)
-        if model.readOnly { path.driveShareURI = session.path?.driveShareURI }
+        if model.readOnly && model.disconnectedAccount == nil {
+            path.driveShareURI = session.path?.driveShareURI
+        }
         if let team = model.teamDrive { path.driveTeamSpaceURI = team.spaceURI }
         path.driveFolder = folder
         path.driveSelection = id

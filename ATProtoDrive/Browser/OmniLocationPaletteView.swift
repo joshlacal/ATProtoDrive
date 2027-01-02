@@ -6,12 +6,13 @@ struct OmniLocationPaletteOverlay: View {
     let publicRepositoryStore: PublicRepositoryStore
     let recentRepositoryStore: RecentRepositoryStore
     @Environment(AccountStore.self) private var accountStore
+    @Environment(DriveLibrary.self) private var driveLibrary: DriveLibrary?
     @AppStorage(BrowserPreferences.showDeveloperToolsKey) private var showDeveloperTools = false
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let accounts = DriveSidebarProjection.accountSummaries(from: accountStore)
+        let accounts = DriveSidebarProjection.accountSummaries(from: accountStore, driveLibrary: driveLibrary)
         let effectiveShowDeveloperTools = showDeveloperTools || session.forceDeveloperTools
         let locations = DriveSidebarProjection.rows(
             accounts: accounts,

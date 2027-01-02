@@ -6,19 +6,22 @@ public struct SidebarAccountSummary: Hashable, Sendable {
     public let isDisconnected: Bool
     public let disconnectSummary: String?
     public let needsReconnect: Bool
+    public let hasOfflineReplica: Bool
 
     public init(
         did: String,
         handle: String,
         isDisconnected: Bool = false,
         disconnectSummary: String? = nil,
-        needsReconnect: Bool = false
+        needsReconnect: Bool = false,
+        hasOfflineReplica: Bool = false
     ) {
         self.did = did
         self.handle = handle
         self.isDisconnected = isDisconnected
         self.disconnectSummary = disconnectSummary
         self.needsReconnect = needsReconnect
+        self.hasOfflineReplica = hasOfflineReplica
     }
 }
 
@@ -95,16 +98,32 @@ public struct DriveSidebarSectionGroup: Identifiable, Hashable, Sendable {
 
 public enum DriveSidebarProjection {
     @MainActor
-    public static func accountSummaries(from accountStore: AccountStore) -> [SidebarAccountSummary] {
+    public static func accountSummaries(
+        from accountStore: AccountStore,
+        hasOfflineReplica: (String) -> Bool = { _ in false }
+    ) -> [SidebarAccountSummary] {
         accountSummaries(
             connected: accountStore.accounts.map { (id: $0.id, handle: $0.handle) },
-            disconnected: accountStore.disconnectedAccounts
+            disconnected: accountStore.disconnectedAccounts,
+            hasOfflineReplica: hasOfflineReplica
+        )
+    }
+
+    @MainActor
+    static func accountSummaries(
+        from accountStore: AccountStore,
+        driveLibrary: DriveLibrary?
+    ) -> [SidebarAccountSummary] {
+        accountSummaries(
+            from: accountStore,
+            hasOfflineReplica: { driveLibrary?.hasOfflineReplica(for: $0) ?? false }
         )
     }
 
     public static func accountSummaries(
         connected: [(id: String, handle: String)],
-        disconnected: [AccountStore.DisconnectedAccount]
+        disconnected: [AccountStore.DisconnectedAccount],
+        hasOfflineReplica: (String) -> Bool = { _ in false }
     ) -> [SidebarAccountSummary] {
         let connectedSummaries = connected.map {
             SidebarAccountSummary(did: $0.id, handle: $0.handle)
@@ -118,7 +137,8 @@ public enum DriveSidebarProjection {
                     handle: $0.handle,
                     isDisconnected: true,
                     disconnectSummary: $0.reason.summaryTitle,
-                    needsReconnect: true
+                    needsReconnect: true,
+                    hasOfflineReplica: hasOfflineReplica($0.id)
                 )
             }
         return connectedSummaries + disconnectedSummaries
@@ -204,6 +224,20 @@ public enum DriveSidebarProjection {
         for account in accounts {
             let section = DriveSidebarSection.account(account.did)
             if account.isDisconnected {
+                if account.hasOfflineReplica {
+                    let offlineDestinations: [AccountDestination] = [.drive, .driveRecent, .driveStarred, .driveTrash]
+                    for destination in offlineDestinations {
+                        let baseRow = rowForAccountDestination(destination, account: account, section: section)
+                        result.append(DriveSidebarRow(
+                            source: baseRow.source,
+                            title: baseRow.title,
+                            subtitle: destination == .drive ? "Offline Copy (Read Only)" : nil,
+                            symbolName: destination == .drive ? "icloud.slash" : baseRow.symbolName,
+                            section: section,
+                            accountHandle: baseRow.accountHandle
+                        ))
+                    }
+                }
                 result.append(DriveSidebarRow(
                     source: .account(did: account.did, destination: .serverAndAccount),
                     title: "Server & Account",
@@ -378,6 +412,7 @@ public struct DriveSidebarView: View {
     @Bindable var session: BrowserSession
     let recentRepositoryStore: RecentRepositoryStore
     @Environment(AccountStore.self) private var accountStore
+    @Environment(DriveLibrary.self) private var driveLibrary: DriveLibrary?
     @Environment(DriveFinderController.self) private var finderController: DriveFinderController?
     @Environment(DriveAppCoordinator.self) private var appCoordinator: DriveAppCoordinator?
     @Environment(\.openSettings) private var openSettings
@@ -394,7 +429,7 @@ public struct DriveSidebarView: View {
     }
 
     private var accountSummaries: [SidebarAccountSummary] {
-        DriveSidebarProjection.accountSummaries(from: accountStore)
+        DriveSidebarProjection.accountSummaries(from: accountStore, driveLibrary: driveLibrary)
     }
 
     private var rows: [DriveSidebarRow] {

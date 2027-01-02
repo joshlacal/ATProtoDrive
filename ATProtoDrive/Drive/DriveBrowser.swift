@@ -26,6 +26,28 @@ enum DriveSection: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum DriveOfflineItemAvailability: Equatable, Sendable {
+    case cached
+    case partiallyCached
+    case cloudOnly
+
+    var tableLabel: String {
+        switch self {
+        case .cached: "Cached"
+        case .partiallyCached: "Partially Cached"
+        case .cloudOnly: "Cloud Only — Reconnect to download"
+        }
+    }
+
+    var inspectorLabel: String {
+        switch self {
+        case .cached: "Cached Offline"
+        case .partiallyCached: "Partially Cached"
+        case .cloudOnly: "Cloud Only — Reconnect to download"
+        }
+    }
+}
+
 enum DriveSort: String, CaseIterable, Identifiable, Sendable {
     case name = "Name", date = "Date modified", size = "Size", kind = "Kind"
     var id: Self { self }
@@ -598,7 +620,7 @@ final class DriveBrowser {
         return source
     }
     var hasLocalContent: Bool {
-        storage is DiskDriveStorage || offlineStatus != nil
+        storage is DiskDriveStorage || storage is DriveReplica || offlineStatus != nil
     }
     var isRemoteOnlyStorage: Bool {
         !hasLocalContent
@@ -609,13 +631,17 @@ final class DriveBrowser {
 
     func thumbnailImage(for item: DriveItem) async throws -> CGImage? {
         guard allowsAutomaticThumbnails, DriveThumbnails.supports(item) else { return nil }
+        if isDisconnectedOfflineMode && !isItemLocallyAvailable(item) { return nil }
         return try await thumbnails.image(item, from: storage)
     }
     let library: DriveLibrary
     let account: AccountStore.Account?
+    let disconnectedAccount: AccountStore.DisconnectedAccount?
     let teamDrive: TeamDriveMetadata?
     let queue: TransferQueue
     let readOnly: Bool
+    var isDisconnectedOfflineMode: Bool { disconnectedAccount != nil && readOnly }
+    private var offlineReplica: DriveReplica? { isDisconnectedOfflineMode ? (source as? DriveReplica) : nil }
     var cloud: (any DriveCloudStorage)? { source as? any DriveCloudStorage }
     /// A drive in the format before storage v3, which can still be encrypted in place.
     private let locksRoot: URL
@@ -628,10 +654,15 @@ final class DriveBrowser {
     }
     var spaceStorage: SpaceDriveStorage? { source as? SpaceDriveStorage }
     var teamStorage: TeamDriveStorage? { source as? TeamDriveStorage }
-    var libraryKey: String? { teamDrive.map { TeamDriveMetadata.replicaKey(for: $0.spaceURI) } ?? account?.id }
+    var libraryKey: String? {
+        teamDrive.map { TeamDriveMetadata.replicaKey(for: $0.spaceURI) }
+            ?? account?.id
+            ?? disconnectedAccount?.id
+    }
     /// Origin-trust classification for exports, drag promises, and Quick Look previews in this browser.
     var trustOrigin: DriveTrustOrigin {
         if teamDrive != nil { return .teamSharedDrive }
+        if isDisconnectedOfflineMode { return .personalCloud }
         if readOnly { return .sharedCopy }
         if account != nil || cloud != nil { return .personalCloud }
         return .localPersonal
@@ -640,10 +671,10 @@ final class DriveBrowser {
     /// Trust classification for a conflict version preview or export.
     func conflictTrustOrigin(isLocal: Bool) -> DriveTrustOrigin {
         if teamDrive != nil { return .teamSharedDrive }
+        if isDisconnectedOfflineMode { return .personalCloud }
         if readOnly { return .sharedCopy }
         return isLocal ? .localPersonal : .remoteConflict
     }
-
     /// Canonical identity for distinguishing same-drive moves from cross-drive copies across windows.
     var driveIdentity: String {
         if readOnly {
@@ -1287,12 +1318,14 @@ final class DriveBrowser {
 
     init(storage: any DriveStorage, library: DriveLibrary, account: AccountStore.Account? = nil,
          queue: TransferQueue, readOnly: Bool = false, teamDrive: TeamDriveMetadata? = nil,
+         disconnectedAccount: AccountStore.DisconnectedAccount? = nil,
          locksRoot: URL = DriveSharedContainer.locksRootURL(),
          syncStateRoot: URL = DriveSharedContainer.syncStateRootURL(),
          vaultKeyStore: any DriveVaultKeyStore = KeychainDriveVaultKeyStore(),
          ownerAuthenticator: any DeviceOwnerAuthenticating = LocalDeviceOwnerAuthenticator()) {
         self.source = storage
         self.teamDrive = teamDrive
+        self.disconnectedAccount = disconnectedAccount
         if readOnly {
             self.replica = nil
         } else if let teamDrive {
@@ -1410,7 +1443,15 @@ final class DriveBrowser {
                 let spaceURI = try SpaceDriveStorage.personalSpaceURI(forAccountDID: account.id)
                 try vaultKeyStore.requireNotLocked(for: spaceURI)
             }
-            let snapshot = try await replica?.snapshot()
+            let snapshot: DriveReplica.Snapshot?
+            if let offlineReplica {
+                guard let localSnapshot = try await offlineReplica.snapshot() else {
+                    throw DriveError.offline
+                }
+                snapshot = localSnapshot
+            } else {
+                snapshot = try await replica?.snapshot()
+            }
             let latest: DriveCatalog
             if let snapshot {
                 latest = snapshot.catalog
@@ -1421,13 +1462,23 @@ final class DriveBrowser {
                 await countNewerItems()
             }
             let builtIndex = await Self.buildIndex(for: latest)
+            let localAvailability: Set<UUID>? = if let offlineReplica {
+                await offlineReplica.localBlockAvailability(for: latest)
+            } else {
+                nil
+            }
             guard loadingID == token, !Task.isCancelled else { return }
             guard dialog == nil, comparison == nil, !hasActiveEditorStage else { pendingReload = true; return }
             lastToken = generation
             offlineStatus = snapshot?.status
-            dropped = snapshot?.dropped ?? []
-            offlineConflicts = snapshot?.status.conflicts ?? []
-            catalogLevelOfflineConflict = snapshot?.status.catalogLevelConflict ?? false
+            if let localAvailability {
+                cachedOfflineItemIDs = localAvailability
+                pinnedOfflineItemIDs = []
+                pendingOfflineItemIDs = []
+            }
+            dropped = isDisconnectedOfflineMode ? [] : (snapshot?.dropped ?? [])
+            offlineConflicts = isDisconnectedOfflineMode ? [] : (snapshot?.status.conflicts ?? [])
+            catalogLevelOfflineConflict = isDisconnectedOfflineMode ? false : (snapshot?.status.catalogLevelConflict ?? false)
             if expectedUndoRevision != nil && latest.revision != expectedUndoRevision {
                 expectedUndoRevision = nil
             }
@@ -1438,7 +1489,7 @@ final class DriveBrowser {
             if snapshot == nil { (rolledBack, repairPlan) = (false, nil) }
             selectDestination()
             setupRequired = false
-            if snapshot != nil && synchronize && !catalogLevelOfflineConflict && (offlineConflicts.isEmpty || snapshot?.status.pending == true) {
+            if snapshot != nil && synchronize && !readOnly && !catalogLevelOfflineConflict && (offlineConflicts.isEmpty || snapshot?.status.pending == true) {
                 sync()
             }
         } catch {
@@ -2296,6 +2347,39 @@ final class DriveBrowser {
         }
     }
 
+    func disconnectedOfflineAvailability(for item: DriveItem) -> DriveOfflineItemAvailability {
+        guard isDisconnectedOfflineMode else { return .cached }
+        if item.isFolder {
+            if cachedOfflineItemIDs.contains(item.id) { return .cached }
+            let descendants = catalog.items.values.filter { candidate in
+                !candidate.isFolder && !catalogIndex.isTrashed(candidate)
+                    && catalogIndex.ancestors(of: candidate).contains(where: { $0.id == item.id })
+            }
+            if descendants.isEmpty { return .cached }
+            let cachedCount = descendants.filter { cachedOfflineItemIDs.contains($0.id) }.count
+            if cachedCount == descendants.count { return .cached }
+            return cachedCount > 0 ? .partiallyCached : .cloudOnly
+        }
+        guard let current = item.current, current.size > 0 else { return .cached }
+        return cachedOfflineItemIDs.contains(item.id) ? .cached : .cloudOnly
+    }
+
+    func isItemLocallyAvailable(_ item: DriveItem) -> Bool {
+        guard isDisconnectedOfflineMode else { return true }
+        return disconnectedOfflineAvailability(for: item) == .cached
+    }
+
+    func selectionContainsUncachedItems(_ ids: Set<UUID>) -> Bool {
+        guard isDisconnectedOfflineMode else { return false }
+        for id in ids {
+            guard let item = catalog.items[id] else { continue }
+            if !isItemLocallyAvailable(item) {
+                return true
+            }
+        }
+        return false
+    }
+
     var supportsOfflinePinning: Bool {
         !readOnly && replica != nil && (account != nil || teamDrive != nil) && !vaultLocked
     }
@@ -2385,6 +2469,24 @@ final class DriveBrowser {
     }
 
     func refreshOfflineAvailability() {
+        if let offlineReplica {
+            guard loaded, offlineStatus != nil else {
+                pinnedOfflineItemIDs = []
+                cachedOfflineItemIDs = []
+                pendingOfflineItemIDs = []
+                return
+            }
+            offlineAvailabilityTask?.cancel()
+            let snapshot = catalog
+            offlineAvailabilityTask = Task {
+                let cached = await offlineReplica.localBlockAvailability(for: snapshot)
+                guard !Task.isCancelled, !self.vaultLocked else { return }
+                self.pinnedOfflineItemIDs = []
+                self.cachedOfflineItemIDs = cached
+                self.pendingOfflineItemIDs = []
+            }
+            return
+        }
         guard loaded, let replica, offlineStatus != nil, let domainID = finderDomainID else {
             pinnedOfflineItemIDs = []
             cachedOfflineItemIDs = []
@@ -3607,6 +3709,10 @@ final class DriveBrowser {
     func export(ids: Set<UUID>, to directory: URL) {
         let snapshot = catalog, source = storage, origin = trustOrigin, quarantine = quarantineApplier
         guard !ids.isEmpty else { return }
+        if isDisconnectedOfflineMode && selectionContainsUncachedItems(ids) {
+            recordError(DriveError.offline.localizedDescription, in: .workspace)
+            return
+        }
         let title: String
         if ids.count == 1, let single = ids.first.flatMap({ snapshot.items[$0] }) {
             title = "Exporting \(single.name)"
@@ -3945,7 +4051,7 @@ final class DriveBrowser {
         } else if case .document = stage {
             guard !item.isFolder else { return }
             if item.fileExtension == DriveArchive.fileExtension { return }
-            if item.canEditText {
+            if item.canEditText && !readOnly {
                 if stage?.itemID != item.id {
                     performEdit(item)
                 }
@@ -3969,7 +4075,7 @@ final class DriveBrowser {
             if item.fileExtension == DriveArchive.fileExtension {
                 closeStage()
                 dialog = .openBackup(item)
-            } else if item.canEditText {
+            } else if item.canEditText && !readOnly {
                 performEdit(item)
             } else {
                 performOpenInlinePreview(for: item)
@@ -4012,6 +4118,12 @@ final class DriveBrowser {
     @discardableResult
     func quickLookPopOut(_ item: DriveItem) -> Bool {
         guard canQuickLook(item), dialog == nil, !hasModalOperation else { return false }
+        if isDisconnectedOfflineMode && !isItemLocallyAvailable(item) {
+            let message = DriveError.offline.localizedDescription
+            previewState = .failed(message)
+            recordError(message, in: .workspace)
+            return false
+        }
         if let version = item.current, version.size > DriveFormat.maximumQuickLookBytes {
             let message = DriveError.previewTooLarge.localizedDescription
             previewState = .failed(message)
@@ -4161,6 +4273,24 @@ final class DriveBrowser {
     private func startInlinePreview(for item: DriveItem) -> Bool {
         guard canQuickLook(item), !hasModalOperation else { return false }
         clearError(for: .quickPreview)
+        if isDisconnectedOfflineMode && !isItemLocallyAvailable(item) {
+            cancelPreview()
+            if let dir = previewDirectory, !isCachedPreviewDirectory(dir) {
+                try? FileManager.default.removeItem(at: dir)
+            }
+            preview = nil
+            previewDirectory = nil
+            let message = DriveError.offline.localizedDescription
+            if stage?.isQuickPreview == true {
+                stage = .quickPreview(item)
+                previewState = .failed(message)
+                recordError(message, in: .quickPreview)
+            } else {
+                previewState = .failed(message)
+                recordError(message, in: .workspace)
+            }
+            return false
+        }
         if let version = item.current, version.size > DriveFormat.maximumQuickLookBytes {
             cancelPreview()
             if let dir = previewDirectory, !isCachedPreviewDirectory(dir) {

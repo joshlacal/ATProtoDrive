@@ -742,6 +742,10 @@ private final class DriveFilePromiseDragHostView: NSView, NSDraggingSource {
     @MainActor
     var canBeginDrag: Bool {
         guard let model, let item else { return false }
+        let selectedIDs: Set<UUID> = model.selection.contains(item.id) ? model.selection : [item.id]
+        if model.isDisconnectedOfflineMode && model.selectionContainsUncachedItems(selectedIDs) {
+            return false
+        }
         return DriveDropPolicy.canDragOut(model.dropState)
             && model.inlineRename == nil
             && !model.hasModalOperation
@@ -1110,6 +1114,7 @@ struct DriveOpenAction {
 private struct DriveTableLayout: Hashable {
     let section: DriveSection
     let showsLocation: Bool
+    let isDisconnectedOfflineMode: Bool
 }
 
 extension DriveWorkspace {
@@ -1317,45 +1322,92 @@ extension DriveWorkspace {
 
     private func table(_ items: [DriveItem]) -> some View {
         @Bindable var model = model
-        return Table(items, selection: $model.selection, sortOrder: $model.query.sortOrder) {
-            TableColumn("Name", sortUsing: DriveOrder(field: .name)) { item in
-                DriveTableNameCell(
-                    model: model,
-                    item: item,
-                    locationPath: model.query.showsLocation ? path(for: item) : nil
-                )
-            }.width(min: 145, ideal: 210)
-            TableColumn("Kind", sortUsing: DriveOrder(field: .kind)) { item in
-                let label = model.catalogIndex.typeLabel(for: item)
-                ViewThatFits(in: .horizontal) {
-                    Text(verbatim: label).fixedSize()
-                    Text(verbatim: item.compactKindLabel)
+        return Group {
+            if model.isDisconnectedOfflineMode {
+                Table(items, selection: $model.selection, sortOrder: $model.query.sortOrder) {
+                    TableColumn("Name", sortUsing: DriveOrder(field: .name)) { item in
+                        DriveTableNameCell(
+                            model: model,
+                            item: item,
+                            locationPath: model.query.showsLocation ? path(for: item) : nil
+                        )
+                        .opacity(model.disconnectedOfflineAvailability(for: item) == .cloudOnly ? 0.65 : 1)
+                    }.width(min: 145, ideal: 210)
+                    TableColumn(model.query.section == .trash ? "Date deleted" : "Date modified", sortUsing: DriveOrder(field: .date)) { item in
+                        let date = item.trashedAt ?? item.modified
+                        ViewThatFits(in: .horizontal) {
+                            Text(date, format: .dateTime.month(.abbreviated).day().year().hour().minute())
+                            Text(date, format: .dateTime.month(.abbreviated).day().year())
+                            Text(date, format: .dateTime.month(.twoDigits).day(.twoDigits).year(.twoDigits))
+                        }
+                        .monospacedDigit()
+                        .lineLimit(1).foregroundStyle(.secondary)
+                        .opacity(model.disconnectedOfflineAvailability(for: item) == .cloudOnly ? 0.65 : 1)
+                        .help(date.formatted(date: .complete, time: .standard))
+                    }.width(min: 100, ideal: 135, max: 220)
+                    TableColumn("Size", sortUsing: DriveOrder(field: .size)) { item in
+                        let label = item.displaySize
+                        ViewThatFits(in: .horizontal) {
+                            Text(verbatim: label).fixedSize()
+                            Text(verbatim: item.compactSizeLabel()).minimumScaleFactor(0.85)
+                        }
+                        .monospacedDigit().lineLimit(1).foregroundStyle(.secondary)
+                        .opacity(model.disconnectedOfflineAvailability(for: item) == .cloudOnly ? 0.65 : 1)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .help(label)
+                        .accessibilityLabel(Text(verbatim: label))
+                    }.width(min: 60, ideal: 84, max: 124)
+                    TableColumn("Availability") { item in
+                        let availability = model.disconnectedOfflineAvailability(for: item)
+                        Text(availability.tableLabel)
+                            .lineLimit(1)
+                            .foregroundStyle(.secondary)
+                            .opacity(availability == .cloudOnly ? 0.8 : 1)
+                            .help(availability.tableLabel)
+                    }.width(min: 100, ideal: 180, max: 260)
                 }
-                .foregroundStyle(.secondary).lineLimit(1)
-                .help(label)
-                .accessibilityLabel(Text(verbatim: label))
-            }.width(min: 70, ideal: 100, max: 220)
-            TableColumn(model.query.section == .trash ? "Date deleted" : "Date modified", sortUsing: DriveOrder(field: .date)) { item in
-                let date = item.trashedAt ?? item.modified
-                ViewThatFits(in: .horizontal) {
-                    Text(date, format: .dateTime.month(.abbreviated).day().year().hour().minute())
-                    Text(date, format: .dateTime.month(.abbreviated).day().year())
-                    Text(date, format: .dateTime.month(.twoDigits).day(.twoDigits).year(.twoDigits))
+            } else {
+                Table(items, selection: $model.selection, sortOrder: $model.query.sortOrder) {
+                    TableColumn("Name", sortUsing: DriveOrder(field: .name)) { item in
+                        DriveTableNameCell(
+                            model: model,
+                            item: item,
+                            locationPath: model.query.showsLocation ? path(for: item) : nil
+                        )
+                    }.width(min: 145, ideal: 210)
+                    TableColumn("Kind", sortUsing: DriveOrder(field: .kind)) { item in
+                        let label = model.catalogIndex.typeLabel(for: item)
+                        ViewThatFits(in: .horizontal) {
+                            Text(verbatim: label).fixedSize()
+                            Text(verbatim: item.compactKindLabel)
+                        }
+                        .foregroundStyle(.secondary).lineLimit(1)
+                        .help(label)
+                        .accessibilityLabel(Text(verbatim: label))
+                    }.width(min: 70, ideal: 100, max: 220)
+                    TableColumn(model.query.section == .trash ? "Date deleted" : "Date modified", sortUsing: DriveOrder(field: .date)) { item in
+                        let date = item.trashedAt ?? item.modified
+                        ViewThatFits(in: .horizontal) {
+                            Text(date, format: .dateTime.month(.abbreviated).day().year().hour().minute())
+                            Text(date, format: .dateTime.month(.abbreviated).day().year())
+                            Text(date, format: .dateTime.month(.twoDigits).day(.twoDigits).year(.twoDigits))
+                        }
+                        .lineLimit(1).foregroundStyle(.secondary)
+                        .help(date.formatted(date: .complete, time: .standard))
+                    }.width(min: 100, ideal: 135, max: 220)
+                    TableColumn("Size", sortUsing: DriveOrder(field: .size)) { item in
+                        let label = item.displaySize
+                        ViewThatFits(in: .horizontal) {
+                            Text(verbatim: label).fixedSize()
+                            Text(verbatim: item.compactSizeLabel()).minimumScaleFactor(0.85)
+                        }
+                        .monospacedDigit().lineLimit(1).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .help(label)
+                        .accessibilityLabel(Text(verbatim: label))
+                    }.width(min: 60, ideal: 84, max: 124)
                 }
-                .lineLimit(1).foregroundStyle(.secondary)
-                .help(date.formatted(date: .complete, time: .standard))
-            }.width(min: 100, ideal: 135, max: 220)
-            TableColumn("Size", sortUsing: DriveOrder(field: .size)) { item in
-                let label = item.displaySize
-                ViewThatFits(in: .horizontal) {
-                    Text(verbatim: label).fixedSize()
-                    Text(verbatim: item.compactSizeLabel()).minimumScaleFactor(0.85)
-                }
-                .monospacedDigit().lineLimit(1).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .trailing)
-                .help(label)
-                .accessibilityLabel(Text(verbatim: label))
-            }.width(min: 60, ideal: 84, max: 124)
+            }
         }
         // Search adds a second line to file rows. Don't reuse AppKit's measured
         // rows across that transition, or recreate the table for every keystroke.
@@ -1370,7 +1422,11 @@ extension DriveWorkspace {
                   window.firstResponder === previous || window.firstResponder === window else { return }
             filesFocused = true
         }
-        .id(DriveTableLayout(section: model.query.section, showsLocation: model.query.showsLocation))
+        .id(DriveTableLayout(
+            section: model.query.section,
+            showsLocation: model.query.showsLocation,
+            isDisconnectedOfflineMode: model.isDisconnectedOfflineMode
+        ))
         .tableStyle(.inset(alternatesRowBackgrounds: false))
         .contextMenu(forSelectionType: UUID.self) { selected in
             if selected.isEmpty { addActions } else { actions(selected) }

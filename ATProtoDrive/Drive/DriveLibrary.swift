@@ -46,6 +46,10 @@ final class DriveLibrary {
         return replica
     }
 
+    func hasOfflineReplica(for accountID: String) -> Bool {
+        DriveReplica.hasLocalSnapshot(root: offlineRoot, account: accountID)
+    }
+
     func replica(forTeamSpaceURI spaceURI: String) -> DriveReplica {
         replica(for: TeamDriveMetadata.replicaKey(for: spaceURI))
     }

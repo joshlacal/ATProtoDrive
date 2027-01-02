@@ -669,6 +669,48 @@ struct DriveReplicaTests {
         #expect(try await replica.snapshot()?.catalog.items == initial.catalog.items)
     }
 
+    @Test func localSnapshotAndBlockAvailabilityDetectCachedAndCloudOnlyFiles() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let remote = DriveTestSpace().drive()
+        let first = try await DriveFiles.text("cached body", named: "Cached.txt", parent: nil, catalog: DriveCatalog(), storage: remote)
+        let cachedID = try #require(first.selection.first)
+        let second = try await DriveFiles.text("cloud only body", named: "Uncached.txt", parent: nil, catalog: first.catalog, storage: remote)
+        let uncachedID = try #require(second.selection.first)
+
+        let replica = DriveReplica(root: folder.root, account: owner)
+        #expect(!DriveReplica.hasLocalSnapshot(root: folder.root, account: owner))
+        #expect(!replica.hasLocalSnapshot)
+
+        let synced = try await replica.sync(with: remote, owner: owner, enable: true)
+        #expect(DriveReplica.hasLocalSnapshot(root: folder.root, account: owner))
+        #expect(replica.hasLocalSnapshot)
+
+        let allAvailable = await replica.localBlockAvailability(for: synced.catalog)
+        #expect(allAvailable == Set([cachedID, uncachedID]))
+
+        let uncachedVersion = try #require(synced.catalog.items[uncachedID]?.current)
+        let missingKey = try #require(uncachedVersion.blocks?.first)
+        let hash = DriveFormat.digest(Data(owner.utf8))
+        let blockURL = folder.root
+            .appendingPathComponent(hash, isDirectory: true)
+            .appendingPathComponent("Objects", isDirectory: true)
+            .appendingPathComponent(missingKey)
+        try FileManager.default.removeItem(at: blockURL)
+
+        let cachedVersion = try #require(synced.catalog.items[cachedID]?.current)
+        #expect(await replica.hasAllBlocksLocally(for: cachedVersion))
+        #expect(!(await replica.hasAllBlocksLocally(for: uncachedVersion)))
+
+        let partialAvailability = await replica.localBlockAvailability(for: synced.catalog)
+        #expect(partialAvailability.contains(cachedID))
+        #expect(!partialAvailability.contains(uncachedID))
+
+        await #expect(throws: DriveError.offline) {
+            _ = try await replica.get(missingKey)
+        }
+    }
+
     @Test func catalogLevelConflictPersistsAcrossInstancesBlocksRemovalAndClearsOnSync() async throws {
         let folder = try DriveTestDirectory()
         defer { folder.cleanUp() }

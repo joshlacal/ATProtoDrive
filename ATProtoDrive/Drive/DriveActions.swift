@@ -157,6 +157,10 @@ extension DriveWorkspace {
               model.query.section != .trash,
               item.fileExtension != DriveArchive.fileExtension,
               !model.hasModalOperation else { return }
+        if model.isDisconnectedOfflineMode && !model.isItemLocallyAvailable(item) {
+            model.recordError(DriveError.offline.localizedDescription, in: .workspace)
+            return
+        }
 
         if isMountedInFinder, isFinderDomainUserEnabled, let domainID = activeFinderDomainID {
             let controller = finderController
@@ -323,29 +327,44 @@ extension DriveWorkspace {
         let single = ids.count == 1 ? ids.first.flatMap { model.catalog.items[$0] } : nil
         let starred = ids.allSatisfy { model.catalog.items[$0]?.starred == true }
         if model.query.section == .trash {
-            Button("Restore", systemImage: "arrow.uturn.backward") { model.selection = ids; model.trashOrRestore() }
-            if model.canDelete, !ids.isEmpty {
-                Divider()
-                Button("Delete Permanently…", systemImage: "trash", role: .destructive) {
+            if !model.readOnly {
+                Button("Restore", systemImage: "arrow.uturn.backward") { model.selection = ids; model.trashOrRestore() }
+                if model.canDelete, !ids.isEmpty {
+                    Divider()
+                    Button("Delete Permanently…", systemImage: "trash", role: .destructive) {
+                        model.selection = ids
+                        model.deletion = .items(ids)
+                    }
+                }
+            } else {
+                Button("Get Info", systemImage: "info.circle") {
                     model.selection = ids
-                    model.deletion = .items(ids)
+                    session.isInspectorPresented = true
+                }
+                Button("Copy Path", systemImage: "doc.on.clipboard") {
+                    copyPath(for: ids)
                 }
             }
         } else {
+            let selectionHasUncached = model.selectionContainsUncachedItems(ids)
             if let single {
                 if single.isFolder {
                     Button("Open Folder", systemImage: "folder") { open(single) }
                 } else {
+                    let itemUnavailableOffline = model.isDisconnectedOfflineMode && !model.isItemLocallyAvailable(single)
                     if single.fileExtension == DriveArchive.fileExtension {
                         Button("Verify or Restore Backup…", systemImage: "lock.open") {
                             model.selection = ids
                             model.dialog = .openBackup(single)
                         }
+                        .disabled(itemUnavailableOffline)
                     } else {
                         Button("Quick Look", systemImage: "eye") { model.requestQuickLook(single) }
+                            .disabled(itemUnavailableOffline)
                         Button("Open With Default App", systemImage: "arrow.up.forward.app") {
                             openWithDefaultApp(single)
                         }
+                        .disabled(itemUnavailableOffline)
                     }
                     if single.canEditText && !model.readOnly {
                         Button("Edit Text…", systemImage: "square.and.pencil") { model.requestEdit(single) }
@@ -386,9 +405,12 @@ extension DriveWorkspace {
                 model.selection = ids
                 saveToFinder()
             }
+            .disabled(selectionHasUncached)
             Button("Back Up Selection…", systemImage: "lock.doc") { model.backUpSelection(ids) }
-            if model.account != nil {
+                .disabled(selectionHasUncached)
+            if model.account != nil || model.isDisconnectedOfflineMode {
                 Button("Copy to On My Mac", systemImage: "internaldrive") { model.selection = ids; model.copy(to: nil) }
+                    .disabled(selectionHasUncached)
             }
             if !accounts.accounts.isEmpty && (model.account == nil || model.readOnly) {
                 Menu("Copy to My Drive", systemImage: "icloud") {
@@ -396,6 +418,7 @@ extension DriveWorkspace {
                         Button(account.handle) { model.selection = ids; model.copy(to: account) }
                     }
                 }
+                .disabled(selectionHasUncached)
             }
             if !model.readOnly && !accounts.accounts.isEmpty {
                 if let single, single.isFolder, model.account != nil {

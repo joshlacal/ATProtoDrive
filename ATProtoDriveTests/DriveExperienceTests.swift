@@ -4128,6 +4128,91 @@ extension DriveExperienceTests {
             "Found unlabeled icon-only Button/Menu controls:\n\(violations.joined(separator: "\n"))"
         )
     }
+
+    @MainActor
+    @Test("disconnected offline DriveBrowser loads local replica read-only and blocks mutations and uncached reads")
+    func disconnectedOfflineBrowserLoadsReplicaReadOnlyAndDistinguishesCachedFromCloudOnly() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let owner = "did:plc:disconnectedoffline001"
+        let library = DriveLibrary(root: folder.root)
+        let remote = DriveTestSpace().drive()
+
+        var initialCatalog = DriveCatalog()
+        let docsFolderID = try initialCatalog.createFolder(named: "Docs", parent: nil)
+        let cachedResult = try await DriveFiles.text("cached content", named: "Cached.txt", parent: docsFolderID,
+                                                     catalog: initialCatalog, storage: remote)
+        let cachedID = try #require(cachedResult.selection.first)
+        let cloudOnlyResult = try await DriveFiles.text("cloud content", named: "CloudOnly.txt", parent: docsFolderID,
+                                                        catalog: cachedResult.catalog, storage: remote)
+        let cloudOnlyID = try #require(cloudOnlyResult.selection.first)
+
+        let replica = library.replica(for: owner)
+        #expect(!library.hasOfflineReplica(for: owner))
+        let synced = try await replica.sync(with: remote, owner: owner, enable: true)
+        #expect(library.hasOfflineReplica(for: owner))
+        #expect(!library.hasOfflineReplica(for: "did:plc:missingreplica"))
+
+        let missingKey = try #require(synced.catalog.items[cloudOnlyID]?.current?.blocks?.first)
+        let replicaHash = DriveFormat.digest(Data(owner.utf8))
+        let missingBlockURL = folder.root
+            .appendingPathComponent("Offline", isDirectory: true)
+            .appendingPathComponent(replicaHash, isDirectory: true)
+            .appendingPathComponent("Objects", isDirectory: true)
+            .appendingPathComponent(missingKey)
+        try FileManager.default.removeItem(at: missingBlockURL)
+
+        let disconnected = AccountStore.DisconnectedAccount(
+            id: owner,
+            handle: "alice.test",
+            authMode: .cab,
+            reason: .missingSession
+        )
+        let browser = DriveBrowser(
+            storage: replica,
+            library: library,
+            queue: .inMemory(),
+            readOnly: true,
+            disconnectedAccount: disconnected,
+            locksRoot: folder.root.appendingPathComponent("locks"),
+            syncStateRoot: folder.root.appendingPathComponent("sync-state")
+        )
+        await browser.load(synchronize: false)
+
+        #expect(browser.isDisconnectedOfflineMode)
+        #expect(browser.readOnly)
+        #expect(browser.hasLocalContent)
+        #expect(browser.catalog.items.count == 3)
+
+        let cachedItem = try #require(browser.catalog.items[cachedID])
+        let cloudOnlyItem = try #require(browser.catalog.items[cloudOnlyID])
+        let docsFolder = try #require(browser.catalog.items[docsFolderID])
+
+        #expect(browser.disconnectedOfflineAvailability(for: cachedItem) == .cached)
+        #expect(browser.disconnectedOfflineAvailability(for: cloudOnlyItem) == .cloudOnly)
+        #expect(browser.disconnectedOfflineAvailability(for: docsFolder) == .partiallyCached)
+        #expect(browser.isItemLocallyAvailable(cachedItem))
+        #expect(!browser.isItemLocallyAvailable(cloudOnlyItem))
+        #expect(!browser.selectionContainsUncachedItems([cachedID]))
+        #expect(browser.selectionContainsUncachedItems([cloudOnlyID]))
+        #expect(browser.selectionContainsUncachedItems([docsFolderID]))
+
+        // Mutations remain blocked while disconnected.
+        browser.createFolder(named: "ShouldNotCreate")
+        #expect(browser.catalog.items.count == 3)
+
+        // Quick Look on an uncached file records a clear offline error rather than failing silently.
+        let opened = browser.quickLookPopOut(cloudOnlyItem)
+        #expect(!opened)
+        #expect(browser.error != nil)
+
+        // Workspace navigation preserves the disconnected account source and folder path.
+        let session = BrowserSession(selectedSource: .account(did: owner, destination: .drive))
+        DriveWorkspace.applyWorkspaceNavigate(docsFolderID, section: .files, selecting: cachedID, model: browser, session: session)
+        #expect(session.selectedSource == .account(did: owner, destination: .drive))
+        #expect(session.path?.driveFolder == docsFolderID)
+        #expect(session.path?.driveSelection == cachedID)
+    }
 }
 
 private enum VoiceOverIconControlAudit {
