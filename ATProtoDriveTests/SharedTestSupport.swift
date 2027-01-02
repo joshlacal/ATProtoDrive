@@ -8,6 +8,7 @@ import PetrelCore
 /// Polls an async condition until it returns `true` or `timeout` elapses.
 @discardableResult
 func waitUntil(
+    isolation: isolated (any Actor)? = #isolation,
     timeout: Duration = .seconds(5),
     pollInterval: Duration = .milliseconds(10),
     condition: () async -> Bool
