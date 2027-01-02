@@ -988,8 +988,8 @@ struct DriveMenuBarView: View {
             .foregroundStyle(.secondary)
             .lineLimit(1)
 
-            Button("Finder Sync Settings…") {
-                openFinderSettings()
+            Button("Finder & Sync…") {
+                openFinderWorkspace()
             }
             .buttonStyle(.plain)
             .font(.callout)
@@ -1030,12 +1030,9 @@ struct DriveMenuBarView: View {
         }
     }
 
-    private func openFinderSettings() {
-        if let url = DriveFinderController.deepLinkURL(action: "settings", path: "finder") {
-            openAppRoute(url, fallbackOpenSettings: true)
-        } else {
-            openSettingsFallback()
-        }
+    private func openFinderWorkspace() {
+        let url = DriveDeepLink.finderSyncURL()
+        openAppRoute(url, fallbackOpenSettings: true)
     }
 
     private func openAppRoute(_ url: URL, fallbackOpenSettings: Bool = false) {

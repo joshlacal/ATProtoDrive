@@ -409,6 +409,13 @@ private struct BrowserSceneRoot: View {
             NSApp.activate(ignoringOtherApps: true)
             openSettings()
 
+        case .finderSync(let domainID, let connectAccount):
+            DriveAppCoordinator.activateMainWindow(openWindow: openWindow)
+            session.openFinderSyncUtility(
+                selectingDomainID: domainID,
+                showConnectAccount: connectAccount
+            )
+
         case .reconnect(let accountDID):
             DriveAppCoordinator.activateMainWindow(openWindow: openWindow)
             let resolvedDID = accountDID
@@ -931,7 +938,9 @@ struct DriveSettingsView: View {
                 }
                 .tag(DriveSettingsTab.general)
 
-            DriveFinderSettingsTab()
+            DriveFinderSettingsTab(openMainWindow: {
+                DriveAppCoordinator.activateMainWindow(openWindow: openWindow)
+            })
                 .tabItem {
                     Label(DriveSettingsTab.finder.title, systemImage: DriveSettingsTab.finder.symbolName)
                 }
@@ -1025,6 +1034,8 @@ private struct DriveGeneralSettingsTab: View {
 private struct DriveFinderSettingsTab: View {
     @Environment(AccountStore.self) private var accountStore
     @Environment(DriveFinderController.self) private var finderController
+    @Environment(DriveAppCoordinator.self) private var appCoordinator
+    let openMainWindow: () -> Void
     @State private var isSyncingAll = false
 
     private var allPaused: Bool {
@@ -1051,6 +1062,25 @@ private struct DriveFinderSettingsTab: View {
                         Image(systemName: "info.circle")
                             .foregroundStyle(DriveTheme.systemAccent)
                     }
+                }
+            }
+
+            Section {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Finder & Sync Workspace")
+                            .font(.callout.weight(.medium))
+                        Text("Inspect local cache footprint, evict copies, re-index Finder, and clean up stale domains in the main window.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 8)
+                    Button("Open Finder & Sync…") {
+                        openMainWindow()
+                        appCoordinator.dispatch(.finderSync(domainID: nil, connectAccount: false))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                 }
             }
 
@@ -1273,8 +1303,12 @@ private struct DriveFinderSettingsTab: View {
 
     private func teamDriveRow(_ team: DrivePersistedTeamDriveRecord) -> some View {
         let domainID = finderController.domainID(forTeamSpaceURI: team.spaceURI)
+        let mounted = finderController.isMounted(forTeamSpaceURI: team.spaceURI)
+        let paused = finderController.isPaused(accountDID: team.accountDID)
         let status = finderController.status(forTeamSpaceURI: team.spaceURI)
-        let state = status?.state ?? .upToDate
+        let effectiveState: DriveSyncHealthState = paused ? .paused : (status?.state ?? .upToDate)
+        let busy = finderController.busyDomainIDs.contains(domainID)
+        let account = accountStore.account(for: team.accountDID)
         return HStack(spacing: 10) {
             Image(systemName: "person.3")
                 .foregroundStyle(.secondary)
@@ -1284,17 +1318,41 @@ private struct DriveFinderSettingsTab: View {
                     .font(.body.weight(.medium))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Text("Team Drive · \(state.displayLabel)")
+                Text("Team Drive · \(effectiveState.displayLabel)")
                     .font(.caption)
-                    .foregroundStyle(healthColor(for: state))
+                    .foregroundStyle(healthColor(for: effectiveState))
             }
             Spacer(minLength: 8)
-            if !finderController.isDisabled {
+            if mounted && !finderController.isDisabled {
+                Button(paused ? "Resume" : "Pause") {
+                    Task { await finderController.setAccountSyncPaused(!paused, did: team.accountDID) }
+                }
+                .controlSize(.small)
+
                 Button("Open") {
                     Task { await finderController.openInFinder(domainID: domainID) }
                 }
                 .controlSize(.small)
             }
+            if busy {
+                ProgressView().controlSize(.small)
+            }
+            Toggle("", isOn: Binding(
+                get: { mounted },
+                set: { enabled in
+                    Task {
+                        await finderController.setTeamDriveFinderEnabled(
+                            enabled,
+                            teamRecord: team,
+                            account: account
+                        )
+                    }
+                }
+            ))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .disabled(finderController.isDisabled || busy)
         }
     }
 
@@ -1319,7 +1377,6 @@ private struct DriveAccountsSettingsTab: View {
     @Environment(DriveAppCoordinator.self) private var appCoordinator
     @Environment(TransferQueue.self) private var transferQueue: TransferQueue?
     let openMainWindow: () -> Void
-    @State private var isAddAccountSheetPresented = false
     @State private var retryingRestoreDIDs: Set<String> = []
     @State private var reconnectingDIDs: Set<String> = []
     @State private var removingDIDs: Set<String> = []
@@ -1508,9 +1565,17 @@ private struct DriveAccountsSettingsTab: View {
                 }
 
                 HStack {
+                    Button("Manage in Finder & Sync…") {
+                        openMainWindow()
+                        appCoordinator.dispatch(.finderSync(domainID: nil, connectAccount: false))
+                    }
+                    .controlSize(.small)
+
                     Spacer()
-                    Button("Sign In to ATProto Account…", systemImage: "person.badge.plus") {
-                        isAddAccountSheetPresented = true
+
+                    Button("Connect Account in Workspace…", systemImage: "person.badge.plus") {
+                        openMainWindow()
+                        appCoordinator.dispatch(.finderSync(domainID: nil, connectAccount: true))
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -1565,18 +1630,6 @@ private struct DriveAccountsSettingsTab: View {
             Text(ServerAndAccountView.removeConfirmationMessage(
                 for: target.handle.isEmpty ? target.id : target.handle
             ))
-        }
-        .sheet(isPresented: $isAddAccountSheetPresented) {
-            AddAccountView { did, _ in
-                openMainWindow()
-                appCoordinator.dispatch(.reveal(
-                    target: DriveDeepLinkTarget(accountDID: did),
-                    folderID: nil,
-                    itemID: nil,
-                    section: "files"
-                ))
-            }
-            .environment(accountStore)
         }
     }
 

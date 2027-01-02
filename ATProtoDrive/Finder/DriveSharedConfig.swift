@@ -556,6 +556,18 @@ enum DriveDeepLink: Sendable {
         return buildURL(host: "settings", path: path, queryItems: [])
     }
 
+    static func finderSyncURL(
+        domainID: String? = nil,
+        connectAccount: Bool = false
+    ) -> URL {
+        var items: [URLQueryItem] = []
+        appendNonEmpty("domain", domainID, to: &items)
+        if connectAccount {
+            items.append(URLQueryItem(name: "connect", value: "1"))
+        }
+        return buildURL(host: "finder-sync", path: nil, queryItems: items)
+    }
+
     private static func appendNonEmpty(_ name: String, _ value: String?, to items: inout [URLQueryItem]) {
         guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return }
         items.append(URLQueryItem(name: name, value: value))

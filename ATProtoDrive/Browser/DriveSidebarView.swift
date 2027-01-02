@@ -269,6 +269,14 @@ public enum DriveSidebarProjection {
             }
         }
 
+        // Utilities section: anchored Finder & Sync utility workspace
+        result.append(DriveSidebarRow(
+            source: .global(.finderSync),
+            title: "Finder & Sync",
+            symbolName: "arrow.triangle.2.circlepath",
+            section: .utilities
+        ))
+
         return result
     }
 
@@ -529,6 +537,15 @@ public struct DriveSidebarView: View {
                     }
                 }
             }
+
+            let utilityRows = rows.filter { $0.section == .utilities }
+            if !utilityRows.isEmpty {
+                Section("Utilities") {
+                    ForEach(utilityRows) { row in
+                        rowView(for: row)
+                    }
+                }
+            }
         }
         .listStyle(.sidebar)
         .onChange(of: session.selectedSource, initial: true) { _, selectedSource in
@@ -647,15 +664,17 @@ public struct DriveSidebarView: View {
             dropTarget: session.activeDriveDropTarget,
             finderBadge: finderInfo?.badge,
             onOpenInFinder: finderInfo?.openInFinder,
-            onOpenFinderSettings: finderInfo != nil ? {
-                appCoordinator?.prepareSettings(tab: .finder)
-                openSettings()
-            } : nil
+            onOpenFinderSettings: finderInfo.map { info in
+                {
+                    session.openFinderSyncUtility(selectingDomainID: info.domainID)
+                }
+            }
         )
         .tag(row.source)
     }
 
     private struct SidebarFinderRowInfo {
+        let domainID: String
         let badge: DriveSidebarFinderBadge?
         let openInFinder: (() -> Void)?
     }
@@ -677,6 +696,7 @@ public struct DriveSidebarView: View {
                 pendingCount: 0
             )
             return SidebarFinderRowInfo(
+                domainID: domainID,
                 badge: badge,
                 openInFinder: mounted ? {
                     Task { await finderController.openInFinder(domainID: domainID) }
@@ -698,6 +718,7 @@ public struct DriveSidebarView: View {
                 pendingCount: status?.pendingChangesCount ?? 0
             )
             return SidebarFinderRowInfo(
+                domainID: domainID,
                 badge: badge,
                 openInFinder: mounted ? {
                     Task { await finderController.openInFinder(domainID: domainID) }

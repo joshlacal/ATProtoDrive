@@ -95,6 +95,7 @@
 		B10000000000000000000064 /* PublicRepositoryServiceTestDouble.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000054 /* PublicRepositoryServiceTestDouble.swift */; };
 		B10000000000000000000065 /* PublicRecordStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000055 /* PublicRecordStoreTests.swift */; };
 		B10000000000000000000066 /* DriveSidebarTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000056 /* DriveSidebarTests.swift */; };
+		E70000000000000000000B12 /* DriveFinderSyncUtilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E70000000000000000000B11 /* DriveFinderSyncUtilityTests.swift */; };
 		E90000000000000000000024 /* OmniPaletteTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E90000000000000000000014 /* OmniPaletteTests.swift */; };
 		B10000000000000000000067 /* RecentRepositoryStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000057 /* RecentRepositoryStoreTests.swift */; };
 		B10000000000000000000068 /* PublicBrowserPresentationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000058 /* PublicBrowserPresentationTests.swift */; };
@@ -207,6 +208,7 @@
 		E70000000000000000000184 /* DriveBackgroundSyncRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = E70000000000000000000181 /* DriveBackgroundSyncRunner.swift */; };
 		E70000000000000000000192 /* DriveFinderController.swift in Sources */ = {isa = PBXBuildFile; fileRef = E70000000000000000000191 /* DriveFinderController.swift */; };
 		E700000000000000000001A2 /* DriveFinderStatusPopover.swift in Sources */ = {isa = PBXBuildFile; fileRef = E700000000000000000001A1 /* DriveFinderStatusPopover.swift */; };
+		E70000000000000000000B02 /* DriveFinderSyncUtilityView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E70000000000000000000B01 /* DriveFinderSyncUtilityView.swift */; };
 		E700000000000000000001B2 /* DriveMenuBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E700000000000000000001B1 /* DriveMenuBarView.swift */; };
 		E70000000000000000000302 /* ATProtoDriveFileProviderExtension.swift in Sources */ = {isa = PBXBuildFile; fileRef = E70000000000000000000301 /* ATProtoDriveFileProviderExtension.swift */; };
 		E70000000000000000000306 /* badge-pending.png in Resources */ = {isa = PBXBuildFile; fileRef = E70000000000000000000305 /* badge-pending.png */; };
@@ -437,6 +439,7 @@
 		B10000000000000000000054 /* PublicRepositoryServiceTestDouble.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicRepositoryServiceTestDouble.swift; sourceTree = "<group>"; };
 		B10000000000000000000055 /* PublicRecordStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicRecordStoreTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000056 /* DriveSidebarTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveSidebarTests.swift; sourceTree = "<group>"; };
+		E70000000000000000000B11 /* DriveFinderSyncUtilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveFinderSyncUtilityTests.swift; sourceTree = "<group>"; };
 		E90000000000000000000014 /* OmniPaletteTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniPaletteTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000057 /* RecentRepositoryStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecentRepositoryStoreTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000058 /* PublicBrowserPresentationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicBrowserPresentationTests.swift; sourceTree = "<group>"; };
@@ -537,6 +540,7 @@
 		E70000000000000000000181 /* DriveBackgroundSyncRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveBackgroundSyncRunner.swift; sourceTree = "<group>"; };
 		E70000000000000000000191 /* DriveFinderController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveFinderController.swift; sourceTree = "<group>"; };
 		E700000000000000000001A1 /* DriveFinderStatusPopover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveFinderStatusPopover.swift; sourceTree = "<group>"; };
+		E70000000000000000000B01 /* DriveFinderSyncUtilityView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveFinderSyncUtilityView.swift; sourceTree = "<group>"; };
 		E700000000000000000001B1 /* DriveMenuBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveMenuBarView.swift; sourceTree = "<group>"; };
 		E70000000000000000000301 /* ATProtoDriveFileProviderExtension.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ATProtoDriveFileProviderExtension.swift; sourceTree = "<group>"; };
 		E70000000000000000000303 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -817,6 +821,7 @@
 				B10000000000000000000054 /* PublicRepositoryServiceTestDouble.swift */,
 				B10000000000000000000055 /* PublicRecordStoreTests.swift */,
 				B10000000000000000000056 /* DriveSidebarTests.swift */,
+				E70000000000000000000B11 /* DriveFinderSyncUtilityTests.swift */,
 				E90000000000000000000014 /* OmniPaletteTests.swift */,
 				B10000000000000000000057 /* RecentRepositoryStoreTests.swift */,
 				B10000000000000000000058 /* PublicBrowserPresentationTests.swift */,
@@ -1078,6 +1083,7 @@
 				E70000000000000000000181 /* DriveBackgroundSyncRunner.swift */,
 				E70000000000000000000191 /* DriveFinderController.swift */,
 				E700000000000000000001A1 /* DriveFinderStatusPopover.swift */,
+				E70000000000000000000B01 /* DriveFinderSyncUtilityView.swift */,
 				E700000000000000000001B1 /* DriveMenuBarView.swift */,
 			);
 			path = Finder;
@@ -1417,6 +1423,7 @@
 				E70000000000000000000182 /* DriveBackgroundSyncRunner.swift in Sources */,
 				E70000000000000000000192 /* DriveFinderController.swift in Sources */,
 				E700000000000000000001A2 /* DriveFinderStatusPopover.swift in Sources */,
+				E70000000000000000000B02 /* DriveFinderSyncUtilityView.swift in Sources */,
 				E700000000000000000001B2 /* DriveMenuBarView.swift in Sources */,
 				3E128D3B2BA3F48B03E8DF54 /* DriveUsage.swift in Sources */,
 				E90000000000000000000102 /* DriveWorkspaceLensViews.swift in Sources */,
@@ -1603,6 +1610,7 @@
 				B10000000000000000000064 /* PublicRepositoryServiceTestDouble.swift in Sources */,
 				B10000000000000000000065 /* PublicRecordStoreTests.swift in Sources */,
 				B10000000000000000000066 /* DriveSidebarTests.swift in Sources */,
+				E70000000000000000000B12 /* DriveFinderSyncUtilityTests.swift in Sources */,
 				E90000000000000000000024 /* OmniPaletteTests.swift in Sources */,
 				B10000000000000000000067 /* RecentRepositoryStoreTests.swift in Sources */,
 				B10000000000000000000068 /* PublicBrowserPresentationTests.swift in Sources */,

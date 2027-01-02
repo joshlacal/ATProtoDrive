@@ -130,6 +130,7 @@ public struct ContentBrowserView: View {
             .appendingPathComponent("ATProtoDrive-PreviewBackups", isDirectory: true)
     )
     @Environment(DriveLibrary.self) private var driveLibrary
+    @Environment(DriveFinderController.self) private var finderController: DriveFinderController?
     @State private var spacesRefreshToken: Int = 0
     @State private var overviewRefreshToken: Int = 0
     @State private var privateStateRefreshToken: Int = 0
@@ -212,6 +213,11 @@ public struct ContentBrowserView: View {
 
     private var currentRefreshAction: BrowserRefreshAction? {
         if session.selectedSource?.isDrive == true { return session.driveRefreshAction }
+        if session.selectedSource == .global(.finderSync), let finderController {
+            return BrowserRefreshAction {
+                await finderController.refresh()
+            }
+        }
         if session.selectedSource == .global(.recovery) {
             return BrowserRefreshAction {
                 driveLibrary.backupsChanged()
@@ -433,6 +439,8 @@ public struct ContentBrowserView: View {
                             transferQueue: activeTransferQueue,
                             accountScope: activityAccountScopeBinding
                         )
+                    case .finderSync:
+                        DriveFinderSyncUtilityView(session: session)
                     case .openPublicRepository:
                         Color.clear
                             .onAppear {

@@ -6,12 +6,16 @@ import SwiftUI
 
 @Suite("Drive sidebar")
 struct DriveSidebarTests {
-    @Test("default sidebar omits utility placeholder rows and shows On My Mac library rows")
+    @Test("default sidebar shows On My Mac library rows and Finder & Sync utility without placeholder rows")
     func noAccountUtilities() {
         let defaultRows = DriveSidebarProjection.rows(accounts: [], openedRepositories: [])
-        #expect(defaultRows.count == 6)
-        #expect(defaultRows.allSatisfy { $0.section == .library })
-        #expect(!defaultRows.contains { $0.section == .utilities })
+        #expect(defaultRows.count == 7)
+        let libraryRows = defaultRows.filter { $0.section == .library }
+        let utilityRows = defaultRows.filter { $0.section == .utilities }
+        #expect(libraryRows.count == 6)
+        #expect(utilityRows.count == 1)
+        #expect(utilityRows.first?.source == .global(.finderSync))
+        #expect(utilityRows.first?.title == "Finder & Sync")
         #expect(!defaultRows.contains { $0.source == .global(.openPublicRepository) })
         #expect(!defaultRows.contains { $0.source == .global(.openSpace) })
         #expect(!defaultRows.contains { $0.source == .global(.addAccount) })
@@ -81,7 +85,7 @@ struct DriveSidebarTests {
         #expect(!rows.contains { $0.accountDestination == .backups })
         #expect(!rows.contains { $0.accountDestination == .activity })
         #expect(!rows.contains { $0.section == .openedAndRecent })
-        #expect(!rows.contains { $0.section == .utilities })
+        #expect(rows.filter { $0.section == .utilities }.map(\.source) == [.global(.finderSync)])
     }
 
     @Test("developer tools mode reveals protocol destinations while consolidating Backups and Activity to global hubs")

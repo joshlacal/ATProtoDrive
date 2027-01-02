@@ -1039,6 +1039,48 @@ final class DriveFinderController {
         }
     }
 
+    func setTeamDriveFinderEnabled(
+        _ enabled: Bool,
+        teamRecord: DrivePersistedTeamDriveRecord,
+        account: AccountStore.Account?
+    ) async {
+        guard !isDisabled else { return }
+        if enabled {
+            guard let account else {
+                lastError = "Reconnect \(config.accountHandles[teamRecord.accountDID] ?? teamRecord.accountDID) to mount \(teamRecord.displayName)."
+                return
+            }
+            let meta = TeamDriveMetadata(
+                spaceURI: teamRecord.spaceURI,
+                groupDID: teamRecord.groupDID,
+                groupHandle: nil,
+                groupDisplayName: teamRecord.displayName,
+                driveName: teamRecord.displayName,
+                roleGrants: [],
+                publicRead: false,
+                unlisted: true
+            )
+            await setTeamDriveFinderEnabled(true, drive: meta, account: account)
+            return
+        }
+
+        let id = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: teamRecord.spaceURI)
+        busyDomainIDs.insert(id)
+        lastError = nil
+        defer { busyDomainIDs.remove(id) }
+
+        do {
+            try await removeDomainIfPresent(rawID: id)
+            config = try await configStore.updateConfig { cfg in
+                cfg.enabledTeamDrives.removeAll { $0.spaceURI == teamRecord.spaceURI }
+            }
+            signalLedger.record(.configDidChange, scope: .domain(id))
+            await refresh()
+        } catch {
+            lastError = DriveBrowser.describe(error)
+        }
+    }
+
     /// Unmounts a personal Finder domain before removing its shared local replica.
     /// Throws on failure so callers abort trashing without losing local state.
     func unmountAccountForOfflineRemoval(account: AccountStore.Account) async throws {
@@ -1243,6 +1285,28 @@ final class DriveFinderController {
         library.changed(account.id)
         await handleVaultUnlocked(did: account.id)
         await syncNow(account: account)
+    }
+
+    func unlockTeamVault(
+        teamRecord: DrivePersistedTeamDriveRecord,
+        account: AccountStore.Account,
+        recoveryCode: String
+    ) async throws {
+        guard !isDisabled else { return }
+        let id = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: teamRecord.spaceURI)
+        busyDomainIDs.insert(id)
+        lastError = nil
+        defer { busyDomainIDs.remove(id) }
+
+        let trimmed = recoveryCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let replica = library.replica(forTeamSpaceURI: teamRecord.spaceURI)
+        let ref = try SpaceRef(uriString: teamRecord.spaceURI)
+        let calls = DriveV3ClientCalls(client: account.client, did: account.id)
+        let storage = try TeamDriveStorage(space: ref, groupDID: teamRecord.groupDID, calls: calls, replica: replica)
+        try await storage.unlock(with: trimmed)
+        library.changed(replica.ownerKey)
+        await handleVaultUnlocked(teamSpaceURI: teamRecord.spaceURI)
+        await syncNow(teamRecord: teamRecord, account: account)
     }
 
     func setPollInterval(_ seconds: Int) async {
