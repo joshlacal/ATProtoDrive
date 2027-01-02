@@ -2207,4 +2207,97 @@ struct DriveComparisonSessionTests {
             Issue.record("Expected fresh text diff to remain active")
         }
     }
+
+    @MainActor
+    @Test func studioDraftRecoveryStoreWritesRestoresAndClearsLifecycle() throws {
+        // Test and fixture environments disable the default Application Support recovery store.
+        let testDefault = StudioDraftRecoveryStore.makeDefault(
+            environment: ["XCTestConfigurationFilePath": "/tmp/test.xctestconfiguration"]
+        )
+        #expect(!testDefault.isEnabled)
+        let fixtureDefault = StudioDraftRecoveryStore.makeDefault(
+            environment: ["ATPROTODRIVE_FIXTURE_MODE": "drive"]
+        )
+        #expect(!fixtureDefault.isEnabled)
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ATProtoDrive-RecoveryTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = StudioDraftRecoveryStore(directory: tempDir, debounceNanoseconds: 0)
+        #expect(store.isEnabled)
+
+        // Document Studio recovery lifecycle.
+        let item = DriveItem(parent: nil, name: "Plan.md", kind: .file, date: Date())
+        let draft = DriveTextDraft(item: item, value: "original body", recoveryStore: store)
+        #expect(draft.pendingRecoverySnapshot == nil)
+        draft.text = "unsaved edits before crash"
+        let savedDocSnapshot = try #require(store.loadSnapshot(forKey: draft.recoveryKey))
+        #expect(savedDocSnapshot.content == "unsaved edits before crash")
+
+        let reopenedDraft = DriveTextDraft(item: item, value: "original body", recoveryStore: store)
+        #expect(reopenedDraft.pendingRecoverySnapshot?.content == "unsaved edits before crash")
+        reopenedDraft.restoreRecoveredDraft()
+        #expect(reopenedDraft.text == "unsaved edits before crash")
+        #expect(reopenedDraft.pendingRecoverySnapshot == nil)
+
+        reopenedDraft.markSaved(item: item, value: reopenedDraft.text)
+        #expect(store.loadSnapshot(forKey: reopenedDraft.recoveryKey) == nil)
+
+        reopenedDraft.text = "another unsaved edit"
+        #expect(store.loadSnapshot(forKey: reopenedDraft.recoveryKey) != nil)
+        reopenedDraft.revert()
+        #expect(store.loadSnapshot(forKey: reopenedDraft.recoveryKey) == nil)
+
+        // Record Studio recovery lifecycle.
+        let recordURI = "at://did:plc:example/app.bsky.feed.post/3ktest"
+        let initialJSON = "{\"$type\":\"app.bsky.feed.post\",\"text\":\"hello\"}"
+        let recordSession = RecordStudioSession(
+            collection: "app.bsky.feed.post",
+            rkey: "3ktest",
+            isEditing: true,
+            baseCID: "bafy-initial",
+            recordURI: recordURI,
+            initialJSON: initialJSON,
+            diffDebounceNanoseconds: 0,
+            recoveryStore: store
+        )
+        let editedJSON = "{\"$type\":\"app.bsky.feed.post\",\"text\":\"recovered text\"}"
+        recordSession.updateRawJSON(editedJSON)
+        let savedRecordSnapshot = try #require(store.loadSnapshot(forKey: recordSession.recoveryKey))
+        #expect(savedRecordSnapshot.content == editedJSON)
+
+        let reopenedRecord = RecordStudioSession(
+            collection: "app.bsky.feed.post",
+            rkey: "3ktest",
+            isEditing: true,
+            baseCID: "bafy-initial",
+            recordURI: recordURI,
+            initialJSON: initialJSON,
+            diffDebounceNanoseconds: 0,
+            recoveryStore: store
+        )
+        #expect(reopenedRecord.pendingRecoverySnapshot?.content == editedJSON)
+        reopenedRecord.restoreRecoveredDraft()
+        #expect(reopenedRecord.workingJSON == editedJSON)
+
+        reopenedRecord.markSaved(cid: "bafy-saved")
+        #expect(store.loadSnapshot(forKey: reopenedRecord.recoveryKey) == nil)
+
+        reopenedRecord.updateRawJSON("{\"$type\":\"app.bsky.feed.post\",\"text\":\"discard me\"}")
+        #expect(store.loadSnapshot(forKey: reopenedRecord.recoveryKey) != nil)
+        reopenedRecord.requestTransition { }
+        reopenedRecord.confirmPendingTransition()
+        #expect(store.loadSnapshot(forKey: reopenedRecord.recoveryKey) == nil)
+
+        // Discarding via BrowserSession.activeDirtyEditor (used by AppLifecycleCoordinator) clears recovery drafts.
+        let browserSession = BrowserSession()
+        var closedRecordStudio = false
+        browserSession.registerActiveStudio(reopenedRecord, onClose: { closedRecordStudio = true })
+        reopenedRecord.updateRawJSON("{\"$type\":\"app.bsky.feed.post\",\"text\":\"discard via window close\"}")
+        #expect(store.loadSnapshot(forKey: reopenedRecord.recoveryKey) != nil)
+        let dirtyRecord = try #require(browserSession.activeDirtyEditor)
+        dirtyRecord.discard()
+        #expect(closedRecordStudio)
+        #expect(store.loadSnapshot(forKey: reopenedRecord.recoveryKey) == nil)
+    }
 }

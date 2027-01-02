@@ -3986,6 +3986,9 @@ final class DriveBrowser {
         pendingStageTransition = nil
         let discardLockEdits = pendingLockDiscardingPendingEdits
         pendingLockDiscardingPendingEdits = false
+        if case .document(let draft) = stage {
+            draft.clearRecoveryDraft()
+        }
         performStageTransition(transition, discardingLockEdits: discardLockEdits)
     }
 

@@ -109,6 +109,11 @@ public struct RecordDocumentStudio: View {
                 Divider()
             }
 
+            if let recovered = session.pendingRecoverySnapshot {
+                recoveryDraftBanner(recovered)
+                Divider()
+            }
+
             if let conflict = session.conflictMessage {
                 conflictBanner(message: conflict)
                 Divider()
@@ -1199,6 +1204,30 @@ public struct RecordDocumentStudio: View {
                 session.apiError = "Blob upload failed: \(error.localizedDescription)"
             }
         }
+    }
+
+    @ViewBuilder
+    private func recoveryDraftBanner(_ snapshot: StudioRecoveryDraftSnapshot) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "clock.arrow.circlepath")
+                .foregroundStyle(DriveTheme.systemAccent)
+            Text("Recovered unsaved draft from \(snapshot.updatedAt.formatted(date: .abbreviated, time: .shortened)).")
+                .font(.callout)
+            Spacer(minLength: 0)
+            Button("Discard") {
+                session.discardRecoveredDraft()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            Button("Restore Draft") {
+                session.restoreRecoveredDraft()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
+        .padding(.vertical, 8)
+        .background(DriveTheme.subtleSurfaceFill)
     }
 
     @discardableResult
