@@ -1713,8 +1713,8 @@ struct DriveEncryptedSpaceTests {
         let sharedStore = InMemoryDriveVaultKeyStore()
         let code = try DriveSpaceCipher.generateRecoveryCode()
 
-        let windowAStorage = server.makeStorage(spaceURI: spaceURI, vaultStore: sharedStore)
-        let windowBStorage = server.makeStorage(spaceURI: spaceURI, vaultStore: sharedStore)
+        let windowAStorage = server.makeStorage(spaceURI: spaceURI, vaultStore: sharedStore, lockRegistry: .shared)
+        let windowBStorage = server.makeStorage(spaceURI: spaceURI, vaultStore: sharedStore, lockRegistry: .shared)
         try await windowAStorage.initializeEncryption(recoveryCode: code)
         let seeded = try await DriveFiles.text("Confidential draft", named: "Plan.md", parent: nil, catalog: windowAStorage.load(), storage: windowAStorage)
         let itemID = try #require(seeded.selection.first)
