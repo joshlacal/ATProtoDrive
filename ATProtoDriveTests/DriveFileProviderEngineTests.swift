@@ -1841,5 +1841,145 @@ struct DriveFileProviderEngineTests {
         #expect(!finalItem.isUploading)
         #expect(finalItem.isUploaded)
     }
+
+    @Test func noOpEnumerateChangesSkipsOfflineAvailabilityAndListDecodes() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let host = DriveV3FakeHost()
+        let owner = "did:plc:noop-changes"
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let desk = try DriveV3Desk(host, in: dir.root, code: code)
+        let storage = try desk.storage()
+        _ = try await storage.create(recoveryCode: code)
+        _ = try await DriveFiles.text("payload", named: "Doc.txt", parent: nil, catalog: storage.load(), storage: storage)
+
+        let replica = DriveReplica(root: dir.root.appendingPathComponent("Offline"), account: owner)
+        _ = try await replica.sync(with: storage, owner: owner, enable: true)
+
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: stateRoot)
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        let engine = DriveFileProviderEngine(
+            domainID: domainID,
+            displayName: "My Drive - noop.test",
+            backend: .cloud(
+                accountDID: owner,
+                replica: replica,
+                remoteProvider: { try desk.storage() },
+                remoteLockURL: DriveCrossProcessLock.remoteLockURL(forAccountDID: owner, locksRoot: dir.root.appendingPathComponent("Locks"))
+            ),
+            stateStore: stateStore,
+            configStore: configStore
+        )
+
+        let anchor = try await engine.currentSyncAnchor()
+        let availabilityCallsBefore = await replica.offlineAvailabilityCallCount
+        let listDecodesBefore = await replica.listDecodeCount
+        let stateWritesBefore = await stateStore.diskWriteCount
+
+        // No-op enumerateChanges must short-circuit before offlineItemAvailability and Lists/ decodes.
+        let changes = try await engine.enumerateChanges(container: .workingSet, from: anchor)
+        #expect(changes.updated.isEmpty)
+        #expect(changes.deleted.isEmpty)
+        #expect(changes.nextAnchor == anchor)
+        #expect(await replica.offlineAvailabilityCallCount == availabilityCallsBefore)
+        #expect(await replica.listDecodeCount == listDecodesBefore)
+
+        // Repeated currentSyncAnchor at same (generation, stateVersion) skips availability scan and snapshot writes.
+        let repeatedAnchor = try await engine.currentSyncAnchor()
+        #expect(repeatedAnchor == anchor)
+        #expect(await replica.offlineAvailabilityCallCount == availabilityCallsBefore)
+        #expect(await stateStore.diskWriteCount == stateWritesBefore)
+    }
+
+    @Test func domainStateStoreSeparatesSnapshotsFromMetadataCleansUpWindowAndUpgradesSchema1() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let domainID = "separated-snapshot-domain"
+        let store = DriveDomainStateStore(domainID: domainID, root: stateRoot)
+
+        var largeItems: [UUID: DriveItemStamp] = [:]
+        var sampleID = UUID()
+        for idx in 0..<120 {
+            let id = UUID()
+            if idx == 0 { sampleID = id }
+            largeItems[id] = DriveItemStamp(
+                parentRawID: NSFileProviderItemIdentifier.rootContainer.rawValue,
+                name: "Document-\(idx)-with-a-longer-filename.txt",
+                contentVersion: Data("v-\(idx)".utf8),
+                metadataVersion: Data("m-\(idx)".utf8),
+                isTrashed: false,
+                isFolder: false,
+                isHidden: false
+            )
+        }
+
+        try await store.recordSnapshot(generation: 1, stateVersion: 1, items: largeItems)
+        #expect(await store.snapshotDiskWriteCount == 1)
+
+        // Updating pinnedItemIDs, conflictItemIDs, and finderHiddenTrash must NOT rewrite snapshot files.
+        _ = try await store.setPinned([sampleID], pinned: true)
+        _ = try await store.setConflictItemIDs([sampleID])
+        try await store.hideInFinderTrash(id: sampleID, trashedAt: Date())
+        #expect(await store.snapshotDiskWriteCount == 1)
+
+        let primaryBytes = try Data(contentsOf: store.stateFileURL).count
+        let snapshotFiles = try FileManager.default.contentsOfDirectory(atPath: store.snapshotsDirectoryURL.path)
+            .filter { $0.hasSuffix(".json") }
+        #expect(snapshotFiles.count == 1)
+        let snapshotBytes = try Data(contentsOf: store.snapshotsDirectoryURL.appendingPathComponent(snapshotFiles[0])).count
+        #expect(primaryBytes < snapshotBytes / 4)
+
+        // Recording >64 snapshots automatically cleans up evicted snapshot files beyond the 64-snapshot window.
+        let smallStamp = try #require(largeItems[sampleID])
+        for gen in 2...70 {
+            try await store.recordSnapshot(generation: gen, stateVersion: 1, items: [sampleID: smallStamp])
+        }
+        let retainedFiles = try FileManager.default.contentsOfDirectory(atPath: store.snapshotsDirectoryURL.path)
+            .filter { $0.hasSuffix(".json") }
+        #expect(retainedFiles.count == 64)
+        #expect(await store.snapshot(forGeneration: 1, stateVersion: 1) == nil)
+        #expect(await store.snapshot(forGeneration: 70, stateVersion: 1) == [sampleID: smallStamp])
+
+        // Legacy single-file schema-1 domain-state/<hash>.json loads cleanly on upgrade and migrates on mutation.
+        let legacyDomainID = "legacy-schema1-domain"
+        let legacyStore = DriveDomainStateStore(domainID: legacyDomainID, root: stateRoot)
+        let legacyItemID = UUID()
+        let legacyStamp = DriveItemStamp(
+            parentRawID: NSFileProviderItemIdentifier.rootContainer.rawValue,
+            name: "Legacy.txt",
+            contentVersion: Data("v1".utf8),
+            metadataVersion: Data("m1".utf8),
+            isTrashed: false,
+            isFolder: false,
+            isHidden: false
+        )
+        struct LegacySchema1Payload: Encodable {
+            let schema = 1
+            let snapshots: [DriveCatalogGenerationSnapshot]
+            let finderHiddenTrash: [UUID: Date] = [:]
+            let hiddenTrashVersion = 0
+            let stateVersion = 3
+            let conflictItemIDs: Set<UUID> = []
+            let pinnedItemIDs: Set<UUID> = []
+            let clientIDEntries: [DriveDomainStateStore.ClientIDEntry] = []
+        }
+        let legacyPayload = LegacySchema1Payload(
+            snapshots: [DriveCatalogGenerationSnapshot(generation: 5, stateVersion: 3, items: [legacyItemID: legacyStamp])]
+        )
+        try PrivateFileStorage.writePrivateFile(try JSONEncoder().encode(legacyPayload), to: legacyStore.stateFileURL)
+
+        #expect(await legacyStore.hasSnapshot(forGeneration: 5, stateVersion: 3))
+        #expect(await legacyStore.snapshot(forGeneration: 5, stateVersion: 3) == [legacyItemID: legacyStamp])
+
+        // Mutating metadata upgrades the file to schema 2 and moves the legacy snapshot to its external file.
+        _ = try await legacyStore.setPinned([legacyItemID], pinned: true)
+        #expect(await legacyStore.snapshot(forGeneration: 5, stateVersion: 3) == [legacyItemID: legacyStamp])
+        let upgradedRaw = try String(contentsOf: legacyStore.stateFileURL, encoding: .utf8)
+        #expect(!upgradedRaw.contains("Legacy.txt"))
+    }
     #endif
 }

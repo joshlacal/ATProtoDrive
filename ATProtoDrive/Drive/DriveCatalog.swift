@@ -1169,11 +1169,171 @@ struct DriveCatalogDelta: Equatable, Sendable {
 
     func canApply(reversing: Bool, onto catalog: DriveCatalog) -> Bool {
         let expectedCurrent = reversing ? after : before
-        for (id, expectedItem) in expectedCurrent {
-            if catalog.items[id] != expectedItem {
-                return false
-            }
+        for (id, expectedItem) in expectedCurrent where catalog.items[id] != expectedItem {
+            return false
         }
         return true
+    }
+}
+
+/// Lightweight, dependency-free single-pass `O(N + F)` hierarchy index for `DriveCatalog`.
+/// Available in every target (app, File Provider extension, Sync Agent, and Swan integration)
+/// without depending on UI/AppKit filter or archive types.
+struct DriveCatalogHierarchy: Sendable {
+    /// Direct non-trashed (`trashedAt == nil`) children grouped by parent folder (`nil` = drive root).
+    let childrenByParent: [UUID?: [DriveItem]]
+    /// All effectively trashed item IDs (directly trashed or descending from a trashed folder).
+    let trashedIDs: Set<UUID>
+    /// All active (effectively non-trashed) files.
+    let activeFiles: [DriveItem]
+    /// All active (effectively non-trashed) folders.
+    let activeFolders: [DriveItem]
+    /// Root-to-folder chain for each folder ID (including the folder itself as the last element).
+    let ancestorsByFolder: [UUID: [DriveItem]]
+
+    init(catalog: DriveCatalog) {
+        if catalog.items.isEmpty {
+            self.childrenByParent = [:]
+            self.trashedIDs = []
+            self.activeFiles = []
+            self.activeFolders = []
+            self.ancestorsByFolder = [:]
+            return
+        }
+
+        var directChildren: [UUID?: [DriveItem]] = [:]
+        var allFoldersByParent: [UUID?: [DriveItem]] = [:]
+        var allFolders: [DriveItem] = []
+
+        for item in catalog.items.values {
+            if item.trashedAt == nil {
+                directChildren[item.parent, default: []].append(item)
+            }
+            if item.isFolder {
+                allFolders.append(item)
+                let effectiveParent: UUID? = item.parent.flatMap { catalog.items[$0]?.isFolder == true ? $0 : nil }
+                allFoldersByParent[effectiveParent, default: []].append(item)
+            }
+        }
+
+        var ancestorsMap: [UUID: [DriveItem]] = [:]
+        var trashedFolders = Set<UUID>()
+        var visitedFolders = Set<UUID>()
+
+        struct FolderFrame {
+            let folder: DriveItem
+            let ancestors: [DriveItem]
+            let parentTrashed: Bool
+        }
+
+        var stack: [FolderFrame] = []
+        if let rootFolders = allFoldersByParent[nil] {
+            stack.reserveCapacity(rootFolders.count)
+            for folder in rootFolders {
+                stack.append(FolderFrame(folder: folder, ancestors: [], parentTrashed: false))
+            }
+        }
+
+        while let frame = stack.popLast() {
+            let folder = frame.folder
+            guard visitedFolders.insert(folder.id).inserted else { continue }
+            guard frame.ancestors.count < DriveFormat.maximumDepth else { continue }
+
+            var chain = frame.ancestors
+            chain.append(folder)
+            let effectiveTrashed = frame.parentTrashed || folder.trashedAt != nil
+
+            ancestorsMap[folder.id] = chain
+            if effectiveTrashed {
+                trashedFolders.insert(folder.id)
+            }
+
+            if let childFolders = allFoldersByParent[folder.id] {
+                for child in childFolders {
+                    stack.append(FolderFrame(folder: child, ancestors: chain, parentTrashed: effectiveTrashed))
+                }
+            }
+        }
+
+        if visitedFolders.count < allFolders.count {
+            for folder in allFolders where !visitedFolders.contains(folder.id) {
+                var chain: [DriveItem] = []
+                var seen = Set<UUID>()
+                var cursor: DriveItem? = folder
+                var anyTrashed = false
+                while let current = cursor,
+                      seen.insert(current.id).inserted,
+                      chain.count < DriveFormat.maximumDepth {
+                    chain.append(current)
+                    if current.trashedAt != nil || trashedFolders.contains(current.id) {
+                        anyTrashed = true
+                    }
+                    if let parentID = current.parent,
+                       let parent = catalog.items[parentID],
+                       parent.isFolder {
+                        cursor = parent
+                    } else {
+                        cursor = nil
+                    }
+                }
+                ancestorsMap[folder.id] = Array(chain.reversed())
+                if anyTrashed {
+                    trashedFolders.insert(folder.id)
+                }
+                visitedFolders.insert(folder.id)
+            }
+        }
+
+        var trashed = trashedFolders
+        var files: [DriveItem] = []
+        var folders: [DriveItem] = []
+        files.reserveCapacity(catalog.items.count)
+
+        for item in catalog.items.values {
+            let parentTrashed = item.parent.map { trashedFolders.contains($0) } ?? false
+            if item.trashedAt != nil || parentTrashed {
+                trashed.insert(item.id)
+            } else if item.isFolder {
+                folders.append(item)
+            } else {
+                files.append(item)
+            }
+        }
+
+        self.childrenByParent = directChildren
+        self.trashedIDs = trashed
+        self.activeFiles = files
+        self.activeFolders = folders
+        self.ancestorsByFolder = ancestorsMap
+    }
+
+    func isTrashed(_ item: DriveItem) -> Bool {
+        trashedIDs.contains(item.id)
+    }
+
+    func ancestors(of item: DriveItem) -> [DriveItem] {
+        guard let parentID = item.parent else { return [] }
+        return ancestorsByFolder[parentID] ?? []
+    }
+
+    /// Collects all active (non-trashed) descendant files inside `folderID` using `childrenByParent`.
+    func activeDescendantFiles(of folderID: UUID) -> [DriveItem] {
+        guard !trashedIDs.contains(folderID), ancestorsByFolder[folderID] != nil else { return [] }
+        var result: [DriveItem] = []
+        var stack: [UUID] = [folderID]
+        var visited = Set<UUID>([folderID])
+        while let current = stack.popLast() {
+            guard let children = childrenByParent[current] else { continue }
+            for child in children {
+                if child.isFolder {
+                    if visited.insert(child.id).inserted {
+                        stack.append(child.id)
+                    }
+                } else {
+                    result.append(child)
+                }
+            }
+        }
+        return result
     }
 }
