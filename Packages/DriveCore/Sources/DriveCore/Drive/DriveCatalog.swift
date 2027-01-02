@@ -1210,19 +1210,19 @@ public struct DriveCatalogDelta: Equatable, Sendable {
 /// Lightweight, dependency-free single-pass `O(N + F)` hierarchy index for `DriveCatalog`.
 /// Available in every target (app, File Provider extension, Sync Agent, and Swan integration)
 /// without depending on UI/AppKit filter or archive types.
-struct DriveCatalogHierarchy: Sendable {
+public struct DriveCatalogHierarchy: Sendable {
     /// Direct non-trashed (`trashedAt == nil`) children grouped by parent folder (`nil` = drive root).
-    let childrenByParent: [UUID?: [DriveItem]]
+    public let childrenByParent: [UUID?: [DriveItem]]
     /// All effectively trashed item IDs (directly trashed or descending from a trashed folder).
-    let trashedIDs: Set<UUID>
+    public let trashedIDs: Set<UUID>
     /// All active (effectively non-trashed) files.
-    let activeFiles: [DriveItem]
+    public let activeFiles: [DriveItem]
     /// All active (effectively non-trashed) folders.
-    let activeFolders: [DriveItem]
+    public let activeFolders: [DriveItem]
     /// Root-to-folder chain for each folder ID (including the folder itself as the last element).
-    let ancestorsByFolder: [UUID: [DriveItem]]
+    public let ancestorsByFolder: [UUID: [DriveItem]]
 
-    init(catalog: DriveCatalog) {
+    public init(catalog: DriveCatalog) {
         if catalog.items.isEmpty {
             self.childrenByParent = [:]
             self.trashedIDs = []
@@ -1338,17 +1338,17 @@ struct DriveCatalogHierarchy: Sendable {
         self.ancestorsByFolder = ancestorsMap
     }
 
-    func isTrashed(_ item: DriveItem) -> Bool {
+    public func isTrashed(_ item: DriveItem) -> Bool {
         trashedIDs.contains(item.id)
     }
 
-    func ancestors(of item: DriveItem) -> [DriveItem] {
+    public func ancestors(of item: DriveItem) -> [DriveItem] {
         guard let parentID = item.parent else { return [] }
         return ancestorsByFolder[parentID] ?? []
     }
 
     /// Collects all active (non-trashed) descendant files inside `folderID` using `childrenByParent`.
-    func activeDescendantFiles(of folderID: UUID) -> [DriveItem] {
+    public func activeDescendantFiles(of folderID: UUID) -> [DriveItem] {
         guard !trashedIDs.contains(folderID), ancestorsByFolder[folderID] != nil else { return [] }
         var result: [DriveItem] = []
         var stack: [UUID] = [folderID]

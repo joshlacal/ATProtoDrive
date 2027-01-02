@@ -68,11 +68,11 @@ public actor DriveV3Journal {
     private var needsCompaction = false
 
 #if DEBUG
-    private(set) var appendCountForTesting = 0
-    private(set) var compactionCountForTesting = 0
-    private(set) var openJournalCountForTesting = 0
-    var isLoadedForTesting: Bool { isLoaded }
-    var cachedUnwrappedCountForTesting: Int {
+    public private(set) var appendCountForTesting = 0
+    public private(set) var compactionCountForTesting = 0
+    public private(set) var openJournalCountForTesting = 0
+    public var isLoadedForTesting: Bool { isLoaded }
+    public var cachedUnwrappedCountForTesting: Int {
         entries.reduce(0) { count, entry in
             if case .opened = entry.cachedKey { return count + 1 }
             return count
@@ -241,10 +241,6 @@ public actor DriveV3Journal {
             entries[index].cachedKey = .unknown
         }
     }
-
-#if DEBUG
-    public var isLoadedForTesting: Bool { isLoaded }
-#endif
 
     private func unwrappedKey(at index: Int, keys: DriveV3Keys) -> Data? {
         switch entries[index].cachedKey {

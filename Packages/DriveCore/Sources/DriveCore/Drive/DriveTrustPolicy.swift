@@ -258,7 +258,7 @@ public enum DrivePreviewTrustPolicy {
     ]
 
     private static let maxContentInspectionBytes = 4096
-    private static let maxInAppTextPreviewBytes = 512 * 1024
+    public static let maxInAppTextPreviewBytes = 512 * 1024
 
     public static func normalizedMIMEType(_ raw: String?) -> String? {
         guard let raw else { return nil }

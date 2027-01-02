@@ -1152,11 +1152,11 @@ public final class InMemoryDriveVaultKeyStore: DriveVaultKeyStore, @unchecked Se
         }
     }
 
-    func rotationStage(for spaceURI: String) throws -> DriveVaultRotationStage? {
+    public func rotationStage(for spaceURI: String) throws -> DriveVaultRotationStage? {
         lock.withLock { rotationStages[spaceURI] }
     }
 
-    func setRotationStage(_ stage: DriveVaultRotationStage?, for spaceURI: String) throws {
+    public func setRotationStage(_ stage: DriveVaultRotationStage?, for spaceURI: String) throws {
         lock.withLock { rotationStages[spaceURI] = stage }
     }
 }

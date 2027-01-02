@@ -194,18 +194,18 @@ public actor DriveReplica: DriveBlockStorage {
     public private(set) var evictLockAcquisitionCount = 0
     public private(set) var evictListDecodeCount = 0
 
-    public nonisolated static func metadataURL(root: URL, account: String) -> URL {
+    nonisolated public static func metadataURL(root: URL, account: String) -> URL {
         let key = DriveFormat.digest(Data(account.utf8))
         return root
             .appending(path: key, directoryHint: .isDirectory)
             .appendingPathComponent("state.json")
     }
 
-    public nonisolated static func hasLocalSnapshot(root: URL, account: String) -> Bool {
+    nonisolated public static func hasLocalSnapshot(root: URL, account: String) -> Bool {
         FileManager.default.fileExists(atPath: metadataURL(root: root, account: account).path)
     }
 
-    public nonisolated var hasLocalSnapshot: Bool {
+    nonisolated public var hasLocalSnapshot: Bool {
         FileManager.default.fileExists(atPath: root.appendingPathComponent("state.json").path)
     }
 
