@@ -10,7 +10,7 @@
   },
   "renderedImageSize": {
     "width": 2560,
-    "height": 2048
+    "height": 1600
   },
   "coreViewCoverage": "12/12",
   "screens": [
@@ -29,7 +29,7 @@
       "png": "stitch/prototypes/drive-workspace/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {
@@ -47,7 +47,7 @@
       "png": "stitch/prototypes/my-drive-vault/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {
@@ -65,7 +65,7 @@
       "png": "stitch/prototypes/public-records/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {
@@ -83,7 +83,7 @@
       "png": "stitch/prototypes/encrypted-backups/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {
@@ -101,7 +101,7 @@
       "png": "stitch/prototypes/storage-overview/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {
@@ -119,7 +119,7 @@
       "png": "stitch/prototypes/team-drives/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {
@@ -137,7 +137,7 @@
       "png": "stitch/prototypes/account-overview/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {
@@ -155,7 +155,7 @@
       "png": "stitch/prototypes/spaces-browser/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {
@@ -173,7 +173,7 @@
       "png": "stitch/prototypes/public-files/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {
@@ -191,7 +191,7 @@
       "png": "stitch/prototypes/private-app-state/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {
@@ -209,7 +209,7 @@
       "png": "stitch/prototypes/backups-hub/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {
@@ -227,7 +227,7 @@
       "png": "stitch/prototypes/activity-transfers/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {
@@ -245,7 +245,7 @@
       "png": "stitch/prototypes/server-and-account/screen.png",
       "imageSize": {
         "width": 2560,
-        "height": 2048
+        "height": 1600
       }
     },
     {

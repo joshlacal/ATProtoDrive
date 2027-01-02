@@ -1,495 +1,163 @@
 <!DOCTYPE html>
-
-<html class="dark" lang="en"><head>
-<meta charset="utf-8"/>
-<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>Finder — @alice.bsky.social &gt; Public Files</title>
-<link href="https://fonts.googleapis.com" rel="preconnect"/>
-<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
-<script id="tailwind-config">
-    tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          "colors": {
-            "surface-container": "#1e2023",
-            "on-error": "#690005",
-            "on-primary": "#003064",
-            "surface-container-high": "#282a2d",
-            "on-tertiary-fixed": "#002106",
-            "tertiary-container": "#00a73e",
-            "on-primary-fixed": "#001b3e",
-            "error-container": "#93000a",
-            "on-error-container": "#ffdad6",
-            "on-secondary": "#00354a",
-            "on-tertiary-container": "#00320d",
-            "surface-dim": "#111317",
-            "on-background": "#e2e2e6",
-            "secondary-fixed": "#c4e7ff",
-            "surface-tint": "#aac7ff",
-            "secondary": "#7bd0ff",
-            "primary-container": "#3e90ff",
-            "outline-variant": "#414754",
-            "primary-fixed": "#d6e3ff",
-            "on-secondary-container": "#00374d",
-            "surface-container-low": "#1a1c1f",
-            "on-surface": "#e2e2e6",
-            "primary-fixed-dim": "#aac7ff",
-            "on-secondary-fixed": "#001e2c",
-            "inverse-surface": "#e2e2e6",
-            "error": "#ffb4ab",
-            "tertiary": "#47e266",
-            "primary": "#aac7ff",
-            "surface-bright": "#37393d",
-            "on-secondary-fixed-variant": "#004c69",
-            "secondary-container": "#00a6e0",
-            "outline": "#8b91a0",
-            "surface-container-highest": "#333538",
-            "on-primary-container": "#002957",
-            "inverse-on-surface": "#2f3034",
-            "inverse-primary": "#005db8",
-            "tertiary-fixed-dim": "#47e266",
-            "on-tertiary-fixed-variant": "#00531a",
-            "surface": "#111317",
-            "on-surface-variant": "#c0c6d6",
-            "background": "#111317",
-            "on-primary-fixed-variant": "#00468d",
-            "secondary-fixed-dim": "#7bd0ff",
-            "surface-variant": "#333538",
-            "tertiary-fixed": "#6cff82",
-            "on-tertiary": "#003910",
-            "surface-container-lowest": "#0c0e11"
-          },
-          "borderRadius": {
-            "DEFAULT": "0.125rem",
-            "lg": "0.25rem",
-            "xl": "0.5rem",
-            "full": "0.75rem"
-          },
-          "spacing": {
-            "space-lg": "1rem",
-            "space-sm": "0.5rem",
-            "margin": "1rem",
-            "gutter": "0px",
-            "space-xl": "1.5rem",
-            "space-xs": "0.25rem",
-            "space-md": "0.75rem"
-          },
-          "fontFamily": {
-            "headline-md": ["Inter"],
-            "label-sm": ["Inter"],
-            "label-lg": ["Inter"],
-            "mono-sm": ["JetBrains Mono"],
-            "body-md": ["Inter"],
-            "mono-md": ["JetBrains Mono"],
-            "body-lg": ["Inter"],
-            "body-sm": ["Inter"],
-            "label-md": ["Inter"],
-            "headline-sm": ["Inter"],
-            "headline-lg": ["Inter"]
-          },
-          "fontSize": {
-            "headline-md": ["16px", { "lineHeight": "22px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
-            "label-sm": ["10px", { "lineHeight": "12px", "letterSpacing": "0.04em", "fontWeight": "600" }],
-            "label-lg": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
-            "mono-sm": ["11px", { "lineHeight": "14px", "fontWeight": "400" }],
-            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
-            "mono-md": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
-            "body-lg": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
-            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
-            "label-md": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
-            "headline-sm": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
-            "headline-lg": ["20px", { "lineHeight": "28px", "letterSpacing": "-0.02em", "fontWeight": "600" }]
-          }
-        }
-      }
-    }
-  </script>
-<style>
-    .material-symbols-outlined {
-      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
-      font-size: 16px;
-      line-height: 1;
-      user-select: none;
-    }
-    ::-webkit-scrollbar {
-      width: 6px;
-      height: 6px;
-    }
-    ::-webkit-scrollbar-track {
-      background: transparent;
-    }
-    ::-webkit-scrollbar-thumb {
-      background: #282a2d;
-      border-radius: 3px;
-    }
-    ::-webkit-scrollbar-thumb:hover {
-      background: #414754;
-    }
-  </style>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ATProtoDrive — Public Files (@alice.bsky.social)</title>
+  <link rel="stylesheet" href="../_shared/obsidian-tokens.css" />
 </head>
-<body class="bg-surface text-on-surface font-body-md text-body-md antialiased selection:bg-primary-container/30 selection:text-on-surface h-screen w-screen overflow-hidden flex flex-col">
-<!-- Top Toolbar (TopNavBar) -->
-<header class="bg-surface-container border-b border-outline-variant flex justify-between items-center w-full px-space-lg h-12 shrink-0">
-<!-- Left: macOS Traffic Lights + Breadcrumb -->
-<div class="flex items-center gap-space-lg min-w-0">
-<div aria-label="Window controls" class="flex items-center gap-2 shrink-0">
-<span class="w-3 h-3 rounded-full bg-error inline-block"></span>
-<span class="w-3 h-3 rounded-full bg-secondary-container inline-block"></span>
-<span class="w-3 h-3 rounded-full bg-tertiary inline-block"></span>
-</div>
-<nav aria-label="Breadcrumb" class="flex items-center gap-space-xs text-headline-sm font-headline-sm truncate">
-<span class="text-on-surface-variant font-mono-md text-mono-md">@alice.bsky.social</span>
-<span class="material-symbols-outlined text-outline text-[14px]">chevron_right</span>
-<span class="text-on-surface font-semibold">Public Files</span>
-</nav>
-</div>
-<!-- Right: Action Buttons, Filter Dropdown, Capsule CID Search -->
-<div class="flex items-center gap-space-sm shrink-0">
-<button class="flex items-center gap-1.5 px-space-md py-1.5 rounded-lg border border-outline-variant bg-surface-container-low hover:bg-surface-container-high text-on-surface font-label-lg text-label-lg active:scale-[0.98] transition-all duration-150" type="button">
-<span class="material-symbols-outlined text-primary">radar</span>
-<span>Scan References</span>
-</button>
-<button class="flex items-center gap-1.5 px-space-md py-1.5 rounded-lg border border-outline-variant bg-surface-container-low hover:bg-surface-container-high text-on-surface font-label-lg text-label-lg active:scale-[0.98] transition-all duration-150" type="button">
-<span class="material-symbols-outlined text-on-surface-variant">expand_more</span>
-<span>Load Next Page</span>
-</button>
-<div class="relative">
-<select aria-label="Filter by MIME type" class="appearance-none bg-surface-container-low border border-outline-variant hover:bg-surface-container-high text-on-surface font-label-lg text-label-lg rounded-lg pl-space-md pr-7 py-1.5 focus:outline-none focus:border-primary cursor-pointer transition-colors" id="mimeFilter">
-<option value="all">All Types</option>
-<option value="image/jpeg">image/jpeg</option>
-<option value="image/png">image/png</option>
-<option value="image/webp">image/webp</option>
-<option value="video/mp4">video/mp4</option>
-<option value="application/json">application/json</option>
-</select>
-<span class="material-symbols-outlined text-on-surface-variant pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[15px]">unfold_more</span>
-</div>
-<div class="relative flex items-center">
-<span class="material-symbols-outlined text-outline absolute left-2.5 pointer-events-none text-[15px]">search</span>
-<input class="w-48 bg-surface-container-lowest border border-outline-variant rounded-full pl-8 pr-3 py-1 font-body-sm text-body-sm text-on-surface placeholder:text-outline focus:outline-none focus:border-primary transition-colors" id="cidSearch" placeholder="Filter by CID..." type="text"/>
-</div>
-</div>
-</header>
-<!-- Main 3-Pane Workspace -->
-<div class="flex-1 flex min-h-0 overflow-hidden">
-<!-- Left Sidebar (SideNavBar) -->
-<aside class="w-60 shrink-0 bg-surface-container-low border-r border-outline-variant flex flex-col justify-between h-full p-space-md overflow-y-auto">
-<div class="space-y-space-lg">
-<!-- ON MY MAC -->
-<div>
-<h2 class="px-space-sm mb-1.5 font-label-sm text-label-sm uppercase tracking-wider text-outline">ON MY MAC</h2>
-<ul class="space-y-0.5">
-<li>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-colors" href="#">
-<span class="material-symbols-outlined text-secondary">folder</span>
-<span>Files</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-colors" href="#">
-<span class="material-symbols-outlined text-on-surface-variant">schedule</span>
-<span>Recent</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-colors" href="#">
-<span class="material-symbols-outlined text-on-surface-variant">star</span>
-<span>Starred</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-colors" href="#">
-<span class="material-symbols-outlined text-on-surface-variant">delete</span>
-<span>Trash</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-colors" href="#">
-<span class="material-symbols-outlined text-on-surface-variant">backup</span>
-<span>Backups</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-colors" href="#">
-<span class="material-symbols-outlined text-on-surface-variant">monitoring</span>
-<span>Activity</span>
-</a>
-</li>
-</ul>
-</div>
-<!-- CONNECTED ACCOUNT -->
-<div>
-<h2 class="px-space-sm mb-1.5 font-label-sm text-label-sm uppercase tracking-wider text-outline">CONNECTED ACCOUNT</h2>
-<ul class="space-y-0.5">
-<li>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-colors" href="#">
-<span class="material-symbols-outlined text-on-surface-variant">cloud</span>
-<span>My Drive</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-colors" href="#">
-<span class="material-symbols-outlined text-on-surface-variant">group</span>
-<span>Shared with Me</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-colors" href="#">
-<span class="material-symbols-outlined text-on-surface-variant">dashboard</span>
-<span>Overview</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-colors" href="#">
-<span class="material-symbols-outlined text-on-surface-variant">description</span>
-<span>Public Records</span>
-</a>
-</li>
-<li>
-<a aria-current="page" class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg bg-primary-container/20 text-primary font-medium font-body-md text-body-md transition-colors" href="#">
-<span class="material-symbols-outlined text-primary" style="font-variation-settings: 'FILL' 1;">folder_open</span>
-<span>Public Files</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-colors" href="#">
-<span class="material-symbols-outlined text-on-surface-variant">workspaces</span>
-<span>Spaces</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-colors" href="#">
-<span class="material-symbols-outlined text-on-surface-variant">lock</span>
-<span>Private App State</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-colors" href="#">
-<span class="material-symbols-outlined text-on-surface-variant">cloud_sync</span>
-<span>Backups</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-colors" href="#">
-<span class="material-symbols-outlined text-on-surface-variant">history</span>
-<span>Activity</span>
-</a>
-</li>
-<li>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-colors" href="#">
-<span class="material-symbols-outlined text-on-surface-variant">dns</span>
-<span>Server &amp; Account</span>
-</a>
-</li>
-</ul>
-</div>
-</div>
-<!-- UTILITIES -->
-<div class="pt-space-md border-t border-outline-variant">
-<h2 class="px-space-sm mb-1.5 font-label-sm text-label-sm uppercase tracking-wider text-outline">UTILITIES</h2>
-<ul class="space-y-0.5">
-<li>
-<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md text-body-md transition-colors" href="#">
-<span class="material-symbols-outlined text-on-surface-variant">build</span>
-<span>Utilities</span>
-</a>
-</li>
-</ul>
-</div>
-</aside>
-<!-- Center Pane: Inset AT Protocol Blobs Table -->
-<main class="flex-1 flex flex-col min-w-0 bg-surface overflow-hidden">
-<div class="flex-1 overflow-auto">
-<table class="w-full border-collapse text-left">
-<thead class="sticky top-0 bg-surface-container-low border-b border-outline-variant z-10">
-<tr>
-<th class="py-2 px-space-lg font-label-md text-label-md text-on-surface-variant font-medium">CID</th>
-<th class="py-2 px-space-md font-label-md text-label-md text-on-surface-variant font-medium w-36">MIME Type</th>
-<th class="py-2 px-space-md font-label-md text-label-md text-on-surface-variant font-medium w-32">References</th>
-<th class="py-2 px-space-lg font-label-md text-label-md text-on-surface-variant font-medium text-right w-28">Size</th>
-</tr>
-</thead>
-<tbody class="divide-y divide-outline-variant/60" id="blobTableBody">
-<!-- Selected Row -->
-<tr class="blob-row bg-primary-container/20 text-on-surface cursor-pointer transition-colors" data-bytes="1,488,978 bytes (1.42 MB)" data-cid="bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku" data-mime="image/jpeg" data-refs="3 records" data-size="1.42 MB">
-<td class="py-2.5 px-space-lg font-mono-md text-mono-md text-primary truncate max-w-[300px]">bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku</td>
-<td class="py-2.5 px-space-md font-body-sm text-body-sm text-on-surface">image/jpeg</td>
-<td class="py-2.5 px-space-md font-body-sm text-body-sm text-on-surface-variant">3 records</td>
-<td class="py-2.5 px-space-lg font-mono-sm text-mono-sm text-on-surface text-right">1.42 MB</td>
-</tr>
-<tr class="blob-row hover:bg-surface-container-low cursor-pointer transition-colors" data-bytes="862,208 bytes (842 KB)" data-cid="bafkreigx5r7n2m9p4q8w3v6z1y0t2u5i8o4p7a9s2d5f8g1h4j7k0l3m6" data-mime="image/png" data-refs="1 record" data-size="842 KB">
-<td class="py-2.5 px-space-lg font-mono-md text-mono-md text-on-surface truncate max-w-[300px]">bafkreigx5r7n2m9p4q8w3v6z1y0t2u5i8o4p7a9s2d5f8g1h4j7k0l3m6</td>
-<td class="py-2.5 px-space-md font-body-sm text-body-sm text-on-surface-variant">image/png</td>
-<td class="py-2.5 px-space-md font-body-sm text-body-sm text-on-surface-variant">1 record</td>
-<td class="py-2.5 px-space-lg font-mono-sm text-mono-sm text-on-surface-variant text-right">842 KB</td>
-</tr>
-<tr class="blob-row hover:bg-surface-container-low cursor-pointer transition-colors" data-bytes="325,632 bytes (318 KB)" data-cid="bafkreia9s8d7f6g5h4j3k2l1m0n9b8v7c6x5z4a3s2d1f0g9h8j7k6l5m4" data-mime="image/webp" data-refs="12 records" data-size="318 KB">
-<td class="py-2.5 px-space-lg font-mono-md text-mono-md text-on-surface truncate max-w-[300px]">bafkreia9s8d7f6g5h4j3k2l1m0n9b8v7c6x5z4a3s2d1f0g9h8j7k6l5m4</td>
-<td class="py-2.5 px-space-md font-body-sm text-body-sm text-on-surface-variant">image/webp</td>
-<td class="py-2.5 px-space-md font-body-sm text-body-sm text-on-surface-variant">12 records</td>
-<td class="py-2.5 px-space-lg font-mono-sm text-mono-sm text-on-surface-variant text-right">318 KB</td>
-</tr>
-<tr class="blob-row hover:bg-surface-container-low cursor-pointer transition-colors" data-bytes="15,518,924 bytes (14.8 MB)" data-cid="bafkreiq1w2e3r4t5y6u7i8o9p0a1s2d3f4g5h6j7k8l9z0x1c2v3b4n5m6" data-mime="video/mp4" data-refs="2 records" data-size="14.8 MB">
-<td class="py-2.5 px-space-lg font-mono-md text-mono-md text-on-surface truncate max-w-[300px]">bafkreiq1w2e3r4t5y6u7i8o9p0a1s2d3f4g5h6j7k8l9z0x1c2v3b4n5m6</td>
-<td class="py-2.5 px-space-md font-body-sm text-body-sm text-on-surface-variant">video/mp4</td>
-<td class="py-2.5 px-space-md font-body-sm text-body-sm text-on-surface-variant">2 records</td>
-<td class="py-2.5 px-space-lg font-mono-sm text-mono-sm text-on-surface-variant text-right">14.8 MB</td>
-</tr>
-<tr class="blob-row hover:bg-surface-container-low cursor-pointer transition-colors" data-bytes="25,190 bytes (24.6 KB)" data-cid="bafkreiz9x8c7v6b5n4m3l2k1j0h9g8f7d6s5a4p3o2i1u0y9t8r7e6w5q4" data-mime="application/json" data-refs="1 record" data-size="24.6 KB">
-<td class="py-2.5 px-space-lg font-mono-md text-mono-md text-on-surface truncate max-w-[300px]">bafkreiz9x8c7v6b5n4m3l2k1j0h9g8f7d6s5a4p3o2i1u0y9t8r7e6w5q4</td>
-<td class="py-2.5 px-space-md font-body-sm text-body-sm text-on-surface-variant">application/json</td>
-<td class="py-2.5 px-space-md font-body-sm text-body-sm text-on-surface-variant">1 record</td>
-<td class="py-2.5 px-space-lg font-mono-sm text-mono-sm text-on-surface-variant text-right">24.6 KB</td>
-</tr>
-<tr class="blob-row hover:bg-surface-container-low cursor-pointer transition-colors" data-bytes="2,243,952 bytes (2.14 MB)" data-cid="bafkreim4n5b6v7c8x9z0l1k2j3h4g5f6d7s8a9p0o1i2u3y4t5r6e7w8q9" data-mime="image/jpeg" data-refs="5 records" data-size="2.14 MB">
-<td class="py-2.5 px-space-lg font-mono-md text-mono-md text-on-surface truncate max-w-[300px]">bafkreim4n5b6v7c8x9z0l1k2j3h4g5f6d7s8a9p0o1i2u3y4t5r6e7w8q9</td>
-<td class="py-2.5 px-space-md font-body-sm text-body-sm text-on-surface-variant">image/jpeg</td>
-<td class="py-2.5 px-space-md font-body-sm text-body-sm text-on-surface-variant">5 records</td>
-<td class="py-2.5 px-space-lg font-mono-sm text-mono-sm text-on-surface-variant text-right">2.14 MB</td>
-</tr>
-<tr class="blob-row hover:bg-surface-container-low cursor-pointer transition-colors" data-bytes="626,688 bytes (612 KB)" data-cid="bafkreip0o9i8u7y6t5r4e3w2q1a2s3d4f5g6h7j8k9l0z1x2c3v4b5n6m7" data-mime="image/png" data-refs="2 records" data-size="612 KB">
-<td class="py-2.5 px-space-lg font-mono-md text-mono-md text-on-surface truncate max-w-[300px]">bafkreip0o9i8u7y6t5r4e3w2q1a2s3d4f5g6h7j8k9l0z1x2c3v4b5n6m7</td>
-<td class="py-2.5 px-space-md font-body-sm text-body-sm text-on-surface-variant">image/png</td>
-<td class="py-2.5 px-space-md font-body-sm text-body-sm text-on-surface-variant">2 records</td>
-<td class="py-2.5 px-space-lg font-mono-sm text-mono-sm text-on-surface-variant text-right">612 KB</td>
-</tr>
-<tr class="blob-row hover:bg-surface-container-low cursor-pointer transition-colors" data-bytes="198,656 bytes (194 KB)" data-cid="bafkreil1k2j3h4g5f6d7s8a9p0o1i2u3y4t5r6e7w8q9m0n1b2v3c4x5z6" data-mime="image/webp" data-refs="4 records" data-size="194 KB">
-<td class="py-2.5 px-space-lg font-mono-md text-mono-md text-on-surface truncate max-w-[300px]">bafkreil1k2j3h4g5f6d7s8a9p0o1i2u3y4t5r6e7w8q9m0n1b2v3c4x5z6</td>
-<td class="py-2.5 px-space-md font-body-sm text-body-sm text-on-surface-variant">image/webp</td>
-<td class="py-2.5 px-space-md font-body-sm text-body-sm text-on-surface-variant">4 records</td>
-<td class="py-2.5 px-space-lg font-mono-sm text-mono-sm text-on-surface-variant text-right">194 KB</td>
-</tr>
-<tr class="blob-row hover:bg-surface-container-low cursor-pointer transition-colors" data-bytes="962,560 bytes (940 KB)" data-cid="bafkreiu7y6t5r4e3w2q1a2s3d4f5g6h7j8k9l0m1n2b3v4c5x6z7p8o9i0" data-mime="image/jpeg" data-refs="1 record" data-size="940 KB">
-<td class="py-2.5 px-space-lg font-mono-md text-mono-md text-on-surface truncate max-w-[300px]">bafkreiu7y6t5r4e3w2q1a2s3d4f5g6h7j8k9l0m1n2b3v4c5x6z7p8o9i0</td>
-<td class="py-2.5 px-space-md font-body-sm text-body-sm text-on-surface-variant">image/jpeg</td>
-<td class="py-2.5 px-space-md font-body-sm text-body-sm text-on-surface-variant">1 record</td>
-<td class="py-2.5 px-space-lg font-mono-sm text-mono-sm text-on-surface-variant text-right">940 KB</td>
-</tr>
-<tr class="blob-row hover:bg-surface-container-low cursor-pointer transition-colors" data-bytes="18,636 bytes (18.2 KB)" data-cid="bafkreif5g6h7j8k9l0z1x2c3v4b5n6m7q8w9e0r1t2y3u4i5o6p7a8s9d0" data-mime="application/json" data-refs="7 records" data-size="18.2 KB">
-<td class="py-2.5 px-space-lg font-mono-md text-mono-md text-on-surface truncate max-w-[300px]">bafkreif5g6h7j8k9l0z1x2c3v4b5n6m7q8w9e0r1t2y3u4i5o6p7a8s9d0</td>
-<td class="py-2.5 px-space-md font-body-sm text-body-sm text-on-surface-variant">application/json</td>
-<td class="py-2.5 px-space-md font-body-sm text-body-sm text-on-surface-variant">7 records</td>
-<td class="py-2.5 px-space-lg font-mono-sm text-mono-sm text-on-surface-variant text-right">18.2 KB</td>
-</tr>
-</tbody>
-</table>
-</div>
-</main>
-<!-- Right 350pt Hairline-Divided Inspector Pane -->
-<aside class="w-[350px] shrink-0 border-l border-outline-variant bg-surface-container-low flex flex-col justify-between overflow-y-auto">
-<div class="p-space-lg space-y-space-lg">
-<!-- Header + Green Verification Badge -->
-<div class="flex items-center justify-between border-b border-outline-variant pb-space-md">
-<h2 class="font-headline-sm text-headline-sm text-on-surface">Blob Inspector</h2>
-<span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-tertiary/15 text-tertiary font-label-md text-label-md">
-<span class="material-symbols-outlined text-tertiary text-[13px]" style="font-variation-settings: 'FILL' 1;">verified</span>
-<span>CIDv1 SHA-256 Verified</span>
-</span>
-</div>
-<!-- Inline Image Preview Stage -->
-<div class="border border-outline-variant rounded-lg bg-surface-container-lowest overflow-hidden">
-<img class="w-full h-44 object-cover block" data-alt="A serene, high-resolution minimalist landscape photograph of misty Nordic mountain peaks at twilight. Deep obsidian shadows and cool slate-blue atmospheric fog create a calm, precise dark-mode aesthetic. Soft ambient moonlight illuminates the snow-dusted ridges, evoking quiet technical precision and clarity." src="https://lh3.googleusercontent.com/aida-public/AB6AXuBfYNywHF0PCAL_RQJ-B3PLA1fijgRCPT44FuEt1H8YZtf4ibLiGU4VXk7Vi7nzx1_iRYRXm8Y5q1kKIpX0TH3Hb8LOfx0ebEfSHn7JNt4V_VgHfvgKr-BwGjyiE49PYUEmt6iLlf6yHkJ3sCcoHsq-BpP-EMSJxqqTGJ0DLHIVnY1x6JpRxz9dbSlLJnGRk3H_NYI5YljlDoXBD-51zMpbzuMKgnzjydt-1CQ4U3iY8Ke3hH_hatSjuEIqoee6GKA"/>
-</div>
-<!-- Metadata Rows -->
-<div class="space-y-space-sm border-t border-outline-variant pt-space-md">
-<div class="flex items-center justify-between py-1">
-<span class="font-body-sm text-body-sm text-on-surface-variant">MIME type</span>
-<span class="font-mono-md text-mono-md text-on-surface" id="inspectorMime">image/jpeg</span>
-</div>
-<div class="flex items-center justify-between py-1 border-t border-outline-variant/50">
-<span class="font-body-sm text-body-sm text-on-surface-variant">Byte size</span>
-<span class="font-mono-md text-mono-md text-on-surface" id="inspectorSize">1,488,978 bytes (1.42 MB)</span>
-</div>
-</div>
-<!-- Referencing Records -->
-<div class="border-t border-outline-variant pt-space-md space-y-space-sm">
-<h3 class="font-label-md text-label-md text-on-surface-variant uppercase tracking-wider">Referencing Records</h3>
-<ul class="space-y-1.5">
-<li>
-<a class="flex items-center justify-between px-space-sm py-1.5 rounded-lg bg-surface-container hover:bg-surface-container-high border border-outline-variant/60 text-primary font-mono-sm text-mono-sm transition-colors group" href="#">
-<span class="truncate">app.bsky.feed.post/3k7q2x9m4z2a1</span>
-<span class="material-symbols-outlined text-outline group-hover:text-primary text-[14px]">open_in_new</span>
-</a>
-</li>
-<li>
-<a class="flex items-center justify-between px-space-sm py-1.5 rounded-lg bg-surface-container hover:bg-surface-container-high border border-outline-variant/60 text-primary font-mono-sm text-mono-sm transition-colors group" href="#">
-<span class="truncate">app.bsky.actor.profile/self</span>
-<span class="material-symbols-outlined text-outline group-hover:text-primary text-[14px]">open_in_new</span>
-</a>
-</li>
-</ul>
-</div>
-</div>
-<!-- Action Buttons -->
-<div class="p-space-lg border-t border-outline-variant bg-surface-container-low space-y-space-sm">
-<div class="grid grid-cols-2 gap-space-sm">
-<button class="flex items-center justify-center gap-1.5 px-space-md py-1.5 rounded-lg border border-outline-variant bg-surface-container hover:bg-surface-container-high text-on-surface font-label-lg text-label-lg active:scale-[0.98] transition-all duration-150" type="button">
-<span class="material-symbols-outlined text-[15px]">visibility</span>
-<span>Preview</span>
-</button>
-<button class="flex items-center justify-center gap-1.5 px-space-md py-1.5 rounded-lg border border-outline-variant bg-surface-container hover:bg-surface-container-high text-on-surface font-label-lg text-label-lg active:scale-[0.98] transition-all duration-150" type="button">
-<span class="material-symbols-outlined text-[15px]">quick_reference_all</span>
-<span>Quick Look</span>
-</button>
-</div>
-<button class="w-full flex items-center justify-center gap-1.5 px-space-md py-2 rounded-lg bg-primary-container hover:bg-primary-container/90 text-on-primary-container font-semibold font-label-lg text-label-lg active:scale-[0.98] transition-all duration-150" type="button">
-<span class="material-symbols-outlined text-[16px]">download</span>
-<span>Download Verified Copy</span>
-</button>
-</div>
-</aside>
-</div>
-<!-- Pinned Bottom Status Bar -->
-<footer class="h-7 shrink-0 border-t border-outline-variant bg-surface-container px-space-lg flex items-center justify-between font-label-md text-label-md text-on-surface-variant">
-<div id="statusLeft">28 blobs loaded · 1 selected</div>
-<div class="flex items-center gap-1.5">
-<span class="w-2 h-2 rounded-full bg-tertiary inline-block"></span>
-<span class="text-on-surface">SHA-256 Verified</span>
-</div>
-</footer>
-<script>
-    const rows = document.querySelectorAll('.blob-row');
-    const inspectorMime = document.getElementById('inspectorMime');
-    const inspectorSize = document.getElementById('inspectorSize');
-    const cidSearch = document.getElementById('cidSearch');
-    const mimeFilter = document.getElementById('mimeFilter');
-
-    rows.forEach(row => {
-      row.addEventListener('click', () => {
-        rows.forEach(r => {
-          r.classList.remove('bg-primary-container/20', 'text-on-surface');
-          r.classList.add('hover:bg-surface-container-low');
-          const cidCell = r.querySelector('td:first-child');
-          cidCell.classList.remove('text-primary');
-          cidCell.classList.add('text-on-surface');
-        });
-        row.classList.add('bg-primary-container/20', 'text-on-surface');
-        row.classList.remove('hover:bg-surface-container-low');
-        const cidCell = row.querySelector('td:first-child');
-        cidCell.classList.add('text-primary');
-        cidCell.classList.remove('text-on-surface');
-
-        inspectorMime.textContent = row.dataset.mime;
-        inspectorSize.textContent = row.dataset.bytes;
-      });
-    });
-
-    function filterTable() {
-      const query = cidSearch.value.trim().toLowerCase();
-      const mime = mimeFilter.value;
-      rows.forEach(row => {
-        const matchesCid = row.dataset.cid.toLowerCase().includes(query);
-        const matchesMime = mime === 'all' || row.dataset.mime === mime;
-        row.style.display = (matchesCid && matchesMime) ? '' : 'none';
-      });
-    }
-
-    cidSearch.addEventListener('input', filterTable);
-    mimeFilter.addEventListener('change', filterTable);
-  </script>
-</body></html>
+<body>
+  <div class="app-window">
+    <header class="window-titlebar">
+      <div class="titlebar-left">
+        <div class="traffic-lights" aria-label="Window controls">
+          <span class="traffic-light traffic-light--close"></span>
+          <span class="traffic-light traffic-light--minimize"></span>
+          <span class="traffic-light traffic-light--zoom"></span>
+        </div>
+        <div class="nav-arrows">
+          <button class="icon-btn" type="button" title="Back" aria-label="Back"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5L5.5 8 10 12.5"/></svg></button>
+          <button class="icon-btn is-disabled" type="button" title="Forward" aria-label="Forward" disabled><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg></button>
+        </div>
+      </div>
+      <div class="titlebar-center">
+        <h1 class="titlebar-title">Public Files</h1>
+        <span class="titlebar-subtitle">alice.bsky.social · CIDv1 SHA-256 verified blob inventory</span>
+      </div>
+      <div class="titlebar-right">
+        <button class="icon-btn is-active" type="button" title="Toggle Sidebar" aria-label="Toggle Sidebar"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M6 2.5v11"/></svg></button>
+        <button class="icon-btn" type="button" title="Refresh" aria-label="Refresh"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8a5 5 0 1 1-1.35-3.42"/><path d="M13 3.2v2.6h-2.6"/></svg></button>
+        <button class="icon-btn is-active" type="button" title="Toggle Inspector" aria-label="Toggle Inspector"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M10 2.5v11"/></svg></button>
+      </div>
+    </header>
+    <div class="workspace-body">
+      <aside class="sidebar" aria-label="Workspace navigation">
+        <section class="sidebar-section">
+          <div class="sidebar-section-header"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3" width="11" height="8" rx="1.4"/><path d="M1.2 12.5h13.6"/></svg><span>On My Mac</span></div>
+          <nav class="sidebar-nav">
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M2 4.5a1.5 1.5 0 0 1 1.5-1.5h2.7l1.3 1.5h5A1.5 1.5 0 0 1 14 6v6a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12V4.5z"/></svg><span class="truncate">Files</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="8" cy="8" r="5.8"/><path d="M8 4.8V8l2.2 1.4"/></svg><span class="truncate">Recent</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M8 2.2l1.8 3.6 4 .6-2.9 2.8.7 4L8 11.3l-3.6 1.9.7-4-2.9-2.8 4-.6L8 2.2z"/></svg><span class="truncate">Starred</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5"/></svg><span class="truncate">Trash</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2L3 4v3.8c0 3.2 2.1 5.9 5 7 2.9-1.1 5-3.8 5-7V4L8 2z"/><path d="M6.2 8.2L7.5 9.5 10 6.8"/></svg><span class="truncate">Backups</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 8.5h2.6l1.7-4 2.8 7 1.8-3h3.5"/></svg><span class="truncate">Activity</span></a>
+          </nav>
+        </section>
+        <section class="sidebar-section">
+          <div class="sidebar-section-header"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6"/><circle cx="8" cy="6.2" r="2"/><path d="M4.2 12.6a4.4 4.4 0 0 1 7.6 0"/></svg><span class="truncate">alice.bsky.social</span></div>
+          <nav class="sidebar-nav">
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12h7.3a2.7 2.7 0 0 0 .5-5.3A4.1 4.1 0 0 0 4.6 5.8 3 3 0 0 0 4.5 12z"/></svg><span class="truncate">My Drive</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="6" cy="5.5" r="2.2"/><path d="M2 12.5a4 4 0 0 1 8 0"/><circle cx="11.2" cy="6.2" r="1.7"/><path d="M11 9.5a3 3 0 0 1 3 3"/></svg><span class="truncate">Shared with Me</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="6" cy="5.5" r="2.2"/><path d="M2 12.5a4 4 0 0 1 8 0"/><circle cx="11.2" cy="6.2" r="1.7"/><path d="M11 9.5a3 3 0 0 1 3 3"/></svg><span class="truncate">Team Drives</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 7.5L8 2.8l5.5 4.7"/><path d="M4 6.5v6.5h8V6.5"/></svg><span class="truncate">Overview</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2.5h5.5L12.5 5.5v8H4v-11z"/><path d="M6 7.5h4M6 10h3"/></svg><span class="truncate">Public Records</span></a>
+          <a class="sidebar-item is-active" href="#" aria-current="page"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><rect x="5" y="2.5" width="7.5" height="9.5" rx="1.2"/><path d="M3.5 5v7.5a1.2 1.2 0 0 0 1.2 1.2H10"/></svg><span class="truncate">Public Files</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5L2.5 5.5 8 8.5l5.5-3L8 2.5z"/><path d="M2.5 8.5L8 11.5l5.5-3"/><path d="M2.5 11.2L8 14.2l5.5-3"/></svg><span class="truncate">Spaces</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg><span class="truncate">Private App State</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2L3 4v3.8c0 3.2 2.1 5.9 5 7 2.9-1.1 5-3.8 5-7V4L8 2z"/><path d="M6.2 8.2L7.5 9.5 10 6.8"/></svg><span class="truncate">Backups</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 8.5h2.6l1.7-4 2.8 7 1.8-3h3.5"/></svg><span class="truncate">Activity</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><rect x="2.5" y="2.8" width="11" height="4.2" rx="1"/><rect x="2.5" y="9" width="11" height="4.2" rx="1"/><path d="M5 4.9h1M5 11.1h1"/></svg><span class="truncate">Server &amp; Account</span></a>
+          </nav>
+        </section>
+        <section class="sidebar-section">
+          <div class="sidebar-section-header"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8a5 5 0 1 0 1.5-3.6L3 5.8"/><path d="M3 3.2v2.6h2.6M8 5.2V8l2 1.2"/></svg><span>Opened &amp; Recent</span></div>
+        </section>
+        <section class="sidebar-section">
+          <div class="sidebar-section-header"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M10.8 2.6a3 3 0 0 0-3.7 3.7L3 10.4a1.4 1.4 0 0 0 2 2l4.1-4.1a3 3 0 0 0 3.7-3.7l-1.7 1.7-1.9-.6-.6-1.9 1.7-1.7z"/></svg><span>Utilities</span></div>
+          <nav class="sidebar-nav">
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M2 4.5a1.5 1.5 0 0 1 1.5-1.5h2.7l1.3 1.5h5A1.5 1.5 0 0 1 14 6v6a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12V4.5z"/></svg><span class="truncate">Open Public Repository…</span></a>
+          <a class="sidebar-item" href="#"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M6.5 9.5l3-3"/><path d="M5.2 10.8a2.5 2.5 0 0 1 0-3.5l1.5-1.5a2.5 2.5 0 0 1 3.5 0"/><path d="M10.8 5.2a2.5 2.5 0 0 1 0 3.5l-1.5 1.5a2.5 2.5 0 0 1-3.5 0"/></svg><span class="truncate">Open Space by URI…</span></a>
+          </nav>
+        </section>
+      </aside>
+      <main class="center-pane">
+        <div class="workspace-toolbar">
+          <div class="toolbar-row">
+            <div class="toolbar-group">
+              <button class="btn btn--primary btn--pill" type="button">Scan References</button>
+              <button class="btn btn--pill" type="button">All MIME Types</button>
+            </div>
+            <div class="search-capsule">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L13.5 13.5"/></svg>
+              <input type="search" placeholder="Search CID or MIME type" aria-label="Search blobs" />
+            </div>
+          </div>
+        </div>
+        <div class="content-scroll content-scroll--table">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>CID</th>
+                <th style="width: 135px;">MIME Type</th>
+                <th style="width: 100px;">References</th>
+                <th class="col-right" style="width: 90px;">Size</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="is-selected">
+                <td class="mono truncate" style="font-size: 11px; max-width: 240px;">bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku</td>
+                <td class="cell-secondary">image/jpeg</td>
+                <td class="cell-secondary tabular-nums">3 records</td>
+                <td class="cell-size">1.42 MB</td>
+              </tr>
+              <tr>
+                <td class="mono truncate" style="font-size: 11px; max-width: 240px;">bafkreigx5r7n2m9p4q8w3v6z1y0t2u5i8o4p7a9s2d5f8g1h4j7k0l3m6</td>
+                <td class="cell-secondary">image/png</td>
+                <td class="cell-secondary tabular-nums">1 record</td>
+                <td class="cell-size">842 KB</td>
+              </tr>
+              <tr>
+                <td class="mono truncate" style="font-size: 11px; max-width: 240px;">bafkreia9s8d7f6g5h4j3k2l1m0n9b8v7c6x5z4a3s2d1f0g9h8j7k6l5m4</td>
+                <td class="cell-secondary">image/webp</td>
+                <td class="cell-secondary tabular-nums">12 records</td>
+                <td class="cell-size">318 KB</td>
+              </tr>
+              <tr>
+                <td class="mono truncate" style="font-size: 11px; max-width: 240px;">bafkreiq1w2e3r4t5y6u7i8o9p0a1s2d3f4g5h6j7k8l9z0x1c2v3b4n5m6</td>
+                <td class="cell-secondary">video/mp4</td>
+                <td class="cell-secondary tabular-nums">2 records</td>
+                <td class="cell-size">14.8 MB</td>
+              </tr>
+              <tr>
+                <td class="mono truncate" style="font-size: 11px; max-width: 240px;">bafkreiz9x8c7v6b5n4m3l2k1j0h9g8f7d6s5a4p3o2i1u0y9t8r7e6w5q4</td>
+                <td class="cell-secondary">application/json</td>
+                <td class="cell-secondary tabular-nums">1 record</td>
+                <td class="cell-size">24.6 KB</td>
+              </tr>
+              <tr>
+                <td class="mono truncate" style="font-size: 11px; max-width: 240px;">bafkreim4n5b6v7c8x9z0l1k2j3h4g5f6d7s8a9p0o1i2u3y4t5r6e7w8q9</td>
+                <td class="cell-secondary">image/jpeg</td>
+                <td class="cell-secondary tabular-nums">5 records</td>
+                <td class="cell-size">2.14 MB</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </main>
+      <aside class="inspector-pane inspector-pane--wide" aria-label="Blob metadata inspector">
+        <div class="inspector-section">
+          <h2 class="inspector-title">Blob Inspector</h2>
+          <div class="encryption-banner"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M5.5 8.1l1.7 1.7 3.4-3.6"/></svg><span>CIDv1 SHA-256 Digest Verified</span></div>
+          <div class="toolbar-group" style="margin-top: 6px;">
+            <button class="btn btn--primary btn--small" type="button"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4z"/><circle cx="8" cy="8" r="1.8"/></svg><span>Preview</span></button>
+            <button class="btn btn--small" type="button"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.8v7.4M5 7.5l3 3 3-3M3 12.8h10"/></svg><span>Download</span></button>
+          </div>
+        </div>
+        <div class="inspector-section">
+          <h3 class="inspector-section-title">Metadata</h3>
+          <dl class="inspector-dl">
+            <div class="inspector-dl-row"><dt>MIME Type</dt><dd>image/jpeg</dd></div>
+            <div class="inspector-dl-row"><dt>Size</dt><dd class="mono tabular-nums">1.42 MB</dd></div>
+            <div class="inspector-dl-row"><dt>References</dt><dd class="tabular-nums">3 records</dd></div>
+            <div class="inspector-dl-stack"><dt>CID</dt><dd class="mono text-secondary" style="font-size: 11px; word-break: break-all;">bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku</dd></div>
+          </dl>
+        </div>
+      </aside>
+    </div>
+    <footer class="status-bar">
+      <div class="status-bar-group tabular-nums"><span>10 public blobs loaded</span></div>
+      <div class="status-bar-group"><span class="status-encrypted"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M5.5 8.1l1.7 1.7 3.4-3.6"/></svg><span>CIDv1 SHA-256 verified</span></span></div>
+    </footer>
+  </div>
+</body>
+</html>

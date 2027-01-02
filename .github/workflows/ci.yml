@@ -52,6 +52,7 @@ jobs:
             .github/scripts/test-summarize-xcresult.py
           ./script/verify_release_no_xctest.sh
           python3 script/verify_stitch_manifest.py
+          node script/audit-stitch-prototypes.mjs
 
       - name: Checkout pinned Rust siblings
         working-directory: ATProtoDrive
