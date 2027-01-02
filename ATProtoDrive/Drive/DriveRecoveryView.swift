@@ -1,4 +1,5 @@
 import AppKit
+import DriveCore
 import SwiftUI
 
 enum DriveRecoveryResources {

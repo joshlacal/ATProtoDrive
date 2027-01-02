@@ -974,7 +974,7 @@ public struct SpaceDriveStorage: DriveBlockStorage {
     ///    eliminating any Space-bricking window.
     /// 5. Only after the atomic commit is confirmed on the server does Keychain switch to `newCode`,
     ///    clear `.rotating`, and invalidate all sibling in-process `SpaceVaultCache` instances.
-    func rotateRecoveryCode(to newRecoveryCode: String, progress: @escaping DriveProgress = { _, _ in }) async throws -> DriveCatalog {
+    public func rotateRecoveryCode(to newRecoveryCode: String, progress: @escaping DriveProgress = { _, _ in }) async throws -> DriveCatalog {
         guard access == .personal, !spaceURI.isEmpty else { throw DriveError.wrongPolicy }
         guard wire.applyWrites != nil else { throw DriveError.unsupportedServer }
         let normalizedNewCode = DriveSpaceCipher.normalizeCode(newRecoveryCode)

@@ -1,4 +1,5 @@
 import Darwin
+import DriveCore
 import Foundation
 
 /// Origin of a local `.atdlock` encrypted backup snapshot.

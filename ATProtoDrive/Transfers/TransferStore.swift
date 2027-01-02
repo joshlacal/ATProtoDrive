@@ -1,3 +1,4 @@
+import DriveCore
 import Foundation
 
 /// Capacity errors thrown by `TransferStore.save(_:)` before overwriting persisted state.
