@@ -762,10 +762,11 @@
             defer { folder.cleanUp() }
             let library = DriveLibrary(root: folder.root.appendingPathComponent("Drive"), isSample: true)
             try await DriveSample.seed(library.disk)
-            var catalog = try await library.disk.load()
+            let original = try await library.disk.load()
+            var catalog = original
             let old = try XCTUnwrap(catalog.items.values.first { $0.name == "Old drafts" })
             _ = try catalog.createFolder(named: old.name, parent: nil)
-            _ = try await library.disk.save(catalog)
+            _ = try await library.disk.save(catalog, replacing: original)
             let session = BrowserSession(selectedSource: .global(.localTrash))
             let model = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
             let suite = "ATProtoDrive.Restore." + UUID().uuidString
@@ -848,7 +849,6 @@
             try press(36, "\r")
             try press(125, "\u{F701}")
             await Task.yield()
-            RunLoop.main.run(until: Date())
             try press(7, "x")
             try await capture(view, name: "No matching folders")
             XCTAssertEqual(editor.string, "x")

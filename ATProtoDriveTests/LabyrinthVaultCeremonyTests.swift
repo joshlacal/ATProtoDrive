@@ -665,7 +665,11 @@ struct LabyrinthVaultCeremonyTests {
 
         let conflictBrowser = DriveBrowser(storage: v3Storage, library: cloudLibrary, account: synthAccount, queue: queue)
         await conflictBrowser.load(synchronize: true)
-        let conflictSettled = await waitUntil(timeout: .seconds(10)) { conflictBrowser.busy == nil }
+        let conflictDeadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while conflictBrowser.busy != nil && ContinuousClock.now < conflictDeadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        let conflictSettled = conflictBrowser.busy == nil
         #expect(conflictSettled, "conflictBrowser remained busy: \(String(describing: conflictBrowser.busy))")
 
         let encryptionSheet = DriveEncryptionSheet(model: conflictBrowser)
