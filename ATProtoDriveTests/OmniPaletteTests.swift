@@ -34,7 +34,7 @@ struct OmniPaletteTests {
         #expect(ATProtoIdentifierClassification.classify("did:unknown:123") == nil)
     }
 
-    @Test("classifies canonical and legacy Space URIs and flags invalid Space URI syntax")
+    @Test("classifies canonical Space URIs and flags legacy alpha and malformed Space URI syntax")
     func classifiesSpaceURIs() {
         let canonical = "at:space/did:plc:4hqjfn7m6n5hno3doamuhgef/space.swan.drive/self"
         guard case .spaceURI(let ref) = ATProtoIdentifierClassification.classify(canonical) else {
@@ -45,15 +45,13 @@ struct OmniPaletteTests {
         #expect(ref.authorityDID == "did:plc:4hqjfn7m6n5hno3doamuhgef")
         #expect(ref.spaceType == "space.swan.drive")
         #expect(ref.skey == "self")
-        #expect(ref.isLegacyConverted == false)
 
         let legacy = "at://did:plc:4hqjfn7m6n5hno3doamuhgef/space/space.swan.drive/team"
-        guard case .spaceURI(let legacyRef) = ATProtoIdentifierClassification.classify(legacy) else {
-            Issue.record("Expected legacy Space URI to classify as .spaceURI")
+        guard case .invalidSpaceURI(let rejectedLegacy) = ATProtoIdentifierClassification.classify(legacy) else {
+            Issue.record("Expected legacy alpha Space URI to classify as .invalidSpaceURI")
             return
         }
-        #expect(legacyRef.canonicalURI == "at:space/did:plc:4hqjfn7m6n5hno3doamuhgef/space.swan.drive/team")
-        #expect(legacyRef.isLegacyConverted == true)
+        #expect(rejectedLegacy == legacy)
 
         guard case .invalidSpaceURI = ATProtoIdentifierClassification.classify("at:space/not-a-valid-uri") else {
             Issue.record("Expected malformed Space URI to classify as .invalidSpaceURI")

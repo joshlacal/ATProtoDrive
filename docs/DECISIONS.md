@@ -235,3 +235,13 @@ Rejected: Removing the domain based on an empty replica pending set. Files may s
 Reversible until: A future explicit location removal feature is qualified with concurrent edits and recovery on a signed device.
 
 Override by: Independent storage review and the [offline disconnect acceptance cases](mobile-files.md).
+
+## 2026-12-31 · ATProtoDrive · Retire LegacySpaceURI alpha compatibility shim
+
+Chose: delete `LegacySpaceURI` and require the canonical `at:space/{authorityDID}/{spaceType}/{skey}` URI format across Spaces, identifier resolution, Drive share links, Team Drives, Backups, and archive verification. This supersedes the temporary alpha URI conversion note in the 2026-12-16 decision entry.
+
+- Saved custom Space URIs in `UserDefaults` that fail `SpaceRef(uriString:)` (including unmigrated alpha `at://{spaceDid}/space/...` entries) are pruned on load and the cleaned list is written back.
+- Pasted alpha `at://.../space/...` URIs are rejected locally with an error message directing users to `at:space/`, without making network requests.
+- Unmigrated alpha backup manifests fail `SpaceRef(uriString:)` during archive verification rather than being rewritten, while account matching in `BackupStore` continues to match on `manifest.did` and `writerDID`.
+
+Rejected: keeping the temporary alpha rewrite shim into beta, which added silent normalization across unrelated subsystems and obscured invalid Space URIs.

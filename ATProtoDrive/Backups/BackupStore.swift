@@ -128,7 +128,7 @@ public final class BackupStore {
         case .publicRepository(let repoDID):
             return repoDID == did
         case .permissionedSpace(let spaceURI, let writerDID):
-            let ref = try? SpaceRef(uriString: LegacySpaceURI.normalized(spaceURI))
+            let ref = try? SpaceRef(uriString: spaceURI)
             return writerDID == did || ref?.spaceDID == did
         case .privateAppState(_, let accountDID):
             return accountDID == did
@@ -350,9 +350,8 @@ public final class BackupStore {
         let matching = packages.filter { candidate in
             if package.manifest.isSpaceBackup {
                 guard candidate.manifest.isSpaceBackup else { return false }
-                let lhsSpace = package.manifest.spaceURI.map(LegacySpaceURI.normalized)
-                let rhsSpace = candidate.manifest.spaceURI.map(LegacySpaceURI.normalized)
-                return lhsSpace == rhsSpace && candidate.manifest.did == package.manifest.did
+                return package.manifest.spaceURI == candidate.manifest.spaceURI
+                    && candidate.manifest.did == package.manifest.did
             } else {
                 return !candidate.manifest.isSpaceBackup && candidate.manifest.did == package.manifest.did
             }

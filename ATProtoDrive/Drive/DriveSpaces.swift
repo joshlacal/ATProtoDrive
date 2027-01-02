@@ -909,7 +909,7 @@ public enum DriveShareLink: Sendable {
         if let rawURI = components.queryItems?.first(where: { $0.name == uriQueryName })?.value {
             let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty,
-                  let ref = try? SpaceRef(uriString: LegacySpaceURI.normalized(trimmed)),
+                  let ref = try? SpaceRef(uriString: trimmed),
                   ref.spaceType == SpaceDriveStorage.shareType
             else {
                 return nil
@@ -932,14 +932,14 @@ public enum DriveShareLink: Sendable {
     }
 
     /// Accepts either a share deep link (`blue.catbird.atprotodrive://share?...` / `atprotodrive://share?...`)
-    /// or a raw `at:space/...` (or legacy `at://.../space/...`) share Space URI.
+    /// or a raw `at:space/...` share Space URI.
     public static func parseAddressOrLink(_ input: String) -> SpaceRef? {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         if let url = URL(string: trimmed), let fromLink = parse(url) {
             return fromLink
         }
-        guard let ref = try? SpaceRef(uriString: LegacySpaceURI.normalized(trimmed)),
+        guard let ref = try? SpaceRef(uriString: trimmed),
               ref.spaceType == SpaceDriveStorage.shareType
         else {
             return nil

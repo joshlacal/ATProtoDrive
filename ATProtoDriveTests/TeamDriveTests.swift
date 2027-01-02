@@ -563,9 +563,19 @@ struct TeamDriveTests {
         let legacyURI = "at://\(Self.groupDID)/space/\(DriveV3GroupHost.teamDriveSpaceType)/design-docs"
         let otherAccountDID = "did:plc:otherteamdrivemember0000000"
 
-        // Persist custom URI using legacy alpha format and verify normalization + SpaceListModel sync
+        // Alpha-form URIs are no longer converted or persisted
         TeamDriveLocalStore.addCustomSpaceURI(
             legacyURI,
+            for: Self.accountDID,
+            syncSpaceList: true,
+            userDefaults: defaults
+        )
+        #expect(TeamDriveLocalStore.loadCustomSpaceURIs(for: Self.accountDID, userDefaults: defaults).isEmpty)
+        #expect(SpaceListModel.loadCustomSpaceURIs(for: Self.accountDID, userDefaults: defaults).isEmpty)
+
+        // Persist canonical at:space/ custom URI (with whitespace) and verify normalization + SpaceListModel sync
+        TeamDriveLocalStore.addCustomSpaceURI(
+            "  \(Self.spaceURI)  ",
             for: Self.accountDID,
             syncSpaceList: true,
             userDefaults: defaults
@@ -577,7 +587,7 @@ struct TeamDriveTests {
         // Persist custom display name and verify per-account isolation and fallback
         TeamDriveLocalStore.saveDisplayName(
             "  Engineering Docs  ",
-            for: legacyURI,
+            for: Self.spaceURI,
             accountDID: Self.accountDID,
             userDefaults: defaults
         )

@@ -783,21 +783,11 @@ public struct OmniLocationPaletteView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(presentation.title)
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            if reference.isLegacyConverted {
-                                Text("Legacy URI")
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(DriveTheme.conflictAmber)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(DriveTheme.conflictAmber.opacity(0.14), in: Capsule())
-                            }
-                        }
+                        Text(presentation.title)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
 
                         Text(presentation.subtitle)
                             .font(.system(size: 11, design: .monospaced))
