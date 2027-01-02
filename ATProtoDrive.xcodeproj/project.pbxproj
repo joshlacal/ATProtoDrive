@@ -1829,8 +1829,6 @@
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-ldrive_labyrinth",
-					"-force_load",
-					"$(BUILT_PRODUCTS_DIR)/libATProtoDriveCore.a",
 				);
 				SWIFT_INCLUDE_PATHS = "$(SRCROOT)/DriveLabyrinth/include";
 				LD_RUNPATH_SEARCH_PATHS = (
