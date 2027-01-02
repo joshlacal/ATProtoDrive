@@ -737,7 +737,7 @@ final class DriveBrowser {
     private(set) var isSearching = false
     @ObservationIgnored private var suppressingSearchDebounce = false
     @ObservationIgnored private var suppressingQueryRefresh = false
-    @ObservationIgnored private var catalogVersion: UInt64 = 0
+    private(set) var catalogVersion: UInt64 = 0
     @ObservationIgnored private var queryGeneration: UInt64 = 0
     @ObservationIgnored private var queryTask: Task<Void, Never>?
     var query = DriveQuery() {

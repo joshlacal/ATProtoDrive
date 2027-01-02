@@ -173,6 +173,120 @@ struct DriveOfflineSyncLensView: View {
         var id: String { rawValue }
     }
 
+    struct DerivedState: Sendable {
+        struct FilterKey: Equatable, Sendable {
+            let pinnedIDs: Set<UUID>
+            let cachedIDs: Set<UUID>
+            let availability: AvailabilityFilter
+            let query: String
+        }
+
+        private(set) var loadedCatalogVersion: UInt64?
+        private(set) var sortedActiveItems: [DriveItem] = []
+        private(set) var folderSizes: [UUID: Int64] = [:]
+        private(set) var effectivePinnedIDs: Set<UUID> = []
+        private(set) var visibleItems: [DriveItem] = []
+        private(set) var totalPinnedCount = 0
+        private(set) var totalCachedCount = 0
+        private(set) var totalCloudOnlyCount = 0
+        private var catalogIndex: DriveCatalogIndex = .empty
+        private var lastFilterKey: FilterKey?
+
+        /// Rebuilds the sorted active list, folder sizes, filtered subset, and summary counts
+        /// only when `version` differs from the currently cached catalog snapshot.
+        /// Returns `true` when a full catalog sort and folder-size rebuild occurred.
+        @discardableResult
+        mutating func syncCatalog(
+            version: UInt64,
+            index: DriveCatalogIndex,
+            pinnedIDs: Set<UUID>,
+            cachedIDs: Set<UUID> = [],
+            availability: AvailabilityFilter,
+            query: String
+        ) -> Bool {
+            guard loadedCatalogVersion != version else {
+                syncFilter(pinnedIDs: pinnedIDs, cachedIDs: cachedIDs, availability: availability, query: query)
+                return false
+            }
+            catalogIndex = index
+            sortedActiveItems = DriveOfflineSyncLensView.sortedActiveItems(in: index)
+            folderSizes = DriveOfflineSyncLensView.folderLogicalSizes(in: index)
+            loadedCatalogVersion = version
+            lastFilterKey = nil
+            syncFilter(pinnedIDs: pinnedIDs, cachedIDs: cachedIDs, availability: availability, query: query)
+            return true
+        }
+
+        /// Recomputes filtered visible items and summary counts from cached `sortedActiveItems`
+        /// without re-sorting the catalog or recomputing folder sizes.
+        /// Returns `true` when filtered items and counts were recomputed.
+        @discardableResult
+        mutating func syncFilter(
+            pinnedIDs: Set<UUID>,
+            cachedIDs: Set<UUID> = [],
+            availability: AvailabilityFilter,
+            query: String
+        ) -> Bool {
+            guard loadedCatalogVersion != nil else { return false }
+            let key = FilterKey(pinnedIDs: pinnedIDs, cachedIDs: cachedIDs, availability: availability, query: query)
+            guard lastFilterKey != key else { return false }
+            let resolvedPinnedIDs = DriveOfflineSyncLensView.effectivePinnedIDs(
+                for: sortedActiveItems,
+                pinnedIDs: pinnedIDs,
+                in: catalogIndex
+            )
+            effectivePinnedIDs = resolvedPinnedIDs
+            visibleItems = DriveOfflineSyncLensView.filterItems(
+                sortedActiveItems,
+                pinnedIDs: resolvedPinnedIDs,
+                cachedIDs: cachedIDs,
+                availability: availability,
+                query: query
+            )
+            var pinnedCount = 0
+            var cachedCount = 0
+            for item in sortedActiveItems {
+                if resolvedPinnedIDs.contains(item.id) {
+                    pinnedCount += 1
+                } else if cachedIDs.contains(item.id) {
+                    cachedCount += 1
+                }
+            }
+            totalPinnedCount = pinnedCount
+            totalCachedCount = cachedCount
+            totalCloudOnlyCount = max(0, sortedActiveItems.count - pinnedCount - cachedCount)
+            lastFilterKey = key
+            return true
+        }
+
+        mutating func clear() {
+            guard loadedCatalogVersion != nil else { return }
+            loadedCatalogVersion = nil
+            catalogIndex = .empty
+            sortedActiveItems = []
+            folderSizes = [:]
+            effectivePinnedIDs = []
+            visibleItems = []
+            totalPinnedCount = 0
+            totalCachedCount = 0
+            totalCloudOnlyCount = 0
+            lastFilterKey = nil
+        }
+    }
+
+    private struct CatalogRefreshKey: Equatable {
+        let modelID: ObjectIdentifier
+        let isOfflineEnabled: Bool
+        let catalogVersion: UInt64
+    }
+
+    private struct FilterRefreshKey: Equatable {
+        let filterText: String
+        let availabilityFilter: AvailabilityFilter
+        let pinnedIDs: Set<UUID>
+        let cachedIDs: Set<UUID>
+    }
+
     @Bindable var model: DriveBrowser
     let location: String
     var selectLens: ((DriveWorkspaceLens) -> Void)?
@@ -183,7 +297,7 @@ struct DriveOfflineSyncLensView: View {
     @State private var filterText = ""
     @State private var availabilityFilter: AvailabilityFilter = .all
     @State private var confirmingRemoveOffline = false
-    @State private var hoveredItemID: UUID?
+    @State private var derivedState = DerivedState()
 
     private var isMountedInFinder: Bool {
         if let finderController, !finderController.isDisabled {
@@ -213,6 +327,28 @@ struct DriveOfflineSyncLensView: View {
         return totals
     }
 
+    /// Precomputes recursive logical byte totals for every non-trashed folder from pre-indexed active files and ancestor chains.
+    nonisolated static func folderLogicalSizes(in index: DriveCatalogIndex) -> [UUID: Int64] {
+        var totals: [UUID: Int64] = [:]
+        for item in index.activeFiles {
+            let bytes = item.current?.size ?? 0
+            guard bytes > 0 else { continue }
+            for ancestor in index.ancestors(of: item) {
+                totals[ancestor.id, default: 0] += bytes
+            }
+        }
+        return totals
+    }
+
+    /// Returns all active (non-trashed) items sorted folders-first, then by name with UUID tie-breaker.
+    nonisolated static func sortedActiveItems(in index: DriveCatalogIndex) -> [DriveItem] {
+        index.activeItems.sorted { lhs, rhs in
+            if lhs.isFolder != rhs.isFolder { return lhs.isFolder }
+            let order = lhs.name.localizedStandardCompare(rhs.name)
+            return order == .orderedSame ? lhs.id.uuidString < rhs.id.uuidString : order == .orderedAscending
+        }
+    }
+
     /// Pure filtering helper used by `DriveOfflineSyncLensView` and unit tests so totals stay accurate under search/filter pills.
     nonisolated static func filterItems(
         _ items: [DriveItem],
@@ -234,18 +370,42 @@ struct DriveOfflineSyncLensView: View {
         }
     }
 
-    private var allNonTrashedItems: [DriveItem] {
-        model.catalog.items.values
-            .filter { !model.catalog.isTrashed($0) }
-            .sorted { lhs, rhs in
-                if lhs.isFolder != rhs.isFolder { return lhs.isFolder }
-                let order = lhs.name.localizedStandardCompare(rhs.name)
-                return order == .orderedSame ? lhs.id.uuidString < rhs.id.uuidString : order == .orderedAscending
-            }
+    /// Resolves effective pinned item IDs (including items inheriting pin state from an ancestor folder) using pre-indexed ancestors.
+    nonisolated static func effectivePinnedIDs(
+        for items: [DriveItem],
+        pinnedIDs: Set<UUID>,
+        in index: DriveCatalogIndex
+    ) -> Set<UUID> {
+        guard !pinnedIDs.isEmpty else { return [] }
+        var resolved: Set<UUID> = []
+        for item in items where pinnedIDs.contains(item.id) || index.ancestors(of: item).contains(where: { pinnedIDs.contains($0.id) }) {
+            resolved.insert(item.id)
+        }
+        return resolved
     }
 
-    private func effectivePinnedIDs(for items: [DriveItem]) -> Set<UUID> {
-        Set(items.filter { model.isItemPinnedOffline($0) }.map(\.id))
+    private var catalogRefreshKey: CatalogRefreshKey {
+        let modelID = ObjectIdentifier(model)
+        guard model.offlineStatus != nil else {
+            return CatalogRefreshKey(modelID: modelID, isOfflineEnabled: false, catalogVersion: 0)
+        }
+        return CatalogRefreshKey(
+            modelID: modelID,
+            isOfflineEnabled: true,
+            catalogVersion: model.catalogVersion
+        )
+    }
+
+    private var filterRefreshKey: FilterRefreshKey {
+        guard model.offlineStatus != nil else {
+            return FilterRefreshKey(filterText: "", availabilityFilter: .all, pinnedIDs: [], cachedIDs: [])
+        }
+        return FilterRefreshKey(
+            filterText: filterText,
+            availabilityFilter: availabilityFilter,
+            pinnedIDs: model.pinnedOfflineItemIDs,
+            cachedIDs: model.cachedOfflineItemIDs
+        )
     }
 
     private var isFiltered: Bool {
@@ -253,21 +413,6 @@ struct DriveOfflineSyncLensView: View {
     }
 
     var body: some View {
-        let allItems = allNonTrashedItems
-        let pinnedIDs = effectivePinnedIDs(for: allItems)
-        let cachedIDs = model.cachedOfflineItemIDs
-        let visibleItems = Self.filterItems(
-            allItems,
-            pinnedIDs: pinnedIDs,
-            cachedIDs: cachedIDs,
-            availability: availabilityFilter,
-            query: filterText
-        )
-        let folderSizes = Self.folderLogicalSizes(in: model.catalog)
-        let totalPinnedCount = allItems.filter { pinnedIDs.contains($0.id) }.count
-        let totalCachedCount = allItems.filter { !pinnedIDs.contains($0.id) && cachedIDs.contains($0.id) }.count
-        let totalCloudOnlyCount = max(0, allItems.count - totalPinnedCount - totalCachedCount)
-
         VStack(spacing: 0) {
             DriveWorkspaceLensHeaderBar(
                 model: model,
@@ -281,15 +426,8 @@ struct DriveOfflineSyncLensView: View {
             GeometryReader { geo in
                 let showVaultInspector = model.isEncrypted && geo.size.width >= 860
                 HStack(spacing: 0) {
-                    mainOfflineSurface(
-                        allItems: allItems,
-                        visibleItems: visibleItems,
-                        totalPinnedCount: totalPinnedCount,
-                        totalCachedCount: totalCachedCount,
-                        totalCloudOnlyCount: totalCloudOnlyCount,
-                        folderSizes: folderSizes
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    mainOfflineSurface
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     if showVaultInspector {
                         Divider()
@@ -308,27 +446,50 @@ struct DriveOfflineSyncLensView: View {
             confirmingRemoveOffline = false
             model.refreshOfflineAvailability()
         }
+        .onChange(of: catalogRefreshKey, initial: true) { oldKey, newKey in
+            if oldKey.modelID != newKey.modelID {
+                derivedState.clear()
+            }
+            if newKey.isOfflineEnabled {
+                derivedState.syncCatalog(
+                    version: newKey.catalogVersion,
+                    index: model.catalogIndex,
+                    pinnedIDs: model.pinnedOfflineItemIDs,
+                    cachedIDs: model.cachedOfflineItemIDs,
+                    availability: availabilityFilter,
+                    query: filterText
+                )
+            } else {
+                derivedState.clear()
+            }
+        }
+        .onChange(of: filterRefreshKey) { _, key in
+            guard model.offlineStatus != nil else { return }
+            derivedState.syncFilter(
+                pinnedIDs: key.pinnedIDs,
+                cachedIDs: key.cachedIDs,
+                availability: key.availabilityFilter,
+                query: key.filterText
+            )
+        }
         .onExitCommand { close() }
     }
 
     @ViewBuilder
-    private func mainOfflineSurface(
-        allItems: [DriveItem],
-        visibleItems: [DriveItem],
-        totalPinnedCount: Int,
-        totalCachedCount: Int,
-        totalCloudOnlyCount: Int,
-        folderSizes: [UUID: Int64]
-    ) -> some View {
+    private var mainOfflineSurface: some View {
         if let status = model.offlineStatus {
+            let allCount = derivedState.sortedActiveItems.count
+            let visibleItems = derivedState.visibleItems
+            let folderSizes = derivedState.folderSizes
+
             VStack(spacing: 0) {
                 offlineSummaryBar(
                     status: status,
-                    totalCount: allItems.count,
+                    totalCount: allCount,
                     visibleCount: visibleItems.count,
-                    pinnedCount: totalPinnedCount,
-                    cachedCount: totalCachedCount,
-                    cloudOnlyCount: totalCloudOnlyCount
+                    pinnedCount: derivedState.totalPinnedCount,
+                    cachedCount: derivedState.totalCachedCount,
+                    cloudOnlyCount: derivedState.totalCloudOnlyCount
                 )
                 Divider()
 
@@ -345,7 +506,10 @@ struct DriveOfflineSyncLensView: View {
                 offlineTableHeader
                 Divider()
 
-                if visibleItems.isEmpty {
+                if derivedState.loadedCatalogVersion == nil {
+                    Color.clear
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if visibleItems.isEmpty {
                     ContentUnavailableView {
                         Label(
                             !isFiltered ? "No files in \(location)" : "No matching files",
@@ -355,7 +519,7 @@ struct DriveOfflineSyncLensView: View {
                         Text(
                             !isFiltered
                                 ? "Files added to \(location) will appear here with per-item offline pin and evict controls."
-                                : "No items match the current offline filter. Clear the filter to view all \(allItems.count.formatted()) items."
+                                : "No items match the current offline filter. Clear the filter to view all \(allCount.formatted()) items."
                         )
                     } actions: {
                         if isFiltered {
@@ -375,7 +539,28 @@ struct DriveOfflineSyncLensView: View {
                                 if index > 0 {
                                     Divider().padding(.leading, 48)
                                 }
-                                offlineItemRow(item, status: status, folderSizes: folderSizes)
+                                let availability: DriveOfflineAvailability = if derivedState.effectivePinnedIDs.contains(item.id) {
+                                    .pinned
+                                } else if model.cachedOfflineItemIDs.contains(item.id) {
+                                    .cached
+                                } else {
+                                    .cloudOnly
+                                }
+                                DriveOfflineSyncRowView(
+                                    item: item,
+                                    catalogIndex: model.catalogIndex,
+                                    availability: availability,
+                                    isToggling: model.togglingOfflineItemIDs.contains(item.id),
+                                    isPendingUpload: availability == .cached && model.isItemPendingUpload(item),
+                                    isEncrypted: model.isEncrypted,
+                                    isBusy: model.busy != nil,
+                                    lastSync: status.lastSync,
+                                    itemSize: item.isFolder ? (folderSizes[item.id] ?? 0) : (item.current?.size ?? 0),
+                                    reveal: { reveal(item) },
+                                    setPinned: { newValue in
+                                        model.setOfflinePinned(newValue, for: item)
+                                    }
+                                )
                             }
                         }
                     }
@@ -580,133 +765,6 @@ struct DriveOfflineSyncLensView: View {
         .padding(.vertical, 8)
     }
 
-    private func offlineAvailabilityLabel(for availability: DriveOfflineAvailability) -> String {
-        switch availability {
-        case .pinned: "Pinned"
-        case .cached: "Cached"
-        case .cloudOnly: "Cloud Only"
-        }
-    }
-
-    private func offlineItemRow(
-        _ item: DriveItem,
-        status: DriveReplica.Status,
-        folderSizes: [UUID: Int64]
-    ) -> some View {
-        let availability = model.offlineAvailability(for: item)
-        let isPinned = availability == .pinned
-        let isToggling = model.togglingOfflineItemIDs.contains(item.id)
-        let isHovered = hoveredItemID == item.id
-        let parents = model.catalog.ancestors(of: item).map(\.name)
-        let subtitlePath = parents.isEmpty ? nil : parents.joined(separator: " › ")
-        let itemSize = item.isFolder ? (folderSizes[item.id] ?? 0) : (item.current?.size ?? 0)
-        let availabilityLabel = offlineAvailabilityLabel(for: availability)
-
-        return HStack(spacing: 12) {
-            HStack(spacing: 10) {
-                if item.isFolder {
-                    Image(systemName: "folder.fill")
-                        .font(.system(size: 16))
-                        .foregroundStyle(DriveTheme.folderCyanGradient)
-                        .frame(width: 20, height: 20)
-                } else {
-                    DriveIcon(item: item, size: 20)
-                }
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(item.name)
-                        .font(.body.weight(.medium))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if let subtitlePath {
-                        Text(subtitlePath)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.head)
-                    }
-                }
-                Spacer(minLength: 4)
-                if isHovered {
-                    if availability == .cached && !isToggling && !model.isItemPendingUpload(item) {
-                        Button("Free Space") {
-                            model.setOfflinePinned(false, for: item)
-                        }
-                        .buttonStyle(.borderless)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .disabled(model.busy != nil)
-                        .help("Remove local cached copy of \(item.name)")
-                    }
-                    Button("Reveal") {
-                        reveal(item)
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(Color.accentColor)
-                    .help("Show \(item.name) in Files")
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            HStack(spacing: 8) {
-                if isToggling {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .frame(width: 28, alignment: .center)
-                } else {
-                    Toggle(
-                        "Keep \(item.name) offline",
-                        isOn: Binding(
-                            get: { isPinned },
-                            set: { newValue in
-                                model.setOfflinePinned(newValue, for: item)
-                            }
-                        )
-                    )
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
-                    .disabled(model.busy != nil)
-                }
-                Text(availabilityLabel)
-                    .font(.caption)
-                    .foregroundStyle(isPinned ? .primary : .secondary)
-            }
-            .frame(width: 144, alignment: .leading)
-
-            HStack(spacing: 8) {
-                Text(status.lastSync.formatted(date: .abbreviated, time: .shortened))
-                    .font(.caption)
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                if model.isEncrypted {
-                    Label("Encrypted", systemImage: "lock.fill")
-                        .font(.caption)
-                        .foregroundStyle(.indigo)
-                } else if isPinned {
-                    Label("Verified", systemImage: "checkmark.shield")
-                        .font(.caption)
-                        .foregroundStyle(.cyan)
-                }
-            }
-            .frame(width: 210, alignment: .leading)
-
-            Text(DriveUsage.formatSize(itemSize))
-                .font(.system(.callout, design: .monospaced))
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-                .frame(width: 96, alignment: .trailing)
-        }
-        .padding(.horizontal, 20)
-        .frame(minHeight: 40)
-        .background(isHovered ? DriveTheme.hoverFill : Color.clear)
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            hoveredItemID = hovering ? item.id : (hoveredItemID == item.id ? nil : hoveredItemID)
-        }
-    }
-
     private var enableOfflineView: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
@@ -757,6 +815,145 @@ struct DriveOfflineSyncLensView: View {
             .frame(maxWidth: 540, alignment: .leading)
             .padding(28)
             .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+    }
+}
+
+struct DriveOfflineSyncRowView: View {
+    let item: DriveItem
+    let catalogIndex: DriveCatalogIndex
+    let availability: DriveOfflineAvailability
+    let isToggling: Bool
+    let isPendingUpload: Bool
+    let isEncrypted: Bool
+    let isBusy: Bool
+    let lastSync: Date
+    let itemSize: Int64
+    let reveal: () -> Void
+    let setPinned: (Bool) -> Void
+
+    @State private var isHovered = false
+
+    private var isPinned: Bool {
+        availability == .pinned
+    }
+
+    private var availabilityLabel: String {
+        switch availability {
+        case .pinned: "Pinned"
+        case .cached: "Cached"
+        case .cloudOnly: "Cloud Only"
+        }
+    }
+
+    nonisolated static func subtitlePath(for item: DriveItem, in index: DriveCatalogIndex) -> String? {
+        let path = index.parentLocationPath(for: item, compact: true)
+        return path.isEmpty ? nil : path
+    }
+
+    var body: some View {
+        let subtitlePath = Self.subtitlePath(for: item, in: catalogIndex)
+
+        HStack(spacing: 12) {
+            HStack(spacing: 10) {
+                if item.isFolder {
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(DriveTheme.folderCyanGradient)
+                        .frame(width: 20, height: 20)
+                } else {
+                    DriveIcon(item: item, size: 20)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(item.name)
+                        .font(.body.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let subtitlePath {
+                        Text(subtitlePath)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                    }
+                }
+                Spacer(minLength: 4)
+                if isHovered {
+                    if availability == .cached && !isToggling && !isPendingUpload {
+                        Button("Free Space") {
+                            setPinned(false)
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .disabled(isBusy)
+                        .help("Remove local cached copy of \(item.name)")
+                    }
+                    Button("Reveal") {
+                        reveal()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.accentColor)
+                    .help("Show \(item.name) in Files")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 8) {
+                if isToggling {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .frame(width: 28, alignment: .center)
+                } else {
+                    Toggle(
+                        "Keep \(item.name) offline",
+                        isOn: Binding(
+                            get: { isPinned },
+                            set: setPinned
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .disabled(isBusy)
+                }
+                Text(availabilityLabel)
+                    .font(.caption)
+                    .foregroundStyle(isPinned ? .primary : .secondary)
+            }
+            .frame(width: 144, alignment: .leading)
+
+            HStack(spacing: 8) {
+                Text(lastSync.formatted(date: .abbreviated, time: .shortened))
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if isEncrypted {
+                    Label("Encrypted", systemImage: "lock.fill")
+                        .font(.caption)
+                        .foregroundStyle(.indigo)
+                } else if isPinned {
+                    Label("Verified", systemImage: "checkmark.shield")
+                        .font(.caption)
+                        .foregroundStyle(.cyan)
+                }
+            }
+            .frame(width: 210, alignment: .leading)
+
+            Text(DriveUsage.formatSize(itemSize))
+                .font(.system(.callout, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .frame(width: 96, alignment: .trailing)
+        }
+        .padding(.horizontal, 20)
+        .frame(minHeight: 40)
+        .background(isHovered ? DriveTheme.hoverFill : Color.clear)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            isHovered = hovering
         }
     }
 }
