@@ -1,0 +1,5 @@
+// Single source of truth for ATProtoDrive version and build numbers.
+// Inherited by ATProtoDrive, ATProtoDriveFileProvider, ATProtoDriveSyncAgent, and ATProtoDriveTests.
+// Increment CURRENT_PROJECT_VERSION for every release before tagging.
+MARKETING_VERSION = 1.0
+CURRENT_PROJECT_VERSION = 2

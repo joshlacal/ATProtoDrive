@@ -1,0 +1,392 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run full build, notarization, stapling, recovery kit, and checksum checks without publishing a GitHub Release'
+        type: boolean
+        default: true
+      format:
+        description: 'App distribution archive format'
+        type: choice
+        options:
+          - dmg
+          - zip
+        default: dmg
+      tag:
+        description: 'Release tag override (defaults to v<MARKETING_VERSION> from Version.xcconfig)'
+        type: string
+        default: ''
+      prerelease:
+        description: 'Mark GitHub Release as a prerelease'
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      marketing_version: ${{ steps.meta.outputs.marketing_version }}
+      build_number: ${{ steps.meta.outputs.build_number }}
+      tag: ${{ steps.meta.outputs.tag }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+      format: ${{ steps.meta.outputs.format }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Checkout ATProtoDrive
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read Version.xcconfig and validate release parameters
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_FORMAT: ${{ inputs.format }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          read_key() {
+            awk -F= -v k="$1" '
+              /^[[:space:]]*\/\// || /^[[:space:]]*$/ { next }
+              {
+                lhs = $1; gsub(/^[[:space:]]+|[[:space:]]+$/, "", lhs)
+                if (lhs == k) {
+                  rhs = substr($0, index($0, "=") + 1)
+                  gsub(/^[[:space:]]+|[[:space:]]+$/, "", rhs)
+                  val = rhs
+                }
+              }
+              END { print val }
+            ' Version.xcconfig
+          }
+
+          MARKETING_VERSION="$(read_key MARKETING_VERSION)"
+          BUILD_NUMBER="$(read_key CURRENT_PROJECT_VERSION)"
+
+          if [[ -z "$MARKETING_VERSION" ]]; then
+            echo "error: MARKETING_VERSION is empty in Version.xcconfig" >&2
+            exit 1
+          fi
+          if [[ ! "$BUILD_NUMBER" =~ ^[0-9]+$ || "$BUILD_NUMBER" -lt 1 ]]; then
+            echo "error: CURRENT_PROJECT_VERSION must be a positive integer (got: '$BUILD_NUMBER')" >&2
+            exit 1
+          fi
+
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            TAG="$REF_NAME"
+            DRY_RUN="false"
+            FORMAT="dmg"
+            PRERELEASE="false"
+          else
+            TAG="${INPUT_TAG:-v${MARKETING_VERSION}}"
+            DRY_RUN="${INPUT_DRY_RUN:-true}"
+            FORMAT="${INPUT_FORMAT:-dmg}"
+            PRERELEASE="${INPUT_PRERELEASE:-false}"
+          fi
+
+          if [[ "$TAG" != "v${MARKETING_VERSION}" && "$TAG" != "v${MARKETING_VERSION}-"* ]]; then
+            echo "error: tag '$TAG' does not match MARKETING_VERSION '$MARKETING_VERSION' in Version.xcconfig" >&2
+            exit 1
+          fi
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
+          {
+            echo "marketing_version=$MARKETING_VERSION"
+            echo "build_number=$BUILD_NUMBER"
+            echo "tag=$TAG"
+            echo "dry_run=$DRY_RUN"
+            echo "format=$FORMAT"
+            echo "prerelease=$PRERELEASE"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Verify sibling repository pins
+        env:
+          GITHUB_TOKEN: ${{ secrets.SIBLING_REPOS_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/check-sibling-pins.py
+          ./script/verify_sibling_pins.sh --verify-remote
+
+  build-linux-recovery:
+    name: Build Linux atd-recover (${{ matrix.label }})
+    needs: prepare
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - label: Linux-x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - label: Linux-arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout ATProtoDrive
+        uses: actions/checkout@v4
+        with:
+          path: workspace/ATProtoDrive
+
+      - name: Checkout pinned Rust siblings
+        working-directory: workspace/ATProtoDrive
+        env:
+          SIBLING_REPOS_TOKEN: ${{ secrets.SIBLING_REPOS_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${SIBLING_REPOS_TOKEN:-}" ]]; then
+            AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$SIBLING_REPOS_TOKEN" | base64 | tr -d '\n')"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+            export GIT_CONFIG_VALUE_0="$AUTH_HEADER"
+          fi
+          ./.github/scripts/checkout-siblings.sh labyrinth Petrel catbird-atproto
+
+      - name: Install musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools file
+
+      - name: Install Rust toolchain and musl target
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add "${{ matrix.target }}"
+          rustc --version
+          cargo --version
+
+      - name: Build and natively test atd-recover (${{ matrix.target }})
+        run: |
+          set -euo pipefail
+          workspace/ATProtoDrive/script/build_recovery_kit.sh \
+            --target "${{ matrix.target }}" \
+            --output-binary "${{ runner.temp }}/readers/${{ matrix.label }}/atd-recover"
+
+      - name: Upload Linux atd-recover artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: recovery-${{ matrix.label }}
+          path: ${{ runner.temp }}/readers/${{ matrix.label }}/atd-recover
+          if-no-files-found: error
+          retention-days: 7
+
+  release-macos:
+    name: Build, notarize, package, and publish (${{ needs.prepare.outputs.tag }})
+    needs:
+      - prepare
+      - build-linux-recovery
+    # The pinned Petrel manifest requires Swift tools 6.4.
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout ATProtoDrive
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          path: workspace/ATProtoDrive
+
+      - name: Checkout all pinned sibling repositories
+        working-directory: workspace/ATProtoDrive
+        env:
+          SIBLING_REPOS_TOKEN: ${{ secrets.SIBLING_REPOS_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${SIBLING_REPOS_TOKEN:-}" ]]; then
+            AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$SIBLING_REPOS_TOKEN" | base64 | tr -d '\n')"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+            export GIT_CONFIG_VALUE_0="$AUTH_HEADER"
+          fi
+          ./.github/scripts/checkout-siblings.sh --all
+
+      - name: Preflight Xcode 27 / Swift 6.4 toolchain and package resolution
+        working-directory: workspace/ATProtoDrive
+        run: |
+          set -euo pipefail
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version
+          xcrun swift --version
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import subprocess
+
+          xcode_out = subprocess.check_output(["xcodebuild", "-version"], text=True)
+          xcode_match = re.search(r"Xcode\s+(\d+)\.(\d+)", xcode_out)
+          assert xcode_match, f"unexpected xcodebuild -version output: {xcode_out!r}"
+          xcode_ver = (int(xcode_match.group(1)), int(xcode_match.group(2)))
+          assert xcode_ver >= (27, 0), f"Xcode >= 27.0 required, got {xcode_ver[0]}.{xcode_ver[1]}"
+
+          swift_out = subprocess.check_output(["xcrun", "swift", "--version"], text=True)
+          swift_match = re.search(r"Swift version\s+(\d+)\.(\d+)", swift_out)
+          assert swift_match, f"unexpected swift --version output: {swift_out!r}"
+          swift_ver = (int(swift_match.group(1)), int(swift_match.group(2)))
+
+          required = [(6, 4, "minimum")]
+          for sibling in ("Petrel", "Swan"):
+              manifest = pathlib.Path("..") / sibling / "Package.swift"
+              assert manifest.is_file(), f"missing sibling manifest: {manifest}"
+              first_line = manifest.read_text(encoding="utf-8").splitlines()[0]
+              m = re.match(r"//\s*swift-tools-version:\s*(\d+)\.(\d+)", first_line)
+              assert m, f"missing swift-tools-version header in {manifest}: {first_line!r}"
+              required.append((int(m.group(1)), int(m.group(2)), sibling))
+
+          for req_major, req_minor, label in required:
+              assert swift_ver >= (req_major, req_minor), (
+                  f"Swift >= {req_major}.{req_minor} required ({label}), got {swift_ver[0]}.{swift_ver[1]}"
+              )
+          print(
+              f"OK: Xcode {xcode_ver[0]}.{xcode_ver[1]} / Swift {swift_ver[0]}.{swift_ver[1]} "
+              "satisfies sibling manifests"
+          )
+          PY
+          xcodebuild -resolvePackageDependencies \
+            -project ATProtoDrive.xcodeproj \
+            -scheme ATProtoDrive
+
+      - name: Download prebuilt Linux recovery binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: recovery-Linux-*
+          path: ${{ runner.temp }}/downloaded-readers
+
+      - name: Stage Linux recovery readers
+        run: |
+          set -euo pipefail
+          mkdir -p "${{ runner.temp }}/readers/Linux-x86_64" "${{ runner.temp }}/readers/Linux-arm64"
+          cp "${{ runner.temp }}/downloaded-readers/recovery-Linux-x86_64/atd-recover" "${{ runner.temp }}/readers/Linux-x86_64/atd-recover"
+          cp "${{ runner.temp }}/downloaded-readers/recovery-Linux-arm64/atd-recover" "${{ runner.temp }}/readers/Linux-arm64/atd-recover"
+          chmod 0755 \
+            "${{ runner.temp }}/readers/Linux-x86_64/atd-recover" \
+            "${{ runner.temp }}/readers/Linux-arm64/atd-recover"
+
+      - name: Install Rust macOS targets
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          rustc --version
+          cargo --version
+
+      - name: Import Developer ID certificate into ephemeral Keychain and configure Notary API key
+        env:
+          DEVELOPER_ID_CERTIFICATE_P12_BASE64: ${{ secrets.DEVELOPER_ID_CERTIFICATE_P12_BASE64 }}
+          DEVELOPER_ID_CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_CERTIFICATE_PASSWORD }}
+          NOTARY_API_KEY_P8_BASE64: ${{ secrets.NOTARY_API_KEY_P8_BASE64 }}
+          NOTARY_API_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
+          NOTARY_API_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          for var in DEVELOPER_ID_CERTIFICATE_P12_BASE64 DEVELOPER_ID_CERTIFICATE_PASSWORD NOTARY_API_KEY_P8_BASE64 NOTARY_API_KEY_ID NOTARY_API_ISSUER_ID; do
+            if [[ -z "${!var:-}" ]]; then
+              echo "error: required GitHub Actions secret $var is not set" >&2
+              exit 1
+            fi
+          done
+
+          KEYCHAIN_PATH="${{ runner.temp }}/atd-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+          CERT_PATH="${{ runner.temp }}/developer-id.p12"
+          NOTARY_KEY_PATH="${{ runner.temp }}/AuthKey_${NOTARY_API_KEY_ID}.p8"
+
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+
+          printf '%s' "$DEVELOPER_ID_CERTIFICATE_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          chmod 600 "$CERT_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" \
+            -P "$DEVELOPER_ID_CERTIFICATE_PASSWORD" \
+            -A \
+            -t cert \
+            -f pkcs12 \
+            -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          security default-keychain -d user -s "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+
+          printf '%s' "$NOTARY_API_KEY_P8_BASE64" | base64 --decode > "$NOTARY_KEY_PATH"
+          chmod 600 "$NOTARY_KEY_PATH"
+
+          {
+            echo "ATD_EPHEMERAL_KEYCHAIN=$KEYCHAIN_PATH"
+            echo "NOTARY_KEY_PATH=$NOTARY_KEY_PATH"
+            echo "NOTARY_KEY_ID=$NOTARY_API_KEY_ID"
+            echo "NOTARY_ISSUER_ID=$NOTARY_API_ISSUER_ID"
+          } >> "$GITHUB_ENV"
+
+      - name: Run shared release script
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATD_SIGN_IDENTITY: ${{ vars.ATD_SIGN_IDENTITY || 'Developer ID Application' }}
+        run: |
+          set -euo pipefail
+          RELEASE_ARGS=(
+            --readers-dir "${{ runner.temp }}/readers"
+            --format "${{ needs.prepare.outputs.format }}"
+            --tag "${{ needs.prepare.outputs.tag }}"
+            --output-dir "${{ runner.temp }}/release-out"
+          )
+          if [[ "${{ needs.prepare.outputs.dry_run }}" == "true" ]]; then
+            RELEASE_ARGS+=(--dry-run)
+          fi
+          if [[ "${{ needs.prepare.outputs.prerelease }}" == "true" ]]; then
+            RELEASE_ARGS+=(--prerelease)
+          fi
+          workspace/ATProtoDrive/script/release.sh "${RELEASE_ARGS[@]}"
+
+      - name: Upload verified release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ needs.prepare.outputs.tag }}
+          path: ${{ runner.temp }}/release-out/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Clean up ephemeral Keychain and signing secrets
+        if: always()
+        run: |
+          set +e
+          if [[ -n "${ATD_EPHEMERAL_KEYCHAIN:-}" && -f "$ATD_EPHEMERAL_KEYCHAIN" ]]; then
+            security delete-keychain "$ATD_EPHEMERAL_KEYCHAIN"
+          fi
+          security list-keychains -d user -s login.keychain-db
+          security default-keychain -d user -s login.keychain-db
+          rm -f "${{ runner.temp }}/developer-id.p12" "${NOTARY_KEY_PATH:-}"
