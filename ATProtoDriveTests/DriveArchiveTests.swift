@@ -1260,6 +1260,167 @@ struct DriveArchiveTests {
         try await renderPNG(privateView, size: CGSize(width: 960, height: 680), dark: false, filename: "private-app-state-light.png")
     }
 
+    @Test("Backup shelf records freshness metadata, moves entries to Trash, and prunes only scheduled snapshots")
+    func backupShelfMetadataFreshnessTrashAndScheduledPruning() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ATProtoDrive-ShelfMeta-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let shelf = DriveBackupShelf(root: root)
+        let dir = try await shelf.directory()
+
+        let manualURL = dir.appendingPathComponent("Manual.atdlock")
+        let sched1URL = dir.appendingPathComponent("Scheduled-1.atdlock")
+        let sched2URL = dir.appendingPathComponent("Scheduled-2.atdlock")
+        let sched3URL = dir.appendingPathComponent("Scheduled-3.atdlock")
+        for url in [manualURL, sched1URL, sched2URL, sched3URL] {
+            try Data("archive-bytes".utf8).write(to: url)
+        }
+
+        let base = Date(timeIntervalSince1970: 1_760_000_000)
+        try await shelf.recordSnapshot(
+            for: manualURL,
+            sourceLibraryID: DriveScheduledBackupConfig.localLibraryID,
+            catalogRevision: 1,
+            catalogDigest: "digest-1",
+            origin: .manual,
+            createdAt: base
+        )
+        try await shelf.recordSnapshot(
+            for: sched1URL,
+            sourceLibraryID: DriveScheduledBackupConfig.localLibraryID,
+            catalogRevision: 2,
+            catalogDigest: "digest-2",
+            origin: .scheduled,
+            createdAt: base.addingTimeInterval(60)
+        )
+        try await shelf.recordSnapshot(
+            for: sched2URL,
+            sourceLibraryID: DriveScheduledBackupConfig.localLibraryID,
+            catalogRevision: 3,
+            catalogDigest: "digest-3",
+            origin: .scheduled,
+            createdAt: base.addingTimeInterval(120)
+        )
+        try await shelf.recordSnapshot(
+            for: sched3URL,
+            sourceLibraryID: DriveScheduledBackupConfig.localLibraryID,
+            catalogRevision: 4,
+            catalogDigest: "digest-4",
+            origin: .scheduled,
+            createdAt: base.addingTimeInterval(180)
+        )
+
+        let cleanFreshness = await shelf.freshness(
+            for: DriveScheduledBackupConfig.localLibraryID,
+            currentRevision: 4,
+            currentDigest: "digest-4"
+        )
+        #expect(!cleanFreshness.hasUnbackedUpChanges)
+        #expect(cleanFreshness.lastBackupFilename == "Scheduled-3.atdlock")
+
+        let dirtyFreshness = await shelf.freshness(
+            for: DriveScheduledBackupConfig.localLibraryID,
+            currentRevision: 5,
+            currentDigest: "digest-5"
+        )
+        #expect(dirtyFreshness.hasUnbackedUpChanges)
+
+        // Prune scheduled snapshots keeping newest 1: manual backup must never be touched.
+        let pruned = try await shelf.pruneScheduledSnapshots(
+            for: DriveScheduledBackupConfig.localLibraryID,
+            keeping: 1
+        )
+        #expect(pruned.count == 2)
+        #expect(FileManager.default.fileExists(atPath: manualURL.path))
+        #expect(FileManager.default.fileExists(atPath: sched3URL.path))
+        #expect(!FileManager.default.fileExists(atPath: sched1URL.path))
+        #expect(!FileManager.default.fileExists(atPath: sched2URL.path))
+
+        // Explicit Trash deletion removes the entry and updates shelf listing.
+        try await shelf.delete(url: sched3URL)
+        #expect(!FileManager.default.fileExists(atPath: sched3URL.path))
+        let remaining = try await shelf.list()
+        #expect(remaining.map(\.url.lastPathComponent) == ["Manual.atdlock"])
+    }
+
+    @Test("DriveScheduledBackupMonitor enforces opt-in and tracks freshness and overdue state inside sandbox")
+    func scheduledBackupMonitorOptInAndFreshnessTracking() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ATProtoDrive-Monitor-\(UUID().uuidString)", isDirectory: true)
+        let libraryRoot = root.appendingPathComponent("Library", isDirectory: true)
+        let offlineRoot = root.appendingPathComponent("Offline", isDirectory: true)
+        let locksRoot = root.appendingPathComponent("Locks", isDirectory: true)
+        let syncStateRoot = root.appendingPathComponent("SyncState", isDirectory: true)
+        try FileManager.default.createDirectory(at: libraryRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let configStore = DriveSharedConfigStore(root: syncStateRoot)
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+
+        // Off by default: monitor returns nil without mutating config.
+        let disabledMonitor = DriveScheduledBackupMonitor(
+            configStore: configStore,
+            libraryRoot: libraryRoot,
+            offlineRoot: offlineRoot,
+            locksRoot: locksRoot,
+            now: { baseDate }
+        )
+        let disabledOutcome = await disabledMonitor.evaluateIfEnabled(force: true)
+        #expect(disabledOutcome == nil)
+
+        // Enable daily backup reminders for On My Mac.
+        try await configStore.saveScheduledBackupConfig(
+            DriveScheduledBackupConfig(
+                isEnabled: true,
+                cadence: .daily,
+                targetLibraryIDs: [DriveScheduledBackupConfig.localLibraryID]
+            )
+        )
+
+        // Create a local catalog revision and evaluate before any backup exists.
+        let disk = DiskDriveStorage(root: libraryRoot)
+        var catalog = try await disk.load()
+        try catalog.insert(DriveItem(parent: nil, name: "Notes", kind: .folder))
+        let saved = try await disk.save(catalog, replacing: DriveCatalog())
+        let digest = DriveFormat.digest(try saved.encoded())
+
+        let initialOutcome = try #require(await disabledMonitor.evaluateIfEnabled(force: true))
+        #expect(initialOutcome.overdueLibraryIDs == [DriveScheduledBackupConfig.localLibraryID])
+        #expect(initialOutcome.unbackedUpLibraryIDs == [DriveScheduledBackupConfig.localLibraryID])
+
+        // Record a fresh manual .atdlock backup on the sandboxed shelf.
+        let shelfRoot = libraryRoot.appending(path: "Encrypted Backups", directoryHint: .isDirectory)
+        let shelf = DriveBackupShelf(root: shelfRoot)
+        let archiveURL = try await shelf.directory().appendingPathComponent("Fresh.atdlock")
+        try Data("encrypted-archive".utf8).write(to: archiveURL)
+        try await shelf.recordSnapshot(
+            for: archiveURL,
+            sourceLibraryID: DriveScheduledBackupConfig.localLibraryID,
+            catalogRevision: saved.revision,
+            catalogDigest: digest,
+            origin: .manual,
+            createdAt: baseDate
+        )
+
+        let freshOutcome = try #require(await disabledMonitor.evaluateIfEnabled(force: true))
+        #expect(freshOutcome.overdueLibraryIDs.isEmpty)
+        #expect(freshOutcome.unbackedUpLibraryIDs.isEmpty)
+
+        // Advance time beyond the daily cadence: library becomes overdue even without catalog edits.
+        let laterMonitor = DriveScheduledBackupMonitor(
+            configStore: configStore,
+            libraryRoot: libraryRoot,
+            offlineRoot: offlineRoot,
+            locksRoot: locksRoot,
+            now: { baseDate.addingTimeInterval(90_000) }
+        )
+        let overdueOutcome = try #require(await laterMonitor.evaluateIfEnabled(force: true))
+        #expect(overdueOutcome.overdueLibraryIDs == [DriveScheduledBackupConfig.localLibraryID])
+        #expect(overdueOutcome.unbackedUpLibraryIDs.isEmpty)
+    }
+
     @Test func restoreToAnyDriveStorageCommitsFilesVersionsAndTrashWithoutPublishingDamagedArchives() async throws {
         let source = try DriveTestDirectory()
         defer { source.cleanUp() }

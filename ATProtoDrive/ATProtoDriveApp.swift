@@ -683,7 +683,7 @@ final class ATProtoDriveAppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct ATProtoDriveApp: App {
     @NSApplicationDelegateAdaptor(ATProtoDriveAppDelegate.self) private var appDelegate
-    @State private var accountStore = AccountStore()
+    @State private var accountStore: AccountStore
     @State private var transferQueue: TransferQueue
     @State private var backupStore: BackupStore
     @State private var driveLibrary: DriveLibrary
@@ -695,6 +695,8 @@ struct ATProtoDriveApp: App {
     private let isFixtureMode: Bool
 
     init() {
+        let accounts = AccountStore()
+        _accountStore = State(initialValue: accounts)
         let isTesting = DriveSharedContainer.isTestingEnvironment()
         if !isTesting {
             BlobPayloadService.sweepStalePreviewDirectories()
@@ -759,6 +761,7 @@ struct ATProtoDriveApp: App {
                 sampleLibrary.sampleDocument = DriveLibrary.SampleDocument(rawValue: destination)
             }
             #endif
+            queue.registerDriveDescriptorReplayer(library: sampleLibrary, accountStore: accounts)
             _driveLibrary = State(initialValue: sampleLibrary)
             _finderController = State(initialValue: DriveFinderController(library: sampleLibrary, isDisabled: true))
         } else {
@@ -766,6 +769,7 @@ struct ATProtoDriveApp: App {
             queue = TransferQueue(restoreOnInit: false)
             _backupStore = State(initialValue: BackupStore())
             let liveLibrary = DriveLibrary()
+            queue.registerDriveDescriptorReplayer(library: liveLibrary, accountStore: accounts)
             _driveLibrary = State(initialValue: liveLibrary)
             _finderController = State(initialValue: DriveFinderController(library: liveLibrary, isDisabled: false))
         }

@@ -99,6 +99,90 @@ struct DriveFinderConfig: Codable, Equatable, Sendable {
     }
 }
 
+/// Cadence for opt-in encrypted backup freshness reminders monitored by `ATProtoDriveSyncAgent`.
+enum DriveBackupCadence: String, Codable, CaseIterable, Identifiable, Sendable {
+    case hourly
+    case daily
+    case weekly
+
+    var id: String { rawValue }
+
+    var displayLabel: String {
+        switch self {
+        case .hourly: "Every Hour"
+        case .daily: "Daily"
+        case .weekly: "Weekly"
+        }
+    }
+
+    var intervalSeconds: TimeInterval {
+        switch self {
+        case .hourly: 3_600
+        case .daily: 86_400
+        case .weekly: 604_800
+        }
+    }
+}
+
+/// Opt-in backup freshness & reminder policy shared through the App Group container.
+///
+/// Security & Labyrinth invariants:
+/// - Off by default (`isEnabled == false`).
+/// - NEVER stores, persists, or reuses 40-character Labyrinth backup recovery codes in Keychain,
+///   App Group config, or transfer history. Each `.atdlock` archive is created explicitly by the
+///   user in `DriveArchiveSheet` with a freshly generated offline recovery code.
+/// - Confined strictly to the sandboxed App Group container (no arbitrary filesystem paths).
+struct DriveScheduledBackupConfig: Codable, Equatable, Sendable {
+    static let localLibraryID = "local"
+
+    var isEnabled: Bool = false
+    var cadence: DriveBackupCadence = .weekly
+    var targetLibraryIDs: Set<String> = [DriveScheduledBackupConfig.localLibraryID]
+    var lastCheckedAt: Date?
+    var overdueLibraryIDs: Set<String> = []
+    var unbackedUpLibraryIDs: Set<String> = []
+    var lastError: String?
+
+    init(
+        isEnabled: Bool = false,
+        cadence: DriveBackupCadence = .weekly,
+        targetLibraryIDs: Set<String> = [DriveScheduledBackupConfig.localLibraryID],
+        lastCheckedAt: Date? = nil,
+        overdueLibraryIDs: Set<String> = [],
+        unbackedUpLibraryIDs: Set<String> = [],
+        lastError: String? = nil
+    ) {
+        self.isEnabled = isEnabled
+        self.cadence = cadence
+        self.targetLibraryIDs = targetLibraryIDs
+        self.lastCheckedAt = lastCheckedAt
+        self.overdueLibraryIDs = overdueLibraryIDs
+        self.unbackedUpLibraryIDs = unbackedUpLibraryIDs
+        self.lastError = lastError
+        sanitize()
+    }
+
+    var canMonitor: Bool {
+        isEnabled && !targetLibraryIDs.isEmpty
+    }
+
+    func isOverdue(lastBackupAt: Date?, now: Date = Date()) -> Bool {
+        guard canMonitor else { return false }
+        guard let lastBackupAt else { return true }
+        return now.timeIntervalSince(lastBackupAt) >= cadence.intervalSeconds
+    }
+
+    mutating func sanitize() {
+        overdueLibraryIDs = overdueLibraryIDs.intersection(targetLibraryIDs)
+        unbackedUpLibraryIDs = unbackedUpLibraryIDs.intersection(targetLibraryIDs)
+        if !isEnabled {
+            overdueLibraryIDs = []
+            unbackedUpLibraryIDs = []
+            lastError = nil
+        }
+    }
+}
+
 enum DriveTransferDirection: String, Codable, Equatable, Hashable, Sendable {
     case upload
     case download
@@ -501,6 +585,7 @@ struct DriveSharedConfigStore: Sendable {
     private var lockURL: URL { root.appendingPathComponent("config.lock") }
     private var accountsURL: URL { root.appendingPathComponent("accounts.json") }
     private var configURL: URL { root.appendingPathComponent("finder-config.json") }
+    private var scheduledBackupConfigURL: URL { root.appendingPathComponent("backup-schedule.json") }
     private var statusDirectory: URL { root.appending(path: "domain-status", directoryHint: .isDirectory) }
 
     private func statusURL(for domainID: String) -> URL {
@@ -660,6 +745,51 @@ struct DriveSharedConfigStore: Sendable {
         let lock = statusLockURL(for: domainID)
         try? DriveCrossProcessLock.withSyncLock(at: lock) {
             try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    func loadScheduledBackupConfig() -> DriveScheduledBackupConfig {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let data = try? DiskDriveStorage.readBounded(scheduledBackupConfigURL, maximum: Self.maxFileBytes),
+              var config = try? decoder.decode(DriveScheduledBackupConfig.self, from: data)
+        else { return DriveScheduledBackupConfig() }
+        config.sanitize()
+        return config
+    }
+
+    func saveScheduledBackupConfig(_ config: DriveScheduledBackupConfig) async throws {
+        var sanitized = config
+        sanitized.sanitize()
+        try await DriveCrossProcessLock.withLock(at: lockURL) {
+            try DiskDriveStorage.makePrivateDirectory(root)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            let data = try encoder.encode(sanitized)
+            guard data.count <= Self.maxFileBytes else { throw DriveError.tooLarge }
+            try data.write(to: scheduledBackupConfigURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: scheduledBackupConfigURL.path)
+        }
+    }
+
+    @discardableResult
+    func updateScheduledBackupConfig(
+        _ mutate: @Sendable (inout DriveScheduledBackupConfig) -> Void
+    ) async throws -> DriveScheduledBackupConfig {
+        try await DriveCrossProcessLock.withLock(at: lockURL) {
+            try DiskDriveStorage.makePrivateDirectory(root)
+            var current = loadScheduledBackupConfig()
+            mutate(&current)
+            current.sanitize()
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            let data = try encoder.encode(current)
+            guard data.count <= Self.maxFileBytes else { throw DriveError.tooLarge }
+            try data.write(to: scheduledBackupConfigURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: scheduledBackupConfigURL.path)
+            return current
         }
     }
 }

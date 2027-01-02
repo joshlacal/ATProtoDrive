@@ -14,6 +14,10 @@ public typealias TransferOperation = @Sendable (
     _ report: @escaping TransferProgressHandler
 ) async throws -> URL?
 
+/// Replay factory that reconstructs an executable `TransferOperation` from a persisted
+/// `TransferJobRecord`'s non-secret `retryDescriptor` after app relaunch.
+public typealias TransferDescriptorReplayHandler = @MainActor (TransferJobRecord) -> TransferOperation?
+
 /// Serialize the final cancellation check with cancel(jobID:). Once a public
 /// file or folder can become visible, only the filesystem result can settle it.
 @MainActor @Observable
@@ -236,6 +240,7 @@ public final class TransferQueue {
     @ObservationIgnored private let persistChanges: Bool
     @ObservationIgnored private let maxFinishedHistoryCount: Int
     @ObservationIgnored private let now: @Sendable () -> Date
+    @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
     @ObservationIgnored private var hasCompletedInitialRestore: Bool
     @ObservationIgnored private var hasUnpersistedChangesBeforeRestore = false
     @ObservationIgnored private var persistenceBlockedByRestoreFailure = false
@@ -246,11 +251,13 @@ public final class TransferQueue {
     @ObservationIgnored private var activeTasks: [UUID: ActiveTaskHandle] = [:]
     @ObservationIgnored private var executionGenerations: [UUID: UInt64] = [:]
     @ObservationIgnored private var progressSamples: [UUID: ProgressSample] = [:]
+    @ObservationIgnored private var retryPolicies: [UUID: TransferRetryPolicy] = [:]
     @ObservationIgnored private var terminalResults: [UUID: TransferJobRecord] = [:]
     @ObservationIgnored private var terminalResultOrder: [UUID] = []
     // Removing an account can revoke retry/resume without changing a finished job's state.
     private var retryOperations: [UUID: TransferOperation] = [:]
     private var resumableOperations: [UUID: TransferOperation] = [:]
+    private var descriptorReplayer: TransferDescriptorReplayHandler?
 
     public init(
         store: TransferStore = TransferStore(),
@@ -258,7 +265,8 @@ public final class TransferQueue {
         persistChanges: Bool = true,
         maxFinishedHistoryCount: Int = TransferQueue.defaultMaxFinishedHistoryCount,
         coalesceInterval: Duration = TransferQueue.defaultCoalesceInterval,
-        now: @escaping @Sendable () -> Date = Date.init
+        now: @escaping @Sendable () -> Date = Date.init,
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
         self.store = store
         self.persistenceActor = TransferPersistenceActor(
@@ -268,6 +276,7 @@ public final class TransferQueue {
         self.persistChanges = persistChanges
         self.maxFinishedHistoryCount = max(0, maxFinishedHistoryCount)
         self.now = now
+        self.sleep = sleep
         self.hasCompletedInitialRestore = restoreOnInit || !persistChanges
         if restoreOnInit {
             reloadFromStore()
@@ -278,7 +287,8 @@ public final class TransferQueue {
     /// Useful for SwiftUI previews, fixtures, and isolated tests.
     public static func inMemory(
         maxFinishedHistoryCount: Int = TransferQueue.defaultMaxFinishedHistoryCount,
-        now: @escaping @Sendable () -> Date = Date.init
+        now: @escaping @Sendable () -> Date = Date.init,
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) -> TransferQueue {
         TransferQueue(
             store: TransferStore(
@@ -288,8 +298,15 @@ public final class TransferQueue {
             restoreOnInit: false,
             persistChanges: false,
             maxFinishedHistoryCount: maxFinishedHistoryCount,
-            now: now
+            now: now,
+            sleep: sleep
         )
+    }
+
+    /// Registers the handler used to reconstruct replayable operations from persisted
+    /// `TransferRetryDescriptor` values across app relaunches.
+    public func registerDescriptorReplayer(_ handler: @escaping TransferDescriptorReplayHandler) {
+        descriptorReplayer = handler
     }
 
     /// Asynchronously restores persisted transfer records from disk in a single pass
@@ -400,9 +417,13 @@ public final class TransferQueue {
         requiredAccountDIDs: Set<String> = [],
         destinationPath: String? = nil,
         allowRetry: Bool = true,
+        retryDescriptor: TransferRetryDescriptor? = nil,
+        retryPolicy: TransferRetryPolicy = .default,
         operation: @escaping TransferOperation
     ) -> UUID {
         let timestamp = now()
+        let effectiveDescriptor = allowRetry ? retryDescriptor : nil
+        let effectivePolicy = allowRetry ? retryPolicy : .none
         let record = TransferJobRecord(
             id: UUID(),
             kind: kind,
@@ -415,17 +436,24 @@ public final class TransferQueue {
             destinationPath: destinationPath,
             errorMessage: nil,
             createdAt: timestamp,
-            updatedAt: timestamp
+            updatedAt: timestamp,
+            retryDescriptor: effectiveDescriptor
         )
         jobs.insert(record, at: 0)
         // One-shot operations may contain ephemeral recovery codes or scoped permissions.
         if allowRetry {
             retryOperations[record.id] = operation
             resumableOperations[record.id] = operation
+            retryPolicies[record.id] = effectivePolicy
         }
         _ = pruneFinishedHistoryIfNeeded()
         schedulePersistence(immediate: true)
-        startTask(for: record.id, requiredAccountDIDs: requiredAccountDIDs, operation: operation)
+        startTask(
+            for: record.id,
+            requiredAccountDIDs: requiredAccountDIDs,
+            retryPolicy: effectivePolicy,
+            operation: operation
+        )
         return record.id
     }
 
@@ -567,16 +595,35 @@ public final class TransferQueue {
         schedulePersistence(immediate: true)
     }
 
-    /// Whether the given job can be retried using an in-memory retry closure.
-    public func canRetry(jobID: UUID) -> Bool {
-        guard let record = jobs.first(where: { $0.id == jobID }) else { return false }
-        return record.state.isRetryable && retryOperations[jobID] != nil
+    private func resolvedRetryOperation(for record: TransferJobRecord) -> TransferOperation? {
+        if let existing = retryOperations[record.id] {
+            return existing
+        }
+        guard record.retryDescriptor != nil, let replayer = descriptorReplayer else {
+            return nil
+        }
+        return replayer(record)
     }
 
-    /// Re-runs a failed, interrupted, or cancelled job if its in-memory operation closure is available.
+    /// Whether the given job can be retried using an in-memory retry closure or a supported persisted descriptor.
+    public func canRetry(jobID: UUID) -> Bool {
+        guard let record = jobs.first(where: { $0.id == jobID }) else { return false }
+        guard record.state.isRetryable else { return false }
+        return resolvedRetryOperation(for: record) != nil
+    }
+
+    /// Re-runs a failed, interrupted, or cancelled job if its in-memory operation closure
+    /// or persisted retry descriptor replayer is available.
     public func retry(jobID: UUID) {
         guard let index = jobs.firstIndex(where: { $0.id == jobID }) else { return }
-        guard jobs[index].state.isRetryable, let operation = retryOperations[jobID] else { return }
+        guard jobs[index].state.isRetryable else { return }
+        let record = jobs[index]
+        guard let operation = resolvedRetryOperation(for: record) else {
+            return
+        }
+        if retryOperations[jobID] == nil {
+            retryOperations[jobID] = operation
+        }
 
         activeTasks[jobID]?.task.cancel()
         jobs[index].state = .queued
@@ -589,9 +636,15 @@ public final class TransferQueue {
         removeTerminalResult(for: jobID)
         clearTelemetry(for: jobID)
         let requiredDIDs = jobs[index].requiredAccountDIDs
+        let policy = retryPolicies[jobID] ?? .default
         schedulePersistence(immediate: true)
 
-        startTask(for: jobID, requiredAccountDIDs: requiredDIDs, operation: operation)
+        startTask(
+            for: jobID,
+            requiredAccountDIDs: requiredDIDs,
+            retryPolicy: policy,
+            operation: operation
+        )
     }
 
     /// Updates live phase text and optional item progress counters for an active transfer job.
@@ -631,6 +684,7 @@ public final class TransferQueue {
         for id in completedIDs {
             retryOperations.removeValue(forKey: id)
             resumableOperations.removeValue(forKey: id)
+            retryPolicies.removeValue(forKey: id)
             clearTelemetry(for: id)
             if activeTasks[id] == nil {
                 executionGenerations.removeValue(forKey: id)
@@ -647,6 +701,7 @@ public final class TransferQueue {
         jobs.remove(at: index)
         retryOperations.removeValue(forKey: jobID)
         resumableOperations.removeValue(forKey: jobID)
+        retryPolicies.removeValue(forKey: jobID)
         clearTelemetry(for: jobID)
         if activeTasks[jobID] == nil {
             executionGenerations.removeValue(forKey: jobID)
@@ -663,6 +718,7 @@ public final class TransferQueue {
         for id in finishedIDs {
             retryOperations.removeValue(forKey: id)
             resumableOperations.removeValue(forKey: id)
+            retryPolicies.removeValue(forKey: id)
             clearTelemetry(for: id)
             if activeTasks[id] == nil {
                 executionGenerations.removeValue(forKey: id)
@@ -692,43 +748,67 @@ public final class TransferQueue {
         }
 
         let timestamp = now()
-        var parkedIDs: [UUID] = []
+        var parkedIDs: Set<UUID> = []
         var mutated = false
-
-        for index in jobs.indices {
-            guard !jobs[index].requiredAccountDIDs.isDisjoint(with: accountDIDs) else {
-                continue
-            }
-            let jobID = jobs[index].id
-            retryOperations.removeValue(forKey: jobID)
-            resumableOperations.removeValue(forKey: jobID)
-            clearTelemetry(for: jobID)
-
-            if jobs[index].state.isActive {
-                executionGenerations[jobID] = (executionGenerations[jobID] ?? 0) &+ 1
-                jobs[index].state = .interrupted
-                jobs[index].phaseDescription = nil
-                jobs[index].errorMessage = Self.accountRemovalInterruptionMessage
-                jobs[index].updatedAt = timestamp
-                recordTerminalResult(jobs[index])
-                parkedIDs.append(jobID)
-                mutated = true
-            }
-        }
-
         var handlesToAwait: [ActiveTaskHandle] = []
-        for (jobID, handle) in activeTasks {
-            guard !handle.requiredAccountDIDs.isDisjoint(with: accountDIDs) else {
-                continue
+        var seenHandleKeys: Set<String> = []
+
+        func parkMatchingJobsAndCancelTasks() {
+            for index in jobs.indices {
+                guard !jobs[index].requiredAccountDIDs.isDisjoint(with: accountDIDs) else {
+                    continue
+                }
+                let jobID = jobs[index].id
+                retryOperations.removeValue(forKey: jobID)
+                resumableOperations.removeValue(forKey: jobID)
+                retryPolicies.removeValue(forKey: jobID)
+                clearTelemetry(for: jobID)
+                if jobs[index].retryDescriptor != nil {
+                    jobs[index].retryDescriptor = nil
+                    jobs[index].updatedAt = timestamp
+                    mutated = true
+                }
+
+                if jobs[index].state.isActive {
+                    executionGenerations[jobID] = (executionGenerations[jobID] ?? 0) &+ 1
+                    jobs[index].state = .interrupted
+                    jobs[index].phaseDescription = nil
+                    jobs[index].errorMessage = Self.accountRemovalInterruptionMessage
+                    jobs[index].updatedAt = timestamp
+                    recordTerminalResult(jobs[index])
+                    parkedIDs.insert(jobID)
+                    mutated = true
+                }
             }
-            executionGenerations[jobID] = max(executionGenerations[jobID] ?? 0, handle.generation) &+ 1
-            handle.task.cancel()
-            handlesToAwait.append(handle)
+
+            for (jobID, handle) in activeTasks {
+                guard !handle.requiredAccountDIDs.isDisjoint(with: accountDIDs) else {
+                    continue
+                }
+                executionGenerations[jobID] = max(executionGenerations[jobID] ?? 0, handle.generation) &+ 1
+                handle.task.cancel()
+                let key = "\(jobID.uuidString)-\(handle.generation)"
+                if seenHandleKeys.insert(key).inserted {
+                    handlesToAwait.append(handle)
+                }
+            }
         }
+
+        // Synchronously fence and cancel any already-active matching jobs before awaiting restore.
+        parkMatchingJobsAndCancelTasks()
 
         if mutated {
             _ = pruneFinishedHistoryIfNeeded()
             schedulePersistence(immediate: true)
+        }
+
+        // Reconcile persisted jobs before completing account removal if initial restore has not run yet.
+        if !hasCompletedInitialRestore {
+            await restore()
+            parkMatchingJobsAndCancelTasks()
+            if mutated {
+                schedulePersistence(immediate: true)
+            }
         }
 
         for handle in handlesToAwait {
@@ -764,10 +844,12 @@ public final class TransferQueue {
     private func startTask(
         for jobID: UUID,
         requiredAccountDIDs: Set<String>,
+        retryPolicy: TransferRetryPolicy = .none,
         operation: @escaping TransferOperation
     ) {
         let generation = (executionGenerations[jobID] ?? 0) &+ 1
         executionGenerations[jobID] = generation
+        let sleepFn = sleep
 
         let report: TransferProgressHandler = { [weak self] newState, bytesCompleted, totalBytes in
             Task { @MainActor [weak self] in
@@ -782,14 +864,37 @@ public final class TransferQueue {
         }
 
         let task = Task.detached(priority: .userInitiated) { [weak self] in
+            var attempt = 0
             let outcome: Result<URL?, any Error>
-            do {
-                try Task.checkCancellation()
-                let finalURL = try await operation(report)
-                try Task.checkCancellation()
-                outcome = .success(finalURL)
-            } catch {
-                outcome = .failure(error)
+            while true {
+                do {
+                    try Task.checkCancellation()
+                    let finalURL = try await operation(report)
+                    try Task.checkCancellation()
+                    outcome = .success(finalURL)
+                    break
+                } catch {
+                    if error is CancellationError || Task.isCancelled {
+                        outcome = .failure(error)
+                        break
+                    }
+                    attempt += 1
+                    if attempt <= retryPolicy.maxAutomaticRetries,
+                       Self.isTransientRetryableError(error) {
+                        let delay = retryPolicy.delay(forAttempt: attempt)
+                        if delay > .zero {
+                            do {
+                                try await sleepFn(delay)
+                            } catch {
+                                outcome = .failure(error)
+                                break
+                            }
+                        }
+                        continue
+                    }
+                    outcome = .failure(error)
+                    break
+                }
             }
             await self?.finishExecution(
                 jobID: jobID,
@@ -803,6 +908,39 @@ public final class TransferQueue {
             requiredAccountDIDs: requiredAccountDIDs,
             task: task
         )
+    }
+
+    nonisolated static func isTransientRetryableError(_ error: any Error) -> Bool {
+        if let httpError = error as? any TransferHTTPStatusError,
+           let status = httpError.transferHTTPStatusCode {
+            return status == 429 || (500...599).contains(status)
+        }
+        if let serverError = error as? any DriveV3ServerError {
+            return serverError.statusCode == 429 || (500...599).contains(serverError.statusCode)
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut,
+                 .cannotFindHost,
+                 .cannotConnectToHost,
+                 .networkConnectionLost,
+                 .dnsLookupFailed,
+                 .notConnectedToInternet,
+                 .internationalRoamingOff,
+                 .callIsActive,
+                 .dataNotAllowed,
+                 .resourceUnavailable,
+                 .badServerResponse:
+                return true
+            default:
+                return false
+            }
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            return isTransientRetryableError(URLError(URLError.Code(rawValue: nsError.code)))
+        }
+        return false
     }
 
     private func applyProgress(
@@ -1066,16 +1204,12 @@ public final class TransferQueue {
     nonisolated static func redactedErrorMessage(for error: any Error) -> String {
         let raw = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return "Transfer failed." }
-        let stripped = raw
+        return raw
             .replacingOccurrences(
                 of: #"(?i)\b(bearer|dpop)\s+[A-Za-z0-9._~+/=-]+"#,
                 with: "$1 [redacted]",
                 options: .regularExpression
             )
-        if stripped.count <= 300 {
-            return stripped
-        }
-        return String(stripped.prefix(297)) + "…"
     }
 }
 

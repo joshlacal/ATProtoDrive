@@ -2161,6 +2161,514 @@ struct TransferQueueTests {
         #expect(parked.effectivePhaseLabel == "Interrupted")
     }
 
+    @Test("Persisted TransferRetryDescriptor survives relaunch normalization and replays via registered replayer")
+    func persistedRetryDescriptorSurvivesRelaunchAndReplays() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-descriptor-relaunch")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let descriptor: TransferRetryDescriptor = .driveVerifyOffline(
+            accountDID: "did:plc:alice",
+            teamSpaceURI: nil
+        )
+        let persistedRecord = TransferJobRecord(
+            kind: .custom,
+            title: "Checking offline files",
+            state: .running,
+            requiredAccountDIDs: ["did:plc:alice"],
+            retryDescriptor: descriptor
+        )
+        try TransferStore(fileURL: fileURL).save([persistedRecord])
+
+        let relaunched = TransferQueue(store: TransferStore(fileURL: fileURL))
+        let normalized = try #require(relaunched.job(id: persistedRecord.id))
+        #expect(normalized.state == .interrupted)
+        #expect(normalized.retryDescriptor == descriptor)
+        #expect(!relaunched.canRetry(jobID: persistedRecord.id))
+
+        let replayed = AsyncSignal()
+        relaunched.registerDescriptorReplayer { record in
+            guard record.retryDescriptor == descriptor else { return nil }
+            return { report in
+                report(.running, 1, 1)
+                await replayed.signal()
+                return nil
+            }
+        }
+
+        #expect(relaunched.canRetry(jobID: persistedRecord.id))
+        relaunched.retry(jobID: persistedRecord.id)
+        await replayed.wait()
+        await relaunched.waitForJob(id: persistedRecord.id)
+
+        #expect(relaunched.job(id: persistedRecord.id)?.state == .completed)
+    }
+
+    @Test("Bounded automatic retry backs off on transient URLError and HTTP 429/5xx but skips HTTP 403")
+    func boundedAutomaticRetryBackoffAndNonTransientSkip() async throws {
+        struct MockHTTPError: TransferHTTPStatusError, LocalizedError {
+            let status: Int
+            var transferHTTPStatusCode: Int? { status }
+            var errorDescription: String? { "HTTP \(status)" }
+        }
+
+        let delays = Mutex<[Duration]>([])
+        let queue = TransferQueue.inMemory(sleep: { duration in
+            delays.withLock { $0.append(duration) }
+        })
+
+        let attempts = Mutex(0)
+        let policy = TransferRetryPolicy(
+            maxAutomaticRetries: 2,
+            baseDelay: .milliseconds(100),
+            maxDelay: .seconds(1)
+        )
+        let transientJobID = queue.enqueueAndRun(
+            kind: .custom,
+            title: "Transient upload",
+            allowRetry: true,
+            retryPolicy: policy
+        ) { _ in
+            let current = attempts.withLock { value -> Int in
+                value += 1
+                return value
+            }
+            if current == 1 {
+                throw URLError(.timedOut)
+            }
+            if current == 2 {
+                throw MockHTTPError(status: 503)
+            }
+            return nil
+        }
+        await queue.waitForJob(id: transientJobID)
+
+        #expect(queue.job(id: transientJobID)?.state == .completed)
+        #expect(attempts.withLock { $0 } == 3)
+        #expect(delays.withLock { $0 } == [.milliseconds(100), .milliseconds(200)])
+
+        // Non-transient HTTP 403 must not auto-retry.
+        let forbiddenAttempts = Mutex(0)
+        let forbiddenJobID = queue.enqueueAndRun(
+            kind: .custom,
+            title: "Forbidden upload",
+            allowRetry: true,
+            retryPolicy: policy
+        ) { _ in
+            forbiddenAttempts.withLock { $0 += 1 }
+            throw MockHTTPError(status: 403)
+        }
+        await queue.waitForJob(id: forbiddenJobID)
+
+        #expect(queue.job(id: forbiddenJobID)?.state == .failed)
+        #expect(forbiddenAttempts.withLock { $0 } == 1)
+    }
+
+    @Test("markAccountsUnavailable clears persisted retryDescriptor for removed accounts")
+    func markAccountsUnavailableClearsPersistedRetryDescriptor() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-clear-descriptor")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let descriptor: TransferRetryDescriptor = .driveOfflineSync(
+            accountDID: "did:plc:alice",
+            teamSpaceURI: nil,
+            enable: false,
+            preserve: false
+        )
+        let failedRecord = TransferJobRecord(
+            kind: .custom,
+            title: "Syncing My Drive",
+            state: .failed,
+            requiredAccountDIDs: ["did:plc:alice"],
+            retryDescriptor: descriptor
+        )
+        try TransferStore(fileURL: fileURL).save([failedRecord])
+
+        let queue = TransferQueue(store: TransferStore(fileURL: fileURL))
+        queue.registerDescriptorReplayer { _ in { _ in nil } }
+        #expect(queue.canRetry(jobID: failedRecord.id))
+
+        _ = await queue.markAccountsUnavailable(["did:plc:alice"])
+        #expect(queue.job(id: failedRecord.id)?.retryDescriptor == nil)
+        #expect(!queue.canRetry(jobID: failedRecord.id))
+
+        let persisted = try TransferStore(fileURL: fileURL).load(normalizeInFlight: false)
+        #expect(persisted.first?.retryDescriptor == nil)
+    }
+
+    @Test("redactedErrorMessage preserves full error text without 300-character truncation while redacting tokens")
+    func redactedErrorMessageUntruncated() {
+        struct LongTokenError: LocalizedError {
+            var errorDescription: String? {
+                let padding = String(repeating: "a", count: 350)
+                return "Authorization Bearer secretToken123 and DPoP dpopSecret456 failed: \(padding)"
+            }
+        }
+        let message = TransferQueue.redactedErrorMessage(for: LongTokenError())
+        #expect(message.count > 350)
+        #expect(!message.contains("secretToken123"))
+        #expect(!message.contains("dpopSecret456"))
+        #expect(message.contains("Bearer [redacted]"))
+        #expect(message.contains("DPoP [redacted]"))
+    }
+
+    @Test("Version export replay requires one item and the exact requested version while keeping older-version and normal exports working")
+    func versionExportReplayRequiresExactVersionAndSingleItem() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-version-export")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "TransferQueueTests.versionExport.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let library = DriveLibrary(root: root.appendingPathComponent("library", isDirectory: true))
+        let accountStore = AccountStore(userDefaults: defaults)
+
+        let first = try await DriveFiles.text("v1 older content", named: "Notes.txt", parent: nil, catalog: DriveCatalog(), storage: library.disk)
+        let itemID = try #require(first.selection.first)
+        let v1ID = try #require(first.catalog.items[itemID]?.current?.id)
+        let second = try await DriveFiles.text("v2 current content", named: "Notes.txt", parent: nil, catalog: first.catalog, storage: library.disk, replacing: itemID)
+        let other = try await DriveFiles.text("other file", named: "Other.txt", parent: nil, catalog: second.catalog, storage: library.disk)
+        let otherID = try #require(other.selection.first)
+
+        // Control 1: available older version exports that exact older version.
+        let olderDest = root.appendingPathComponent("older-export", isDirectory: true)
+        try FileManager.default.createDirectory(at: olderDest, withIntermediateDirectories: true)
+        let olderRecord = TransferJobRecord(
+            kind: .blobDownload,
+            title: "Save version to Finder",
+            state: .failed,
+            retryDescriptor: .driveExport(
+                accountDID: nil,
+                teamSpaceURI: nil,
+                itemIDs: [itemID],
+                destinationDirectoryPath: olderDest.path,
+                versionID: v1ID
+            )
+        )
+        let store = TransferStore(fileURL: fileURL)
+        try store.save([olderRecord])
+
+        let olderQueue = TransferQueue(store: store)
+        olderQueue.registerDriveDescriptorReplayer(library: library, accountStore: accountStore)
+        #expect(olderQueue.canRetry(jobID: olderRecord.id))
+        olderQueue.retry(jobID: olderRecord.id)
+        await olderQueue.waitForJob(id: olderRecord.id)
+
+        let completedOlder = try #require(olderQueue.job(id: olderRecord.id))
+        #expect(completedOlder.state == .completed)
+        let olderPath = try #require(completedOlder.destinationPath)
+        #expect(try String(contentsOfFile: olderPath, encoding: .utf8) == "v1 older content")
+
+        // Control 2: normal export with no versionID exports the current version.
+        let currentDest = root.appendingPathComponent("current-export", isDirectory: true)
+        try FileManager.default.createDirectory(at: currentDest, withIntermediateDirectories: true)
+        let currentRecord = TransferJobRecord(
+            kind: .blobDownload,
+            title: "Exporting Notes.txt",
+            state: .failed,
+            retryDescriptor: .driveExport(
+                accountDID: nil,
+                teamSpaceURI: nil,
+                itemIDs: [itemID],
+                destinationDirectoryPath: currentDest.path,
+                versionID: nil
+            )
+        )
+        try store.save([currentRecord])
+
+        let currentQueue = TransferQueue(store: store)
+        currentQueue.registerDriveDescriptorReplayer(library: library, accountStore: accountStore)
+        #expect(currentQueue.canRetry(jobID: currentRecord.id))
+        currentQueue.retry(jobID: currentRecord.id)
+        await currentQueue.waitForJob(id: currentRecord.id)
+
+        let completedCurrent = try #require(currentQueue.job(id: currentRecord.id))
+        #expect(completedCurrent.state == .completed)
+        let currentPath = try #require(completedCurrent.destinationPath)
+        #expect(try String(contentsOfFile: currentPath, encoding: .utf8) == "v2 current content")
+
+        // Regression A: versionID with multiple itemIDs must fail with no export.
+        let multiDest = root.appendingPathComponent("multi-version-export", isDirectory: true)
+        try FileManager.default.createDirectory(at: multiDest, withIntermediateDirectories: true)
+        let multiRecord = TransferJobRecord(
+            kind: .blobDownload,
+            title: "Save version to Finder",
+            state: .failed,
+            retryDescriptor: .driveExport(
+                accountDID: nil,
+                teamSpaceURI: nil,
+                itemIDs: [itemID, otherID],
+                destinationDirectoryPath: multiDest.path,
+                versionID: v1ID
+            )
+        )
+        try store.save([multiRecord])
+
+        let multiQueue = TransferQueue(store: store)
+        multiQueue.registerDriveDescriptorReplayer(library: library, accountStore: accountStore)
+        multiQueue.retry(jobID: multiRecord.id)
+        await multiQueue.waitForJob(id: multiRecord.id)
+
+        let failedMulti = try #require(multiQueue.job(id: multiRecord.id))
+        #expect(failedMulti.state == .failed)
+        #expect(failedMulti.destinationPath == nil)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: multiDest.path).isEmpty)
+
+        // Regression B: removing the requested version before replay must fail with no export.
+        let latest = try await library.disk.load()
+        var pruned = latest
+        try pruned.removeVersions([v1ID], of: itemID)
+        _ = try await library.disk.save(pruned, replacing: latest)
+
+        let missingDest = root.appendingPathComponent("missing-version-export", isDirectory: true)
+        try FileManager.default.createDirectory(at: missingDest, withIntermediateDirectories: true)
+        let missingRecord = TransferJobRecord(
+            kind: .blobDownload,
+            title: "Save version to Finder",
+            state: .failed,
+            retryDescriptor: .driveExport(
+                accountDID: nil,
+                teamSpaceURI: nil,
+                itemIDs: [itemID],
+                destinationDirectoryPath: missingDest.path,
+                versionID: v1ID
+            )
+        )
+        try store.save([missingRecord])
+
+        let missingQueue = TransferQueue(store: store)
+        missingQueue.registerDriveDescriptorReplayer(library: library, accountStore: accountStore)
+        missingQueue.retry(jobID: missingRecord.id)
+        await missingQueue.waitForJob(id: missingRecord.id)
+
+        let failedMissing = try #require(missingQueue.job(id: missingRecord.id))
+        #expect(failedMissing.state == .failed)
+        #expect(failedMissing.destinationPath == nil)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: missingDest.path).isEmpty)
+    }
+
+    @Test("canRetry and retryableCount exclude unsupported restored Team Space descriptors while preserving in-memory retry")
+    func canRetryReconcilesUnsupportedTeamSpaceAndPreservesInMemoryRetry() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-team-space-retry")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "TransferQueueTests.teamSpaceRetry.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let library = DriveLibrary(root: root.appendingPathComponent("library", isDirectory: true))
+        let accountStore = AccountStore(userDefaults: defaults)
+
+        let teamDescriptor: TransferRetryDescriptor = .driveExport(
+            accountDID: "did:plc:alice",
+            teamSpaceURI: "at://did:plc:team/space/main",
+            itemIDs: [UUID()],
+            destinationDirectoryPath: root.path,
+            versionID: nil
+        )
+        let restoredTeamRecord = TransferJobRecord(
+            kind: .blobDownload,
+            title: "Exporting Team Report.pdf",
+            state: .failed,
+            requiredAccountDIDs: ["did:plc:alice"],
+            retryDescriptor: teamDescriptor
+        )
+        let store = TransferStore(fileURL: fileURL)
+        try store.save([restoredTeamRecord])
+
+        let queue = TransferQueue(store: store)
+        queue.registerDriveDescriptorReplayer(library: library, accountStore: accountStore)
+
+        #expect(!queue.canRetry(jobID: restoredTeamRecord.id))
+        #expect(queue.retryableCount == 0)
+        queue.retry(jobID: restoredTeamRecord.id)
+        #expect(queue.job(id: restoredTeamRecord.id)?.state == .failed)
+
+        // In-memory retry remains available when the original operation closure is still present.
+        let counter = AttemptCounter()
+        let inMemoryID = queue.enqueueAndRun(
+            kind: .blobDownload,
+            title: "Exporting Team Spec.pdf",
+            requiredAccountDIDs: ["did:plc:alice"],
+            allowRetry: true,
+            retryDescriptor: teamDescriptor,
+            retryPolicy: .none
+        ) { _ in
+            let attempt = await counter.increment()
+            if attempt == 1 {
+                throw TransferTestError.transientFailure
+            }
+            return nil
+        }
+        await queue.waitForJob(id: inMemoryID)
+
+        #expect(queue.job(id: inMemoryID)?.state == .failed)
+        #expect(queue.canRetry(jobID: inMemoryID))
+        #expect(!queue.canRetry(jobID: restoredTeamRecord.id))
+        #expect(queue.retryableCount == 1)
+
+        queue.retryAllRetryable()
+        await queue.waitForJob(id: inMemoryID)
+
+        #expect(queue.job(id: inMemoryID)?.state == .completed)
+        #expect(queue.job(id: restoredTeamRecord.id)?.state == .failed)
+    }
+
+    @Test("Finder comparisons are non-replayable on both manual retry and relaunch when no review surface exists")
+    func finderComparisonIsNotReplayableOnManualRetryOrRelaunch() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-finder-compare")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "TransferQueueTests.finderCompare.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let library = DriveLibrary(root: root.appendingPathComponent("library", isDirectory: true))
+        let accountStore = AccountStore(userDefaults: defaults)
+
+        let sourceFile = root.appendingPathComponent("Draft.txt")
+        try Data("draft".utf8).write(to: sourceFile)
+
+        // Relaunch: persisted driveFinderCompare record must not be replayable or falsely completed.
+        let compareDescriptor: TransferRetryDescriptor = .driveFinderCompare(
+            accountDID: nil,
+            teamSpaceURI: nil,
+            sourcePaths: [sourceFile.path],
+            folderID: nil
+        )
+        let persistedCompare = TransferJobRecord(
+            kind: .custom,
+            title: "Comparing Finder files",
+            state: .failed,
+            retryDescriptor: compareDescriptor
+        )
+        let store = TransferStore(fileURL: fileURL)
+        try store.save([persistedCompare])
+
+        let queue = TransferQueue(store: store)
+        queue.registerDriveDescriptorReplayer(library: library, accountStore: accountStore)
+
+        #expect(DriveTransferReplayer.operation(for: compareDescriptor, library: library, accountStore: accountStore) == nil)
+        #expect(!queue.canRetry(jobID: persistedCompare.id))
+        #expect(queue.retryableCount == 0)
+        queue.retry(jobID: persistedCompare.id)
+        #expect(queue.job(id: persistedCompare.id)?.state == .failed)
+
+        // Manual retry: DriveBrowser.compareFinderFiles uses allowRetry: false so no stale closure replays.
+        var startedJobID: UUID?
+        do {
+            _ = try await queue.driveOperation(
+                "Comparing Finder files",
+                allowRetry: false,
+                onStart: { startedJobID = $0 }
+            ) { _ -> Int in
+                throw TransferTestError.transientFailure
+            }
+            Issue.record("Expected comparison operation to fail")
+        } catch {
+            // Expected failure.
+        }
+        let manualJobID = try #require(startedJobID)
+        #expect(queue.job(id: manualJobID)?.state == .failed)
+        #expect(queue.job(id: manualJobID)?.retryDescriptor == nil)
+        #expect(!queue.canRetry(jobID: manualJobID))
+        #expect(queue.retryableCount == 0)
+        queue.retry(jobID: manualJobID)
+        #expect(queue.job(id: manualJobID)?.state == .failed)
+    }
+
+    @Test("markAccountsUnavailable before initial restore clears persisted descriptors, preserves unaffected jobs, and keeps cancellation fence")
+    func markAccountsUnavailableBeforeInitialRestoreClearsPersistedDescriptors() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-remove-before-restore")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let aliceDescriptor: TransferRetryDescriptor = .driveOfflineSync(
+            accountDID: "did:plc:alice",
+            teamSpaceURI: nil,
+            enable: false,
+            preserve: false
+        )
+        let bobDescriptor: TransferRetryDescriptor = .driveOfflineSync(
+            accountDID: "did:plc:bob",
+            teamSpaceURI: nil,
+            enable: false,
+            preserve: false
+        )
+        let aliceFailed = TransferJobRecord(
+            kind: .custom,
+            title: "Syncing Alice Drive",
+            state: .failed,
+            requiredAccountDIDs: ["did:plc:alice"],
+            retryDescriptor: aliceDescriptor
+        )
+        let bobFailed = TransferJobRecord(
+            kind: .custom,
+            title: "Syncing Bob Drive",
+            state: .failed,
+            requiredAccountDIDs: ["did:plc:bob"],
+            retryDescriptor: bobDescriptor
+        )
+        let store = TransferStore(fileURL: fileURL)
+        try store.save([aliceFailed, bobFailed])
+
+        let queue = TransferQueue(store: store, restoreOnInit: false)
+        queue.registerDescriptorReplayer { _ in { _ in nil } }
+
+        // Enqueue an active Alice job before initial restore to verify the synchronous cancellation fence.
+        let aliceStarted = AsyncSignal()
+        let aliceCancelObserved = AsyncSignal()
+        let aliceRelease = AsyncSignal()
+        let aliceActiveID = queue.enqueueAndRun(
+            kind: .custom,
+            title: "Active Alice Upload",
+            requiredAccountDIDs: ["did:plc:alice"],
+            allowRetry: true,
+            retryDescriptor: aliceDescriptor
+        ) { _ in
+            await aliceStarted.signal()
+            await withTaskCancellationHandler {
+                await aliceRelease.wait()
+            } onCancel: {
+                Task { await aliceCancelObserved.signal() }
+            }
+            return nil
+        }
+        await aliceStarted.wait()
+
+        let parkingFinished = BoolBox()
+        let parkingTask = Task { @MainActor in
+            let receipt = await queue.markAccountsUnavailable(["did:plc:alice"])
+            await parkingFinished.set(true)
+            return receipt
+        }
+
+        await aliceCancelObserved.wait()
+        #expect(await parkingFinished.get() == false)
+        #expect(queue.job(id: aliceActiveID)?.state == .interrupted)
+
+        await aliceRelease.signal()
+        let receipt = await parkingTask.value
+        #expect(receipt.parkedJobIDs == [aliceActiveID])
+
+        // Re-running restore and flushPersistence must keep Alice's descriptor cleared and Bob's intact.
+        await queue.restore()
+        await queue.flushPersistence()
+
+        #expect(queue.job(id: aliceFailed.id)?.retryDescriptor == nil)
+        #expect(!queue.canRetry(jobID: aliceFailed.id))
+        #expect(queue.job(id: bobFailed.id)?.retryDescriptor == bobDescriptor)
+        #expect(queue.canRetry(jobID: bobFailed.id))
+
+        let persisted = try TransferStore(fileURL: fileURL).load(normalizeInFlight: false)
+        let persistedAliceFailed = try #require(persisted.first { $0.id == aliceFailed.id })
+        let persistedBobFailed = try #require(persisted.first { $0.id == bobFailed.id })
+        let persistedAliceActive = try #require(persisted.first { $0.id == aliceActiveID })
+        #expect(persistedAliceFailed.retryDescriptor == nil)
+        #expect(persistedBobFailed.retryDescriptor == bobDescriptor)
+        #expect(persistedAliceActive.state == .interrupted)
+        #expect(persistedAliceActive.retryDescriptor == nil)
+    }
+
     @Test("Scoped clearCompleted removes only matching completed jobs across Local Only, single-account, multi-account, and All Accounts")
     func scopedClearCompletedPreservesOtherAccounts() async throws {
         let queue = TransferQueue.inMemory()

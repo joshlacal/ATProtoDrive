@@ -178,6 +178,8 @@
 		A1B2C3D4E5F60718293A4B06 /* DriveQuickPreviewStage.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B05 /* DriveQuickPreviewStage.swift */; };
 		A1B2C3D4E5F60718293A4B08 /* DriveDocumentStudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B07 /* DriveDocumentStudio.swift */; };
 		AE823BB9383D223BF45E707E /* DriveArchiveStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 563DE047E80654AF6D1FFE18 /* DriveArchiveStorage.swift */; };
+		E80000000000000000000202 /* DriveScheduledBackup.swift in Sources */ = {isa = PBXBuildFile; fileRef = E80000000000000000000201 /* DriveScheduledBackup.swift */; };
+		E80000000000000000000203 /* DriveScheduledBackup.swift in Sources */ = {isa = PBXBuildFile; fileRef = E80000000000000000000201 /* DriveScheduledBackup.swift */; };
 		0133D956587B270E462C01C0 /* DriveExperienceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7AD9180ED7EE7FE7D8974480 /* DriveExperienceTests.swift */; };
 		A1B2C3D4E5F60718293A4B0A /* DriveStudioTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B09 /* DriveStudioTests.swift */; };
 		33767092C0C34D35A0784280 /* DriveTextChangesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 270477D52BF949818C9FA2FF /* DriveTextChangesTests.swift */; };
@@ -580,6 +582,7 @@
 		A1B2C3D4E5F60718293A4B05 /* DriveQuickPreviewStage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveQuickPreviewStage.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F60718293A4B07 /* DriveDocumentStudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveDocumentStudio.swift; sourceTree = "<group>"; };
 		563DE047E80654AF6D1FFE18 /* DriveArchiveStorage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveArchiveStorage.swift; sourceTree = "<group>"; };
+		E80000000000000000000201 /* DriveScheduledBackup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveScheduledBackup.swift; sourceTree = "<group>"; };
 		7AD9180ED7EE7FE7D8974480 /* DriveExperienceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveExperienceTests.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F60718293A4B09 /* DriveStudioTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveStudioTests.swift; sourceTree = "<group>"; };
 		270477D52BF949818C9FA2FF /* DriveTextChangesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveTextChangesTests.swift; sourceTree = "<group>"; };
@@ -1088,6 +1091,7 @@
 				7847739AB412527AEFEBB2DF /* DriveOfflineSheet.swift */,
 				E108223C559CE5D5B9D42820 /* DriveReplica.swift */,
 				563DE047E80654AF6D1FFE18 /* DriveArchiveStorage.swift */,
+				E80000000000000000000201 /* DriveScheduledBackup.swift */,
 				E303B33BFA548792AF8F1A4A /* DriveWorkspace.swift */,
 				A1B2C3D4E5F60718293A4B01 /* DriveStudioStage.swift */,
 				A1B2C3D4E5F60718293A4B03 /* DriveMoveTreePopover.swift */,
@@ -1450,6 +1454,7 @@
 				23232ED4DE578FD1D00929ED /* DriveOfflineSheet.swift in Sources */,
 				AA5829CD4A8988343F9DDD8E /* DriveReplica.swift in Sources */,
 				AE823BB9383D223BF45E707E /* DriveArchiveStorage.swift in Sources */,
+				E80000000000000000000202 /* DriveScheduledBackup.swift in Sources */,
 				4C3F963E3DF09E4D82458248 /* DriveWorkspace.swift in Sources */,
 				A1B2C3D4E5F60718293A4B02 /* DriveStudioStage.swift in Sources */,
 				A1B2C3D4E5F60718293A4B04 /* DriveMoveTreePopover.swift in Sources */,
@@ -1739,6 +1744,7 @@
 				E70000000000000000000164 /* DriveFileProviderItem.swift in Sources */,
 				E70000000000000000000174 /* DriveFileProviderEngine.swift in Sources */,
 				E70000000000000000000184 /* DriveBackgroundSyncRunner.swift in Sources */,
+				E80000000000000000000203 /* DriveScheduledBackup.swift in Sources */,
 				E70000000000000000000402 /* main.swift in Sources */,
 				A77000000000000000000027 /* DriveV3GroupHost.swift in Sources */,
 				A77000000000000000000029 /* TeamDriveStorage.swift in Sources */,

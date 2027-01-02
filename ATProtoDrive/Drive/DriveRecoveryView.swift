@@ -68,6 +68,11 @@ struct DriveRecoveryView: View {
     @State private var hoveredBackupID: URL?
     @State private var transientStatus: String?
     @State private var transientStatusTask: Task<Void, Never>?
+    @State private var localFreshness: DriveBackupFreshness?
+    @State private var scheduleConfig = DriveScheduledBackupConfig()
+    @State private var isCheckingFreshness = false
+
+    private let sharedConfigStore = DriveSharedConfigStore()
 
     init(
         library: DriveLibrary,
@@ -157,11 +162,7 @@ struct DriveRecoveryView: View {
             teamDrives = await TeamDrivesModel.discoverDrives(for: connectedAccounts)
         }
         .task(id: library.backupGeneration) {
-            do {
-                backups = try await library.backups.list()
-                listingProblem = nil
-            } catch is CancellationError {}
-            catch { listingProblem = DriveBrowser.describe(error) }
+            await refreshEncryptedBackupsAndFreshness()
         }
         .onChange(of: scenePhase) { if scenePhase == .active { library.backupsChanged() } }
         .onDisappear {
@@ -237,9 +238,11 @@ struct DriveRecoveryView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 headerSection
+                backupFreshnessBanner
                 actionStrip
                 dropVerifyStage
                 secondaryLinksRow
+                backupScheduleSection
 
                 if let transientStatus {
                     HStack(spacing: 8) {
@@ -773,6 +776,200 @@ struct DriveRecoveryView: View {
             Button("Move to Trash", systemImage: "trash", role: .destructive) {
                 archiveToTrash = entry
             }
+        }
+    }
+
+    // MARK: - Freshness & Reminder Schedule
+
+    private var backupFreshnessBanner: some View {
+        let isLocalOverdue = scheduleConfig.overdueLibraryIDs.contains(DriveScheduledBackupConfig.localLibraryID)
+        let hasChanges = localFreshness?.hasUnbackedUpChanges ?? true
+        let lastBackupAt = localFreshness?.lastBackupAt
+
+        let iconName: String
+        let tint: Color
+        let title: String
+        let detail: String
+
+        if let lastBackupAt, !hasChanges && !isLocalOverdue {
+            iconName = "checkmark.shield.fill"
+            tint = DriveTheme.encryptedGreen
+            title = "On My Mac is backed up"
+            detail = "Latest encrypted backup matches your current catalog (\(lastBackupAt.formatted(.relative(presentation: .named))))."
+        } else if let lastBackupAt {
+            iconName = isLocalOverdue ? "clock.badge.exclamationmark" : "exclamationmark.shield"
+            tint = DriveTheme.conflictAmber
+            title = isLocalOverdue ? "Encrypted backup overdue" : "Unbacked-up changes in On My Mac"
+            detail = "Last backup was \(lastBackupAt.formatted(.relative(presentation: .named))). Create a fresh encrypted backup to include recent changes."
+        } else {
+            iconName = "shield.lefthalf.filled"
+            tint = .secondary
+            title = "No local encrypted backup recorded yet"
+            detail = "Create an encrypted .atdlock backup with a fresh 40-character Labyrinth recovery code."
+        }
+
+        return HStack(spacing: 12) {
+            Image(systemName: iconName)
+                .font(.title3)
+                .foregroundStyle(tint)
+                .frame(width: 24, alignment: .center)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.callout.weight(.semibold))
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 8)
+
+            if hasChanges || isLocalOverdue || lastBackupAt == nil {
+                Button("Back Up Now…") {
+                    backUpLocalDrive()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                .strokeBorder(
+                    (isLocalOverdue ? DriveTheme.conflictAmber.opacity(0.45) : DriveTheme.hairlineDivider),
+                    lineWidth: 1
+                )
+        )
+    }
+
+    private var backupScheduleSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Label("Backup Freshness Reminders", systemImage: "calendar.badge.clock")
+                    .font(.callout.weight(.semibold))
+                Spacer()
+                Toggle(
+                    "Enable backup reminders",
+                    isOn: Binding(
+                        get: { scheduleConfig.isEnabled },
+                        set: { enabled in
+                            updateSchedule { $0.isEnabled = enabled }
+                        }
+                    )
+                )
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+            }
+
+            Text("Monitor your libraries in the background and flag when an encrypted backup is overdue. Encrypted .atdlock archives always generate a fresh 40-character offline Labyrinth recovery code and never save backup codes to Keychain.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if scheduleConfig.isEnabled {
+                HStack(spacing: 14) {
+                    Picker(
+                        "Cadence",
+                        selection: Binding(
+                            get: { scheduleConfig.cadence },
+                            set: { cadence in
+                                updateSchedule { $0.cadence = cadence }
+                            }
+                        )
+                    ) {
+                        ForEach(DriveBackupCadence.allCases) { cadence in
+                            Text(cadence.displayLabel).tag(cadence)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: 200)
+
+                    Spacer(minLength: 8)
+
+                    Button {
+                        runFreshnessCheckNow()
+                    } label: {
+                        Label(
+                            isCheckingFreshness ? "Checking…" : "Check Freshness Now",
+                            systemImage: "arrow.clockwise"
+                        )
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isCheckingFreshness)
+                }
+
+                if let lastCheckedAt = scheduleConfig.lastCheckedAt {
+                    Text("Last checked \(lastCheckedAt.formatted(.relative(presentation: .named)))")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+
+                if let lastError = scheduleConfig.lastError, !lastError.isEmpty {
+                    Text(lastError)
+                        .font(.caption)
+                        .foregroundStyle(DriveTheme.destructiveRed)
+                }
+            }
+        }
+        .padding(14)
+        .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+        )
+    }
+
+    private func refreshEncryptedBackupsAndFreshness() async {
+        do {
+            backups = try await library.backups.list()
+            listingProblem = nil
+        } catch is CancellationError {
+            return
+        } catch {
+            listingProblem = DriveBrowser.describe(error)
+        }
+
+        scheduleConfig = sharedConfigStore.loadScheduledBackupConfig()
+
+        if let catalog = try? await library.disk.load(),
+           let digest = try? DriveFormat.digest(catalog.encoded()) {
+            localFreshness = await library.backups.freshness(
+                for: DriveScheduledBackupConfig.localLibraryID,
+                currentRevision: catalog.revision,
+                currentDigest: digest
+            )
+        }
+    }
+
+    private func updateSchedule(_ mutate: @escaping @Sendable (inout DriveScheduledBackupConfig) -> Void) {
+        Task {
+            do {
+                let updated = try await sharedConfigStore.updateScheduledBackupConfig(mutate)
+                scheduleConfig = updated
+            } catch {
+                problem = DriveBrowser.describe(error)
+            }
+        }
+    }
+
+    private func runFreshnessCheckNow() {
+        guard !isCheckingFreshness else { return }
+        isCheckingFreshness = true
+        let monitor = DriveScheduledBackupMonitor(
+            configStore: sharedConfigStore,
+            libraryRoot: library.disk.root
+        )
+        Task {
+            defer { isCheckingFreshness = false }
+            _ = await monitor.evaluateIfEnabled(force: true)
+            await refreshEncryptedBackupsAndFreshness()
+            showTransientStatus("Updated backup freshness status")
         }
     }
 

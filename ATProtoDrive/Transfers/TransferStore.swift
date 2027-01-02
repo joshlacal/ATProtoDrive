@@ -124,6 +124,7 @@ public struct TransferStore: Sendable {
                 updated.errorMessage = Self.relaunchInterruptionMessage
             }
             updated.updatedAt = now
+            // Preserve non-secret retryDescriptor so relaunch-interrupted Drive jobs remain retryable.
             return updated
         }
         return LoadResult(

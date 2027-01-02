@@ -897,6 +897,7 @@ private struct ActivityJobRow: View {
     let onCopyText: (String, String) -> Void
 
     @State private var destinationExists = true
+    @State private var isErrorExpanded = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -1002,15 +1003,38 @@ private struct ActivityJobRow: View {
                     .padding(.leading, 38)
             } else {
                 if let error = job.errorMessage, !error.isEmpty {
-                    HStack(alignment: .top, spacing: 6) {
-                        Image(systemName: job.state == .failed ? "exclamationmark.triangle.fill" : "exclamationmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(job.state == .failed ? DriveTheme.destructiveRed : DriveTheme.conflictAmber)
-                            .padding(.top, 1)
-                        Text(error)
-                            .font(.caption)
-                            .foregroundStyle(job.state == .failed ? DriveTheme.destructiveRed : DriveTheme.conflictAmber)
-                            .fixedSize(horizontal: false, vertical: true)
+                    let isLongError = error.count > 180 || error.contains("\n")
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: job.state == .failed ? "exclamationmark.triangle.fill" : "exclamationmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(job.state == .failed ? DriveTheme.destructiveRed : DriveTheme.conflictAmber)
+                                .padding(.top, 1)
+                            Text(error)
+                                .font(.caption)
+                                .foregroundStyle(job.state == .failed ? DriveTheme.destructiveRed : DriveTheme.conflictAmber)
+                                .lineLimit(isErrorExpanded ? nil : 2)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                        }
+                        if isLongError {
+                            HStack(spacing: 10) {
+                                Button(isErrorExpanded ? "Show Less" : "Show More") {
+                                    isErrorExpanded.toggle()
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(DriveTheme.systemAccent)
+
+                                Button("Copy Error") {
+                                    onCopyText(error, "Copied error message")
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            }
+                            .padding(.leading, 18)
+                        }
                     }
                     .padding(.leading, 38)
                 }
@@ -1049,6 +1073,12 @@ private struct ActivityJobRow: View {
             }
             if canRetry {
                 Button("Retry", systemImage: "arrow.clockwise", action: onRetry)
+            }
+            if let sourcePath = job.retryDescriptor?.sourceLocationPath,
+               sourcePath != job.activityDestinationPath {
+                Button("Open Source", systemImage: "folder.badge.questionmark") {
+                    onRevealInFinder(sourcePath)
+                }
             }
             if let path = job.activityDestinationPath {
                 Button("Reveal in Finder", systemImage: "folder") {

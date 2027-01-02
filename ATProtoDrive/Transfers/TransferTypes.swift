@@ -176,11 +176,143 @@ public enum TransferKind: String, Codable, Hashable, Sendable, CaseIterable {
     }
 }
 
+/// Non-secret, codable description of a replayable Drive transfer operation.
+///
+/// Security invariant: `TransferRetryDescriptor` stores only plain filesystem paths,
+/// account DIDs, Space URIs, and Drive item identifiers. It NEVER stores recovery codes,
+/// OAuth tokens, DPoP keys, Space credentials, or security-scoped file bookmarks.
+public enum TransferRetryDescriptor: Hashable, Codable, Sendable {
+    case driveUpload(
+        accountDID: String?,
+        teamSpaceURI: String?,
+        sourcePaths: [String],
+        destinationFolderID: UUID?,
+        replacingItemID: UUID?,
+        starImported: Bool
+    )
+    case driveExport(
+        accountDID: String?,
+        teamSpaceURI: String?,
+        itemIDs: [UUID],
+        destinationDirectoryPath: String,
+        versionID: UUID?
+    )
+    case driveOfflineSync(
+        accountDID: String?,
+        teamSpaceURI: String?,
+        enable: Bool,
+        preserve: Bool
+    )
+    case driveVerifyOffline(
+        accountDID: String?,
+        teamSpaceURI: String?
+    )
+    case driveFinderCompare(
+        accountDID: String?,
+        teamSpaceURI: String?,
+        sourcePaths: [String],
+        folderID: UUID?
+    )
+    case driveCopy(
+        sourceAccountDID: String?,
+        sourceTeamSpaceURI: String?,
+        destinationAccountDID: String?,
+        itemIDs: [UUID]
+    )
+
+    /// Local filesystem path that can be revealed in Finder for "Open Source", if applicable.
+    public var sourceLocationPath: String? {
+        switch self {
+        case .driveUpload(_, _, let sourcePaths, _, _, _):
+            return sourcePaths.first
+        case .driveFinderCompare(_, _, let sourcePaths, _):
+            return sourcePaths.first
+        case .driveExport(_, _, _, let destinationDirectoryPath, _):
+            return destinationDirectoryPath
+        case .driveOfflineSync, .driveVerifyOffline, .driveCopy:
+            return nil
+        }
+    }
+
+    /// Account DID owning the source library, or `nil` for On My Mac.
+    public var sourceAccountDID: String? {
+        switch self {
+        case .driveUpload(let accountDID, _, _, _, _, _),
+             .driveExport(let accountDID, _, _, _, _),
+             .driveOfflineSync(let accountDID, _, _, _),
+             .driveVerifyOffline(let accountDID, _),
+             .driveFinderCompare(let accountDID, _, _, _):
+            return accountDID
+        case .driveCopy(let sourceAccountDID, _, _, _):
+            return sourceAccountDID
+        }
+    }
+
+    /// Team Space URI owning the source library, if applicable.
+    public var sourceTeamSpaceURI: String? {
+        switch self {
+        case .driveUpload(_, let teamSpaceURI, _, _, _, _),
+             .driveExport(_, let teamSpaceURI, _, _, _),
+             .driveOfflineSync(_, let teamSpaceURI, _, _),
+             .driveVerifyOffline(_, let teamSpaceURI),
+             .driveFinderCompare(_, let teamSpaceURI, _, _):
+            return teamSpaceURI
+        case .driveCopy(_, let sourceTeamSpaceURI, _, _):
+            return sourceTeamSpaceURI
+        }
+    }
+}
+
+/// Bounded automatic retry policy for transient network and server failures.
+public struct TransferRetryPolicy: Equatable, Sendable {
+    public let maxAutomaticRetries: Int
+    public let baseDelay: Duration
+    public let maxDelay: Duration
+
+    public static let `default` = TransferRetryPolicy(
+        maxAutomaticRetries: 2,
+        baseDelay: .milliseconds(500),
+        maxDelay: .seconds(8)
+    )
+
+    public static let none = TransferRetryPolicy(
+        maxAutomaticRetries: 0,
+        baseDelay: .zero,
+        maxDelay: .zero
+    )
+
+    public init(
+        maxAutomaticRetries: Int = 2,
+        baseDelay: Duration = .milliseconds(500),
+        maxDelay: Duration = .seconds(8)
+    ) {
+        self.maxAutomaticRetries = max(0, maxAutomaticRetries)
+        self.baseDelay = baseDelay
+        self.maxDelay = maxDelay
+    }
+
+    /// Computes exponential backoff delay for a 1-based retry attempt (`attempt >= 1`).
+    public func delay(forAttempt attempt: Int) -> Duration {
+        guard attempt >= 1, baseDelay > .zero else { return .zero }
+        let shift = min(attempt - 1, 10)
+        let multiplier = 1 << shift
+        let scaled = baseDelay * multiplier
+        return min(scaled, maxDelay)
+    }
+}
+
+/// Optional protocol implemented by errors that carry an HTTP status code so
+/// `TransferQueue` can automatically retry HTTP 429 and 5xx responses.
+public protocol TransferHTTPStatusError: Error {
+    var transferHTTPStatusCode: Int? { get }
+}
+
 /// Durable metadata record for a transfer job.
 ///
 /// Security invariant: `TransferJobRecord` persists only scalar metadata, progress counters,
-/// local destination paths, required account DIDs, and redacted error summaries. It NEVER
-/// persists OAuth tokens, DPoP keys, Space credentials, network clients, or record bodies.
+/// local destination paths, required account DIDs, non-secret retry descriptors, and redacted
+/// error summaries. It NEVER persists OAuth tokens, DPoP keys, Space credentials, recovery codes,
+/// security-scoped file bookmarks, network clients, or record bodies.
 public struct TransferJobRecord: Identifiable, Hashable, Codable, Sendable {
     public let id: UUID
     public let kind: TransferKind
@@ -198,6 +330,7 @@ public struct TransferJobRecord: Identifiable, Hashable, Codable, Sendable {
     public var phaseDescription: String?
     public var itemsCompleted: Int?
     public var totalItems: Int?
+    public var retryDescriptor: TransferRetryDescriptor?
 
     public init(
         id: UUID = UUID(),
@@ -215,7 +348,8 @@ public struct TransferJobRecord: Identifiable, Hashable, Codable, Sendable {
         priorityOrder: Int? = nil,
         phaseDescription: String? = nil,
         itemsCompleted: Int? = nil,
-        totalItems: Int? = nil
+        totalItems: Int? = nil,
+        retryDescriptor: TransferRetryDescriptor? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -233,6 +367,7 @@ public struct TransferJobRecord: Identifiable, Hashable, Codable, Sendable {
         self.phaseDescription = phaseDescription
         self.itemsCompleted = itemsCompleted
         self.totalItems = totalItems
+        self.retryDescriptor = retryDescriptor
     }
 
     public var fractionCompleted: Double? {

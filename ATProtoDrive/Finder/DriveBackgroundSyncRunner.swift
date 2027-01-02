@@ -158,6 +158,7 @@ actor DriveBackgroundSyncRunner {
     let teamStorageFactory: @Sendable (DrivePersistedTeamDriveRecord) async throws -> any DriveStorage
     let signalDomain: @Sendable (NSFileProviderDomain) async -> Void
     let invalidateAuthCache: @Sendable (String?) async -> Void
+    let backupMonitor: DriveScheduledBackupMonitor
 
     private struct AccountSyncOutcome: Sendable {
         let index: Int
@@ -213,7 +214,8 @@ actor DriveBackgroundSyncRunner {
             } else {
                 await DriveSharedAuthClient.invalidateAllCachedStorage()
             }
-        }
+        },
+        backupMonitor: DriveScheduledBackupMonitor? = nil
     ) {
         let resolvedLedger = signalLedger ?? DriveSignalLedger(root: configStore.root)
         let tracker = SelfEmittedSignalTracker()
@@ -242,6 +244,11 @@ actor DriveBackgroundSyncRunner {
             }
         }
         self.invalidateAuthCache = invalidateAuthCache
+        self.backupMonitor = backupMonitor ?? DriveScheduledBackupMonitor(
+            configStore: configStore,
+            offlineRoot: offlineRoot,
+            locksRoot: locksRoot
+        )
     }
 
     static func diagnosticReport(
@@ -420,6 +427,7 @@ actor DriveBackgroundSyncRunner {
 
         guard !workItems.isEmpty else {
             consecutiveFailures = 0
+            _ = await backupMonitor.evaluateIfEnabled(force: force)
             return []
         }
 
@@ -510,6 +518,7 @@ actor DriveBackgroundSyncRunner {
         if force || networkAvailable {
             consecutiveFailures = sawTransientFailure ? min(consecutiveFailures + 1, 6) : 0
         }
+        _ = await backupMonitor.evaluateIfEnabled(force: force)
         return results
     }
 

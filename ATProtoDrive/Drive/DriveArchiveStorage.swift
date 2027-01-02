@@ -74,13 +74,24 @@ actor DriveBackupShelf {
         let modified: Date
         let size: Int64
         let verification: VerificationRecord?
+        let origin: DriveBackupOrigin
+        let sourceLibraryID: String?
         var id: URL { url }
 
-        init(url: URL, modified: Date, size: Int64, verification: VerificationRecord? = nil) {
+        init(
+            url: URL,
+            modified: Date,
+            size: Int64,
+            verification: VerificationRecord? = nil,
+            origin: DriveBackupOrigin = .manual,
+            sourceLibraryID: String? = nil
+        ) {
             self.url = url
             self.modified = modified
             self.size = size
             self.verification = verification
+            self.origin = origin
+            self.sourceLibraryID = sourceLibraryID
         }
     }
 
@@ -99,6 +110,10 @@ actor DriveBackupShelf {
         root.appendingPathComponent(Self.historyFilename)
     }
 
+    private var metadataStore: DriveBackupMetadataStore {
+        DriveBackupMetadataStore(root: root)
+    }
+
     func directory() throws -> URL {
         try DiskDriveStorage.makePrivateDirectory(root)
         let info = try root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
@@ -111,6 +126,7 @@ actor DriveBackupShelf {
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
         let urls = try FileManager.default.contentsOfDirectory(at: directory(), includingPropertiesForKeys: Array(keys))
         let history = loadHistory()
+        let metadataByFilename = metadataStore.loadAll()
         var result = [Entry]()
         for url in urls {
             try Task.checkCancellation()
@@ -119,9 +135,99 @@ actor DriveBackupShelf {
                   let size = info.fileSize, let date = info.contentModificationDate else { continue }
             let byteCount = Int64(size)
             let verification = matchedVerification(for: url, size: byteCount, modified: date, in: history)
-            result.append(Entry(url: url, modified: date, size: byteCount, verification: verification))
+            let snapshotMeta = metadataByFilename[url.lastPathComponent]
+            result.append(
+                Entry(
+                    url: url,
+                    modified: date,
+                    size: byteCount,
+                    verification: verification,
+                    origin: snapshotMeta?.origin ?? .manual,
+                    sourceLibraryID: snapshotMeta?.sourceLibraryID
+                )
+            )
         }
         return result.sorted { $0.modified == $1.modified ? $0.url.path < $1.url.path : $0.modified > $1.modified }
+    }
+
+    /// Records snapshot metadata in the `.backup-metadata.json` sidecar for freshness tracking
+    /// and scheduled retention management.
+    func recordSnapshot(
+        for url: URL,
+        sourceLibraryID: String,
+        catalogRevision: Int,
+        catalogDigest: String,
+        origin: DriveBackupOrigin,
+        createdAt: Date = Date()
+    ) throws {
+        guard DriveArchive.OpenFile(url) != nil else { return }
+        _ = try directory()
+        try metadataStore.record(
+            DriveBackupSnapshotMetadata(
+                filename: url.lastPathComponent,
+                createdAt: createdAt,
+                sourceLibraryID: sourceLibraryID,
+                catalogRevision: catalogRevision,
+                catalogDigest: catalogDigest,
+                origin: origin
+            )
+        )
+    }
+
+    /// Returns backup freshness comparing `currentRevision` and `currentDigest` against the
+    /// latest recorded snapshot for `sourceLibraryID` still present on disk.
+    func freshness(
+        for sourceLibraryID: String,
+        currentRevision: Int,
+        currentDigest: String
+    ) -> DriveBackupFreshness {
+        metadataStore.freshness(
+            for: sourceLibraryID,
+            currentRevision: currentRevision,
+            currentDigest: currentDigest
+        )
+    }
+
+    /// Moves a local `.atdlock` shelf entry to Finder Trash and removes its sidecar metadata.
+    func delete(entry: Entry) throws {
+        try delete(url: entry.url)
+    }
+
+    /// Moves a local `.atdlock` file in the shelf to Finder Trash and cleans up its sidecar records.
+    func delete(url: URL) throws {
+        guard DriveArchive.OpenFile(url) != nil else { throw DriveError.invalidLocation }
+        let canonicalRoot = root.standardizedFileURL.resolvingSymlinksInPath().path
+        let canonicalParent = url.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path
+        guard canonicalParent == canonicalRoot else { throw DriveError.invalidLocation }
+        let info = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard info.isRegularFile == true, info.isSymbolicLink != true else { throw DriveError.invalidLocation }
+
+        var trashedURL: NSURL?
+        try FileManager.default.trashItem(at: url, resultingItemURL: &trashedURL)
+
+        var history = loadHistory()
+        if history.removeValue(forKey: canonicalKey(for: url)) != nil {
+            try? saveHistory(history)
+        }
+        try? metadataStore.remove(filename: url.lastPathComponent)
+    }
+
+    /// Prunes ONLY scheduled snapshots for `sourceLibraryID` beyond `limit`.
+    /// Manual `.atdlock` files are never deleted automatically.
+    @discardableResult
+    func pruneScheduledSnapshots(for sourceLibraryID: String, keeping limit: Int) throws -> [URL] {
+        let pruned = try metadataStore.pruneScheduledSnapshots(for: sourceLibraryID, keeping: limit)
+        if !pruned.isEmpty {
+            var history = loadHistory()
+            var historyChanged = false
+            for url in pruned where history.removeValue(forKey: canonicalKey(for: url)) != nil {
+                historyChanged = true
+            }
+            if historyChanged {
+                try? saveHistory(history)
+            }
+        }
+        return pruned
     }
 
     /// Persists verification history bound to the file's current size and modification timestamp.
@@ -147,12 +253,13 @@ actor DriveBackupShelf {
         try saveHistory(history)
     }
 
-    /// Moves a managed `.atdlock` archive to the macOS Trash and removes its verification record.
+    /// Moves a managed `.atdlock` archive to the macOS Trash and removes its verification and sidecar metadata records.
     func trash(_ entry: Entry) throws {
         let key = canonicalKey(for: entry.url)
         var trashedURL: NSURL?
         try FileManager.default.trashItem(at: entry.url, resultingItemURL: &trashedURL)
         try removeVerification(forCanonicalKey: key)
+        try? metadataStore.remove(filename: entry.url.lastPathComponent)
     }
 
     /// Removes any persisted verification record for `url`.
