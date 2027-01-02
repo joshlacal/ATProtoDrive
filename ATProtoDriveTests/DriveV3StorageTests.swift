@@ -630,6 +630,84 @@ struct DriveV3StorageTests {
         #expect(await storage.cachedVersionCountForTesting == 0)
         #expect(!FileManager.default.fileExists(atPath: desk.stateFile.path))
     }
+
+    @Test func multiBatchCommitCoalescesStateSnapshotWritesOnSuccessAndPartialFailure() async throws {
+        defer { files.cleanUp() }
+        let (storage, empty) = try await created()
+        for number in 0..<220 {
+            _ = try make("Coalesced/Sub \(number % 2)/\(number).txt", Data("file \(number)".utf8))
+        }
+        let folderURL = files.root.appending(path: "Coalesced")
+        let writesBefore = await storage.stateFileWriteCountForTesting
+        let batchesBefore = await host.batches.count
+
+        let imported = try await DriveFiles.importItems([folderURL], into: nil, catalog: empty, storage: storage)
+        #expect(await host.batches.count - batchesBefore >= 3)
+        #expect(await storage.stateFileWriteCountForTesting == writesBefore + 1)
+        #expect(!(await storage.hasPendingStateSnapshotForTesting))
+        #expect(DriveV3StateFile(url: desk.stateFile, space: DriveV3Mac.space).read()?.sequence == imported.catalog.revision)
+
+        // Partial-commit failure flushes the landed state snapshot once on exit.
+        for number in 0..<220 {
+            _ = try make("Partial/Sub \(number % 2)/\(number).txt", Data("partial \(number)".utf8))
+        }
+        let partialURL = files.root.appending(path: "Partial")
+        let author = try await DriveV3Author(host, code: code)
+        let applies = DriveV3Count(), host = host
+        await host.beforeEachApply {
+            if await applies.next() == 3 {
+                try await author.put([DriveV3Author.folder("Concurrent")])
+            }
+        }
+        let writesBeforePartial = await storage.stateFileWriteCountForTesting
+        await #expect(throws: DriveImportError.self) {
+            try await DriveFiles.importItems([partialURL], into: nil, catalog: imported.catalog, storage: storage)
+        }
+        await host.beforeEachApply(nil)
+        #expect(await storage.stateFileWriteCountForTesting == writesBeforePartial + 1)
+        #expect(!(await storage.hasPendingStateSnapshotForTesting))
+        let persisted = try #require(DriveV3StateFile(url: desk.stateFile, space: DriveV3Mac.space).read())
+        #expect(persisted.sequence > imported.catalog.revision)
+    }
+
+    @Test func lockingDuringMultiBatchCommitCancelsPendingSnapshotAndClearsJournalCache() async throws {
+        defer { files.cleanUp() }
+        let journal = try DriveV3Journal(file: desk.journalFile)
+        let storage = DriveV3Storage(
+            store: desk.mac.store(host),
+            vaultStore: desk.mac.vaults,
+            journal: journal,
+            known: DriveV3StateFile(url: desk.stateFile, space: DriveV3Mac.space)
+        )
+        let empty = try await storage.create(recoveryCode: code)
+        let keys = try await storage.store.keys()
+        let blob = Blob(type: "blob", ref: nil, mimeType: "application/octet-stream", size: 16)
+        try await journal.add(
+            DriveV3Upload(
+                version: UUID(), firstBlock: 0, hashes: Data(repeating: 0xAA, count: 32),
+                key: Data(repeating: 0xBB, count: 32), blob: blob
+            ),
+            keys: keys
+        )
+        #expect(await journal.cachedUnwrappedCountForTesting == 1)
+
+        // Two-batch commit: batch 1 commits folder (staging pending snapshot), batch 2 locks before file apply.
+        let fileURL = try make("Locked/File.txt", Data("secret".utf8))
+        let applies = DriveV3Count()
+        await host.beforeEachApply {
+            if await applies.next() == 2 {
+                try await storage.lockLocally()
+            }
+        }
+        await #expect(throws: DriveError.vaultLocked) {
+            try await DriveFiles.importItems([fileURL.deletingLastPathComponent()], into: nil, catalog: empty, storage: storage)
+        }
+        await host.beforeEachApply(nil)
+        #expect(!(await storage.hasCachedStateForTesting))
+        #expect(!(await storage.hasPendingStateSnapshotForTesting))
+        #expect(!FileManager.default.fileExists(atPath: desk.stateFile.path))
+        #expect(await journal.cachedUnwrappedCountForTesting == 0)
+    }
 }
 
 private actor DriveV3VaultReadGate {

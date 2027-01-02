@@ -131,7 +131,8 @@ actor TeamDriveStorage: DriveCloudStorage {
             host: host,
             vaultStore: vaultStore,
             marks: marks,
-            lockRegistry: lockRegistry
+            lockRegistry: lockRegistry,
+            policyCacheTTL: policyCacheTTL
         )
         let resolvedJournal: DriveV3Journal
         if let journal {
@@ -163,14 +164,18 @@ actor TeamDriveStorage: DriveCloudStorage {
     // MARK: - Policy & Vault Lifecycle
 
     func checkPolicy(forceRefresh: Bool = false) async throws {
+        if forceRefresh {
+            await store.invalidatePolicyCache()
+        }
         if let groupHost = store.host as? DriveV3GroupHost {
             try await groupHost.checkPolicy(forceRefresh: forceRefresh)
         } else {
-            try await store.host.checkPolicy()
+            try await store.verifyPolicy(forceRefresh: forceRefresh)
         }
     }
 
     func invalidatePolicyCache() async {
+        await store.invalidatePolicyCache()
         if let groupHost = store.host as? DriveV3GroupHost {
             await groupHost.invalidatePolicyCache()
         }
@@ -191,7 +196,7 @@ actor TeamDriveStorage: DriveCloudStorage {
     }
 
     func unlock(with recoveryCode: String) async throws {
-        try await store.host.checkPolicy()
+        try await store.verifyPolicy()
         try await v3Storage.unlock(with: recoveryCode)
     }
 
@@ -215,13 +220,13 @@ actor TeamDriveStorage: DriveCloudStorage {
 
     func load() async throws -> DriveCatalog {
         try Task.checkCancellation()
-        try await store.host.checkPolicy()
+        try await store.verifyPolicy()
         return try await v3Storage.load()
     }
 
     func latestRevision() async throws -> Int {
         try Task.checkCancellation()
-        try await store.host.checkPolicy()
+        try await store.verifyPolicy()
         return try await v3Storage.latestRevision()
     }
 

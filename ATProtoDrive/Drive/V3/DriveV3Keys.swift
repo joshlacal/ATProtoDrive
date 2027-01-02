@@ -12,6 +12,8 @@ enum DriveV3Kind: String, Sendable {
 /// The keys of one storage v3 Space, all derived from its random drive key.
 struct DriveV3Keys: Sendable {
     let space: String
+    /// Non-secret fingerprint distinguishing this Space's journal wrapping key for in-memory caching.
+    let journalCacheKey: Data
     private let drive: SymmetricKey
     private let head, item, content, pin, folderKey, name, journal: SymmetricKey
 
@@ -38,7 +40,11 @@ struct DriveV3Keys: Sendable {
         pin = derive("pin")
         folderKey = derive("folderKey")
         name = derive("name")
-        journal = derive("journal")
+        let journalKey = derive("journal")
+        journal = journalKey
+        journalCacheKey = Data(
+            HMAC<SHA256>.authenticationCode(for: Data("blue.catbird.drive.v3|journal-cache|\(space)".utf8), using: journalKey)
+        )
     }
 
     /// Derives a deterministic seed from the drive key for a named sharing purpose.

@@ -120,8 +120,9 @@ extension DriveV3Store {
             return try seal([content], version: version, date: date, size: size, resumed: false, keys)
         }
 
-        try await host.checkPolicy()
-        let resumable = await Set(journal.recent(keys: keys).map(\.key))
+        try await verifyPolicy()
+        var recentUploads = await journal.recent(keys: keys)
+        let resumable = Set(recentUploads.map(\.key))
         // Other saves may change the shared size meanwhile.
         var blocksPerPart = partBlocks, confirmed = IndexSet()
         while true {
@@ -134,16 +135,23 @@ extension DriveV3Store {
                     start += part.blocks
                 }
             }
-            for upload in await journal.recent(keys: keys) {
+            for upload in recentUploads {
                 layout.offer(.init(key: upload.key, blocks: upload.hashes.count / 32, blob: upload.blob), hashes: upload.hashes)
             }
             var records = layout.records(partBlocks: blocksPerPart)
+            var uploadedAny = false
             do {
                 try await confirm(records, layout, &confirmed, block: block)
-                try await fill(&records, layout, version: version, size: size, keys: keys, journal: journal, progress: progress, block: block)
+                try await fill(
+                    &records, layout, version: version, size: size, keys: keys, journal: journal,
+                    progress: progress, uploadedAny: &uploadedAny, block: block
+                )
             } catch DriveError.tooLarge {
                 guard let smaller = Self.partSizes.first(where: { $0 < blocksPerPart }) else { throw DriveError.tooLarge }
                 blocksPerPart = smaller
+                if uploadedAny {
+                    recentUploads = await journal.recent(keys: keys)
+                }
                 continue
             }
             partBlocks = min(partBlocks, blocksPerPart)
@@ -248,26 +256,44 @@ extension DriveV3Store {
         return false
     }
 
+    private struct ConfirmBlock: Sendable {
+        let index: Int
+        let expected: Data
+    }
+
     /// Reads reused parts again. Parts that need uploading are checked as they are uploaded.
     private func confirm(
         _ records: [[DriveV3Segment]], _ layout: DriveV3Layout, _ confirmed: inout IndexSet,
-        block: @Sendable (Int) async throws -> Data
+        block: @escaping @Sendable (Int) async throws -> Data
     ) async throws {
+        var pending: [ConfirmBlock] = []
         for segment in records.joined() where segment.part != nil {
             for index in segment.start..<segment.start + segment.blocks where !confirmed.contains(index) {
-                try Task.checkCancellation()
-                guard try await Data(SHA256.hash(data: block(index))) == layout.hashes(index, 1) else {
-                    throw DriveError.fileChanged
-                }
-                confirmed.insert(index)
+                pending.append(ConfirmBlock(index: index, expected: layout.hashes(index, 1)))
             }
         }
+        guard !pending.isEmpty else { return }
+        try await DriveBlockRunner.run(
+            pending,
+            maxConcurrency: DriveBlockRunner.defaultMaxConcurrency,
+            operation: { item in
+                let bytes = try await block(item.index)
+                try Task.checkCancellation()
+                guard Data(SHA256.hash(data: bytes)) == item.expected else {
+                    throw DriveError.fileChanged
+                }
+                return item.index
+            },
+            onComplete: { index in
+                confirmed.insert(index)
+            }
+        )
     }
 
     private func fill(
         _ records: inout [[DriveV3Segment]], _ layout: DriveV3Layout, version: UUID, size: Int64,
         keys: DriveV3Keys, journal: DriveV3Journal, progress: @escaping DriveProgress,
-        block: @escaping @Sendable (Int) async throws -> Data
+        uploadedAny: inout Bool, block: @escaping @Sendable (Int) async throws -> Data
     ) async throws {
         let missing = records.indices.flatMap { record in
             records[record].indices.filter { records[record][$0].part == nil }.map { (record: record, index: $0) }
@@ -324,7 +350,13 @@ extension DriveV3Store {
                 }
             }
         }
-        if let failure { throw failure }
+        if !filled.isEmpty {
+            uploadedAny = true
+        }
+        if let failure {
+            invalidatePolicyCacheIfNeeded(for: failure)
+            throw failure
+        }
         for (record, index, part) in filled { records[record][index].part = part }
     }
 

@@ -416,6 +416,65 @@ struct DriveV3CommitTests {
         }
         #expect(await host.startedReads <= DriveBlockRunner.defaultMaxConcurrency)
     }
+
+    @Test func multiBatchCommitReusesPolicyCacheWithinTTLAndInvalidatesOnLock() async throws {
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let store = mac.store(host)
+        let state = try await store.create(recoveryCode: code)
+        let folders = (0..<450).map { DriveV3Author.folder("F-\($0)") }
+
+        await host.clearRequests()
+        let after = try await store.commit(edits(folders), on: state)
+        #expect(after.entries.count == 450)
+        #expect(await host.batches.count >= 4)
+        #expect(await host.requests.filter { $0 == "policy" }.count == 1)
+
+        // Locking invalidates the cached policy so the next commit re-verifies and fails closed.
+        await store.lock()
+        try await store.unlock(recoveryCode: code)
+        await host.failPolicy()
+        await host.clearRequests()
+        await #expect(throws: DriveError.wrongPolicy) {
+            try await store.commit(edits([DriveV3Author.folder("AfterLock")]), on: after)
+        }
+        #expect(await host.requests == ["policy"])
+    }
+
+    @Test func policyCacheExpiresAfterTTLAndInvalidatesOnAuthError() async throws {
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let store = DriveV3Store(
+            space: DriveV3Mac.space,
+            host: host,
+            vaultStore: mac.vaults,
+            marks: mac.marks,
+            busyWaits: [.milliseconds(1)],
+            lockRegistry: mac.lockRegistry,
+            policyCacheTTL: .milliseconds(30)
+        )
+        let state = try await store.create(recoveryCode: code)
+
+        await host.clearRequests()
+        try await store.verifyPolicy()
+        try await store.verifyPolicy()
+        #expect(await host.requests.filter { $0 == "policy" }.count == 1)
+
+        try await Task.sleep(for: .milliseconds(50))
+        try await store.verifyPolicy()
+        #expect(await host.requests.filter { $0 == "policy" }.count == 2)
+
+        // An authorization error during apply invalidates the cached policy immediately.
+        await host.beforeNextApply {
+            throw ATProtoXRPCError(error: "Forbidden", statusCode: 403)
+        }
+        await #expect(throws: ATProtoXRPCError.self) {
+            try await store.commit(edits([DriveV3Author.folder("Denied")]), on: state)
+        }
+        await host.failPolicy()
+        await #expect(throws: DriveError.wrongPolicy) {
+            try await store.verifyPolicy()
+        }
+        #expect(await host.requests.filter { $0 == "policy" }.count == 3)
+    }
 }
 
 /// Stores the next batch, runs `then`, and reports a lost connection.

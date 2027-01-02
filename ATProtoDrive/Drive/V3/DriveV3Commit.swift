@@ -158,7 +158,7 @@ extension DriveV3Store {
         let keys = try await keys()
         var state = state
         for batch in try DriveV3Batches.plan(edits, on: state, keys) {
-            try await host.checkPolicy()
+            try await verifyPolicy()
             state = try await store(batch, on: state, keys)
         }
         return state
@@ -174,10 +174,11 @@ extension DriveV3Store {
         next.history = older.history.adding(digest, at: older.sequence, next: next.sequence)
         let head = DriveV3Head(sequence: next.sequence, count: next.hashes.count, digest: digest, commit: UUID(), history: next.history)
         let sealed = try DriveV3Codec.seal(head, keys)
-        try await host.checkPolicy()
+        try await verifyPolicy(forceRefresh: true)
         do {
             try await host.apply([.delete(.head, key: DriveV3Codec.headKey(older.sequence)), .create(.head, key: sealed.key, sealed.record)])
         } catch {
+            invalidatePolicyCacheIfNeeded(for: error)
             // The answer may be lost, or the reason unnamed.
             try Task.checkCancellation()
             let found: DriveV3Head?
@@ -219,6 +220,7 @@ extension DriveV3Store {
             do {
                 try await host.apply(writes(batch, on: state, next, head, stored: stored, keys))
             } catch {
+                invalidatePolicyCacheIfNeeded(for: error)
                 // The answer may be lost, or the reason unnamed. Only the head says what happened.
                 try Task.checkCancellation()
                 let found: DriveV3Head?
