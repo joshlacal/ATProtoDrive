@@ -495,6 +495,8 @@ public actor DiskDriveStorage: DriveBlockStorage {
             throw DriveError.unsupportedFile
         } catch PrivateFileStorage.ReadError.tooLarge {
             throw DriveError.tooLarge
+        } catch let error as POSIXError where error.code == .ENOENT {
+            throw error
         } catch {
             throw CocoaError(.fileReadUnknown)
         }

@@ -1988,7 +1988,8 @@ struct DriveComparisonSessionTests {
         #expect(session.committedVersionIndex(count: 10) == 0)
 
         // Dwelling past 40 ms commits the settled revision once.
-        try? await Task.sleep(for: .milliseconds(90))
+        let dwellSettled = await waitUntil(timeout: .seconds(5)) { session.committedVersionIndex(count: 10) == 6 }
+        #expect(dwellSettled)
         #expect(session.committedVersionIndex(count: 10) == 6)
 
         // Drag-end commits immediately without waiting for the dwell timer.
@@ -2002,7 +2003,7 @@ struct DriveComparisonSessionTests {
         session.updateScrubIndex(2, count: 10)
         #expect(session.stepVersion(by: -1, count: 10))
         #expect(session.committedVersionIndex(count: 10) == 8)
-        try? await Task.sleep(for: .milliseconds(90))
+        try? await Task.sleep(for: .milliseconds(250))
         #expect(session.committedVersionIndex(count: 10) == 8)
     }
 

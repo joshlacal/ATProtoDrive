@@ -677,7 +677,7 @@ struct WritePipelineTests {
         #expect(model.spaces.first?.skey == "new-empty-space")
 
         // Also verify custom spaces key has it
-        let persisted = SpaceListModel.loadCustomSpaceURIs(for: dummyAccount.id)
+        let persisted = SpaceListModel.loadCustomSpaceURIs(for: dummyAccount.id, userDefaults: isolated.defaults)
         #expect(persisted.contains(createdRef.uriString()))
     }
 

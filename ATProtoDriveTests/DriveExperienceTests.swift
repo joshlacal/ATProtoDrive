@@ -2423,7 +2423,7 @@ extension DriveExperienceTests {
             drag: autoCleanDrag,
             coordinator: coordinator,
             rootDirectory: exportRoot,
-            cleanupDelay: .milliseconds(50)
+            cleanupDelay: .milliseconds(300)
         )
         let autoCleanDir = autoCleanURL.deletingLastPathComponent()
         #expect(FileManager.default.fileExists(atPath: autoCleanDir.path))

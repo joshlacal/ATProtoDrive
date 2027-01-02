@@ -619,7 +619,7 @@ extension DriveSidebarTests {
             #expect(driveRow?.subtitle == "Offline Copy (Read Only)")
 
             let serverRow = accountRows.first { $0.accountDestination == .serverAndAccount }
-            #expect(serverRow?.subtitle == "Disconnected")
+            #expect(serverRow?.subtitle == "Disconnected · Reconnect required")
 
             #expect(!accountRows.contains { $0.accountDestination == .sharedDrive })
             #expect(!accountRows.contains { $0.accountDestination == .teamDrives })
@@ -648,6 +648,6 @@ extension DriveSidebarTests {
         )
         let accountRows = rows.filter { $0.accountDID == did }
         #expect(accountRows.compactMap(\.accountDestination) == [.serverAndAccount])
-        #expect(accountRows.first?.subtitle == "Disconnected")
+        #expect(accountRows.first?.subtitle == "Disconnected · Reconnect required")
     }
 }

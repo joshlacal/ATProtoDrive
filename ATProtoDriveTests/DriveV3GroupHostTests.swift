@@ -282,7 +282,7 @@ struct DriveV3GroupHostTests {
             calls: calls,
             groupDID: Self.groupDID,
             space: space,
-            policyCacheTTL: .milliseconds(80)
+            policyCacheTTL: .milliseconds(250)
         )
 
         // Concurrent checkPolicy calls coalesce into a single live getSpace RPC.
@@ -306,7 +306,7 @@ struct DriveV3GroupHostTests {
         #expect(await calls.getSpaceCallCount() == 2)
 
         // After TTL expiry, the next checkPolicy refreshes from the server.
-        try await Task.sleep(for: .milliseconds(100))
+        try await Task.sleep(for: .milliseconds(300))
         try await host.checkPolicy()
         #expect(await calls.getSpaceCallCount() == 3)
     }

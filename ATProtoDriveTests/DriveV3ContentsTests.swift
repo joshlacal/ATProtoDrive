@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Petrel
+import PetrelCore
 import Testing
 @testable import ATProtoDrive
 @testable import DriveCore
@@ -615,7 +616,7 @@ struct DriveV3ContentsTests {
         let version = UUID()
         let partKey = Data(repeating: 0x5A, count: 32)
         let sealedKey = try keys.sealJournal(partKey, version: version)
-        let blob = Blob(type: "blob", ref: nil, mimeType: "application/octet-stream", size: 64)
+        let blob = Blob(ref: ATProtoLink(cid: CID.fromBlob(Data("legacy-part".utf8))), mimeType: "application/octet-stream", size: 64)
         struct LegacyEntry: Encodable {
             let schema: Int
             let version: UUID

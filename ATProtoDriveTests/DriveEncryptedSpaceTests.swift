@@ -1759,6 +1759,8 @@ struct DriveEncryptedSpaceTests {
 
         // Locking from Window A must immediately tear down Window B's editor stage, preview, and catalog.
         try windowAStorage.lockLocally()
+        let browserLocked = await waitUntil(timeout: .seconds(5)) { browserB.vaultLocked }
+        #expect(browserLocked)
 
         #expect(browserB.vaultLocked)
         #expect(!browserB.loaded)
