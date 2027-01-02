@@ -37,8 +37,9 @@ public struct TransferStore: Sendable {
 
     public static let relaunchInterruptionMessage =
         "Interrupted because ATProtoDrive closed before the transfer finished."
+    public static let maximumFileBytes = 4 * 1024 * 1024
     public static let defaultMaxPersistedRecordCount = 2_000
-    public static let defaultMaxPersistedBytes = 4 * 1024 * 1024
+    public static let defaultMaxPersistedBytes = maximumFileBytes
 
     public let fileURL: URL
     public let maxPersistedRecordCount: Int
@@ -71,22 +72,23 @@ public struct TransferStore: Sendable {
     }
 
     public static func defaultReadData(from fileURL: URL) throws -> Data? {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+        guard let data = try PrivateFileStorage.readBoundedIfPresent(
+            fileURL,
+            maximumBytes: Self.maximumFileBytes
+        ) else {
             return nil
         }
-        let data = try Data(contentsOf: fileURL)
+        try? PrivateFileStorage.hardenExistingPrivateFile(fileURL)
         return data.isEmpty ? nil : data
     }
 
     public static func defaultWriteData(_ data: Data, to fileURL: URL) throws {
-        let directory = fileURL.deletingLastPathComponent()
-        if !FileManager.default.fileExists(atPath: directory.path) {
-            try FileManager.default.createDirectory(
-                at: directory,
-                withIntermediateDirectories: true
-            )
-        }
-        try data.write(to: fileURL, options: [.atomic])
+        try PrivateFileStorage.writePrivateFile(
+            data,
+            to: fileURL,
+            hardenDirectory: true,
+            maximumBytes: Self.maximumFileBytes
+        )
     }
 
     /// Loads persisted transfer records from disk in a single pass and reports
@@ -144,9 +146,9 @@ public struct TransferStore: Sendable {
 
     /// Atomically encodes and writes transfer job metadata to `fileURL`.
     ///
-    /// Enforces `maxPersistedRecordCount` and `maxPersistedBytes` before writing so
-    /// persistence stays bounded and capacity errors surface without overwriting
-    /// existing persisted state or silently disposing of pending work.
+    /// Enforces `maxPersistedRecordCount`, `maxPersistedBytes`, and `maximumFileBytes`
+    /// before invoking the atomic writer so persistence stays bounded and capacity errors
+    /// surface without overwriting existing persisted state or silently disposing of pending work.
     public func save(_ jobs: [TransferJobRecord]) throws {
         if jobs.count > maxPersistedRecordCount {
             throw TransferStoreError.recordLimitExceeded(
@@ -156,10 +158,11 @@ public struct TransferStore: Sendable {
         }
         let encoder = Self.makeEncoder()
         let data = try encoder.encode(Self.sortedRecords(jobs))
-        if data.count > maxPersistedBytes {
+        let effectiveMaxBytes = min(maxPersistedBytes, Self.maximumFileBytes)
+        if data.count > effectiveMaxBytes {
             throw TransferStoreError.payloadSizeLimitExceeded(
                 byteCount: data.count,
-                limit: maxPersistedBytes
+                limit: effectiveMaxBytes
             )
         }
         try writeData(data, fileURL)

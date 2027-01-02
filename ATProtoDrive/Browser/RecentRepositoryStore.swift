@@ -21,7 +21,7 @@ public actor MemoryRecentRepositoryPersistence: RecentRepositoryPersisting {
 public typealias AtomicDataWrite = @Sendable (Data, URL) throws -> Void
 
 public actor FileRecentRepositoryPersistence: RecentRepositoryPersisting {
-    public static let maximumFileBytes: Int = 2 * 1024 * 1024
+    public static let maximumFileBytes = 1024 * 1024
 
     public let fileURL: URL
     private let writeAtomically: AtomicDataWrite
@@ -29,10 +29,11 @@ public actor FileRecentRepositoryPersistence: RecentRepositoryPersisting {
     public init(
         fileURL: URL,
         writeAtomically: @escaping AtomicDataWrite = { data, url in
-            try data.write(to: url, options: .atomic)
-            try? FileManager.default.setAttributes(
-                [.posixPermissions: 0o600],
-                ofItemAtPath: url.path
+            try PrivateFileStorage.writePrivateFile(
+                data,
+                to: url,
+                hardenDirectory: false,
+                maximumBytes: FileRecentRepositoryPersistence.maximumFileBytes
             )
         }
     ) {
@@ -53,19 +54,21 @@ public actor FileRecentRepositoryPersistence: RecentRepositoryPersisting {
     }
 
     public func load() async throws -> Data? {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
-        let values = try fileURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
-        guard values.isRegularFile != false else {
-            throw BrowserFailure.unsupported("Recent repository history path is not a regular file.")
+        guard let data = try PrivateFileStorage.readBoundedIfPresent(
+            fileURL,
+            maximumBytes: Self.maximumFileBytes
+        ) else {
+            return nil
         }
-        if let fileSize = values.fileSize, fileSize > Self.maximumFileBytes {
-            throw BrowserFailure.unsupported("Recent repository history file exceeds maximum allowed size.")
-        }
-        return try Data(contentsOf: fileURL)
+        try? PrivateFileStorage.hardenExistingPrivateFile(fileURL)
+        return data
     }
 
     public func saveAtomically(_ data: Data) async throws {
-        try FileManager.default.createDirectory(
+        guard data.count <= Self.maximumFileBytes else {
+            throw PrivateFileStorage.ReadError.tooLarge(maximumBytes: Self.maximumFileBytes)
+        }
+        try PrivateFileStorage.createPrivateDirectory(
             at: fileURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
@@ -79,6 +82,7 @@ public final class RecentRepositoryStore {
     public private(set) var failure: BrowserFailure?
     private let persistence: any RecentRepositoryPersisting
     private let maximumCount: Int
+    private var persistenceBlockedByRestoreFailure = false
 
     public init(
         persistence: any RecentRepositoryPersisting,
@@ -91,14 +95,20 @@ public final class RecentRepositoryStore {
 
     public func restore() async {
         do {
-            guard let data = try await persistence.load() else { return }
+            guard let data = try await persistence.load() else {
+                persistenceBlockedByRestoreFailure = false
+                failure = nil
+                return
+            }
             let envelope = try JSONDecoder().decode(RecentRepositoryEnvelope.self, from: data)
             guard envelope.version == 1 else {
                 throw BrowserFailure.unsupported("Recent repository format \(envelope.version)")
             }
             entries = normalized(envelope.entries)
+            persistenceBlockedByRestoreFailure = false
             failure = nil
         } catch {
+            persistenceBlockedByRestoreFailure = true
             failure = BrowserFailure.normalize(error)
         }
     }
@@ -178,6 +188,7 @@ public final class RecentRepositoryStore {
     }
 
     private func persist() async {
+        guard !persistenceBlockedByRestoreFailure else { return }
         do {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
