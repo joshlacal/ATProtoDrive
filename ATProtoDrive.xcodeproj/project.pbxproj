@@ -282,6 +282,9 @@
 		C30000000000000000000070 /* Petrel in Frameworks */ = {isa = PBXBuildFile; productRef = C30000000000000000000060 /* Petrel */; };
 		C30000000000000000000071 /* SwanSpaces in Frameworks */ = {isa = PBXBuildFile; productRef = C30000000000000000000061 /* SwanSpaces */; };
 		C30000000000000000000072 /* PetrelGroups in Frameworks */ = {isa = PBXBuildFile; productRef = C30000000000000000000062 /* PetrelGroups */; };
+		C40000000000000000000070 /* Petrel in Frameworks */ = {isa = PBXBuildFile; productRef = C40000000000000000000060 /* Petrel */; };
+		C40000000000000000000071 /* SwanSpaces in Frameworks */ = {isa = PBXBuildFile; productRef = C40000000000000000000061 /* SwanSpaces */; };
+		C40000000000000000000072 /* PetrelGroups in Frameworks */ = {isa = PBXBuildFile; productRef = C40000000000000000000062 /* PetrelGroups */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -610,6 +613,9 @@
 			files = (
 				DC0000000000000000000021 /* DriveCore in Frameworks */,
 				DC0000000000000000000024 /* DriveCoreTestFixtures in Frameworks */,
+				C40000000000000000000070 /* Petrel in Frameworks */,
+				C40000000000000000000072 /* PetrelGroups in Frameworks */,
+				C40000000000000000000071 /* SwanSpaces in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1167,6 +1173,9 @@
 			packageProductDependencies = (
 				DC0000000000000000000011 /* DriveCore */,
 				DC0000000000000000000014 /* DriveCoreTestFixtures */,
+				C40000000000000000000060 /* Petrel */,
+				C40000000000000000000062 /* PetrelGroups */,
+				C40000000000000000000061 /* SwanSpaces */,
 			);
 			productName = ATProtoDriveTests;
 			productReference = A10000000000000000000012 /* ATProtoDriveTests.xctest */;
@@ -2331,6 +2340,21 @@
 			productName = PetrelGroups;
 		};
 		C30000000000000000000061 /* SwanSpaces */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A10000000000000000000051 /* XCLocalSwiftPackageReference "../swan" */;
+			productName = SwanSpaces;
+		};
+		C40000000000000000000060 /* Petrel */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A10000000000000000000050 /* XCLocalSwiftPackageReference "../Petrel" */;
+			productName = Petrel;
+		};
+		C40000000000000000000062 /* PetrelGroups */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A10000000000000000000050 /* XCLocalSwiftPackageReference "../Petrel" */;
+			productName = PetrelGroups;
+		};
+		C40000000000000000000061 /* SwanSpaces */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = A10000000000000000000051 /* XCLocalSwiftPackageReference "../swan" */;
 			productName = SwanSpaces;
