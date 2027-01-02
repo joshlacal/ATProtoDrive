@@ -1181,7 +1181,8 @@ struct DriveBackgroundSyncTests {
         await engine.waitForBackgroundSync()
         let syncFlushed = await waitUntil(timeout: .seconds(5)) {
             let pendingEmpty = (try? await replica.pendingItemIDs().isEmpty) == true
-            return pendingEmpty && await notifyTracker.workingSetSignals >= 1
+            let signals = await notifyTracker.workingSetSignals
+            return pendingEmpty && signals >= 1
         }
         #expect(syncFlushed)
 

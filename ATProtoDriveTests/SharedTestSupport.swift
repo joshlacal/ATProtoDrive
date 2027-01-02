@@ -3,6 +3,7 @@ import Foundation
 import Petrel
 import PetrelCore
 @testable import ATProtoDrive
+@testable import DriveCore
 
 /// Polls an async condition until it returns `true` or `timeout` elapses.
 @discardableResult

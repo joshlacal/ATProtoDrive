@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 @Suite("Recent repository store")
 struct RecentRepositoryStoreTests {

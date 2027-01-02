@@ -627,7 +627,6 @@
             let count = session.history.count
             session.requestEnclosingFolder()
             await Task.yield()
-            RunLoop.main.run(until: Date())
             XCTAssertEqual(session.history.count, count)
             preferences.set(false, forKey: "ATProtoDrive.showGrid")
             model.query.search = "Site outline"

@@ -4206,7 +4206,7 @@ extension DriveExperienceTests {
         // Quick Look on an uncached file records a clear offline error rather than failing silently.
         let opened = browser.quickLookPopOut(cloudOnlyItem)
         #expect(!opened)
-        #expect(browser.error != nil)
+        #expect(browser.workspaceProblem != nil)
 
         // Workspace navigation preserves the disconnected account source and folder path.
         let session = BrowserSession(selectedSource: .account(did: owner, destination: .drive))
