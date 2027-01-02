@@ -2,6 +2,7 @@ import Foundation
 import FileProvider
 import Security
 import Testing
+@testable import DriveCore
 @testable import DriveMobile
 
 struct DriveTestDirectory {

@@ -4,6 +4,8 @@ import Foundation
 import SwiftUI
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
+import DriveCoreTestFixtures
 
 extension DriveArchiveFixture {
     /// Widely known fixture code. Only for public, synthetic test data.

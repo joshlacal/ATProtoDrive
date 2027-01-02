@@ -1,4 +1,5 @@
 import SwiftUI
+import DriveCore
 
 enum DriveFinderUpdateNotice: Equatable, Sendable {
     case encrypted

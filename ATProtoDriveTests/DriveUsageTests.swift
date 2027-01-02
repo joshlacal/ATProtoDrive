@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 @Suite("Drive storage details")
 struct DriveUsageTests {

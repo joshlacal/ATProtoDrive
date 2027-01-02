@@ -4,6 +4,7 @@ import Foundation
 import Observation
 import Petrel
 import ServiceManagement
+import DriveCore
 
 /// Snapshot of a File Provider domain registered with macOS.
 struct DriveFinderDomainInfo: Equatable, Sendable {

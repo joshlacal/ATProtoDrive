@@ -25,6 +25,8 @@ def copy_manifests_fixture(dest: Path) -> Path:
         Path(
             "ATProtoDrive.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
         ),
+        Path("Packages/DriveCore/Package.swift"),
+        Path("Integration/Swan/Channel/Package.swift"),
         Path("Integration/Swan/Package.swift"),
         Path("Integration/Swan/Client/Package.swift"),
         Path("DriveLabyrinth/Cargo.toml"),
@@ -126,7 +128,9 @@ class DependencyPinsVerifierTests(unittest.TestCase):
         pkg = fixture / "Integration" / "Swan" / "Client" / "Package.swift"
         text = pkg.read_text(encoding="utf-8")
         pkg.write_text(
-            text.replace('path: "../../../Petrel"', 'path: "../../../UnpinnedRepo"'),
+            text.replace(
+                'path: "../../../../Petrel"', 'path: "../../../../UnpinnedRepo"'
+            ),
             encoding="utf-8",
         )
         proc = self.run_verifier(fixture)

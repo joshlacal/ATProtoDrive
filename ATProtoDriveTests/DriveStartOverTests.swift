@@ -2,6 +2,7 @@ import Foundation
 import Petrel
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 private actor StartOverServer {
     private(set) var present: Set<String>

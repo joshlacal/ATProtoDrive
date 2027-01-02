@@ -1,4 +1,5 @@
 import SwiftUI
+import DriveCore
 
 /// Count just the listed files, not nested files or older versions.
 struct DriveInspectorSummary {

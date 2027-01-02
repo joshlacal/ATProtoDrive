@@ -6,6 +6,7 @@
 import AuthenticationServices
 import Foundation
 import os
+import DriveCore
 #if os(macOS)
 import AppKit
 #elseif os(iOS)

@@ -1,6 +1,7 @@
 import DriveLabyrinth
 import Foundation
 import Security
+import DriveCore
 
 /// The code is never serialized, stored in a job, passed as an argument or logged.
 /// SwiftUI owns the displayed String only while the recovery sheet is open.

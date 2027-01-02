@@ -3,6 +3,7 @@
 //  ATProtoDriveTests
 //
 
+import DriveCore
 import Foundation
 @testable import Petrel
 import Testing

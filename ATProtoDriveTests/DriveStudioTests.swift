@@ -6,6 +6,7 @@ import SwiftUI
 import Testing
 import UniformTypeIdentifiers
 @testable import ATProtoDrive
+@testable import DriveCore
 
 struct DriveStudioTests {
     @Test func markdownParserHandlesHeadingsListsCodeBlocksAndBlockquotes() {

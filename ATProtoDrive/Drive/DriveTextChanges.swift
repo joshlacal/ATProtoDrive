@@ -1,4 +1,5 @@
 import Foundation
+import DriveCore
 
 /// Read-only line comparison for two small, verified local documents.
 /// Both byte offsets and line endings matter. A canonically equivalent spelling

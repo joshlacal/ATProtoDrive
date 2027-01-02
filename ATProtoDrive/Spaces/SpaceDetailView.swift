@@ -6,6 +6,7 @@
 import AppKit
 import SwiftUI
 import Petrel
+import DriveCore
 
 public struct SpaceDetailView: View {
     private enum InlinePolicyControl: Hashable {

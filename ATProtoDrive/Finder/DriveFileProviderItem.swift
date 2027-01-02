@@ -2,6 +2,7 @@ import CryptoKit
 import FileProvider
 import Foundation
 import UniformTypeIdentifiers
+import DriveCore
 
 enum DriveDecorationID {
     static let pendingUpload = NSFileProviderItemDecorationIdentifier(rawValue: "blue.catbird.atprotodrive.FileProvider.pendingUpload")

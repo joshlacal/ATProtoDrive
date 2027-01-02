@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import DriveCore
 
 /// Build once from the snapshot held by the sheet, including siblings hidden
 /// by the current filter. The catalog still validates the actual save.

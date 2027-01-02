@@ -4,6 +4,7 @@
 //
 
 import AppKit
+import DriveCore
 import Foundation
 import Petrel
 import SwiftUI

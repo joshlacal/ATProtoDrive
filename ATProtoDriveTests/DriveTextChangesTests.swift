@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 @Suite("Read-only document comparisons")
 struct DriveTextChangesTests {

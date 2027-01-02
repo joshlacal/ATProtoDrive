@@ -1,4 +1,5 @@
 import Foundation
+import DriveCore
 
 /// Models a 40-character Labyrinth v2 recovery code as an 8x5 segmented grid
 /// while preserving exact round-trip compatibility with the 49-byte 10x4

@@ -2,6 +2,7 @@ import AppKit
 import Observation
 import SwiftUI
 import UniformTypeIdentifiers
+import DriveCore
 
 struct DriveDropState: Equatable, Sendable {
     let readOnly: Bool

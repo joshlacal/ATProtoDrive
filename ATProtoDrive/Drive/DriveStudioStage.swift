@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import DriveCore
 
 /// Represents the active anchored stage inside the center workspace pane.
 @MainActor

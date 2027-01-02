@@ -84,6 +84,7 @@ EXPECTED_SIBLING_CRATES = frozenset(
 )
 
 SWIFT_MANIFESTS = (
+    Path("Packages/DriveCore/Package.swift"),
     Path("Integration/Swan/Package.swift"),
     Path("Integration/Swan/Client/Package.swift"),
 )
@@ -134,6 +135,40 @@ def load_sibling_pins(root: Path) -> tuple[dict[str, str], list[str]]:
     return pins, errors
 
 
+def _validate_local_swift_package(
+    root: Path,
+    base_dir: Path,
+    rel_val: str,
+    source_label: str,
+    sibling_pins: dict[str, str],
+    errors: list[str],
+) -> str | None:
+    if not rel_val or Path(rel_val).is_absolute():
+        errors.append(
+            f"{source_label}: local package path {rel_val!r} must be a relative in-repo package or direct sibling repository"
+        )
+        return None
+    repo_root = root.resolve()
+    candidate = (base_dir / rel_val).resolve()
+    if candidate != repo_root and repo_root in candidate.parents:
+        if not (candidate / "Package.swift").is_file():
+            errors.append(
+                f"{source_label}: in-repo local package {rel_val!r} is missing Package.swift"
+            )
+        return None
+    if candidate.parent == repo_root.parent and REPO_NAME_RE.fullmatch(candidate.name):
+        repo_name = candidate.name
+        if repo_name not in sibling_pins:
+            errors.append(
+                f"{source_label}: local sibling {rel_val!r} is not pinned in .github/sibling-pins.json"
+            )
+        return repo_name
+    errors.append(
+        f"{source_label}: local package path {rel_val!r} must point to an in-repo SwiftPM package or a direct sibling repository"
+    )
+    return None
+
+
 def check_pbxproj(
     root: Path, sibling_pins: dict[str, str]
 ) -> tuple[dict[str, str], set[str], list[str]]:
@@ -154,18 +189,16 @@ def check_pbxproj(
         body = block.group(1)
         rel_match = re.search(r"relativePath\s*=\s*([^;\n]+);", body)
         rel_val = rel_match.group(1).strip().strip('"') if rel_match else ""
-        sibling_match = DIRECT_SIBLING_RE.fullmatch(rel_val)
-        if not sibling_match:
-            errors.append(
-                f"ATProtoDrive.xcodeproj/project.pbxproj: XCLocalSwiftPackageReference path {rel_val!r} must be a direct sibling '../<Repo>'"
-            )
-            continue
-        repo_name = sibling_match.group(1)
-        local_siblings.add(repo_name)
-        if repo_name not in sibling_pins:
-            errors.append(
-                f"ATProtoDrive.xcodeproj/project.pbxproj: local sibling {rel_val!r} is not pinned in .github/sibling-pins.json"
-            )
+        repo_name = _validate_local_swift_package(
+            root=root,
+            base_dir=root,
+            rel_val=rel_val,
+            source_label="ATProtoDrive.xcodeproj/project.pbxproj",
+            sibling_pins=sibling_pins,
+            errors=errors,
+        )
+        if repo_name is not None:
+            local_siblings.add(repo_name)
 
     remote_block_re = re.compile(
         r"isa\s*=\s*XCRemoteSwiftPackageReference\s*;(.*?)\n\t\t\};",
@@ -357,17 +390,14 @@ def check_swift_manifests(root: Path, sibling_pins: dict[str, str]) -> list[str]
             path_match = re.search(r'\bpath\s*:\s*"([^"]+)"', args)
             if path_match:
                 local_path = path_match.group(1)
-                sibling_match = SWAN_SIBLING_RE.fullmatch(local_path)
-                if not sibling_match:
-                    errors.append(
-                        f"{rel_path}: local .package(path: {local_path!r}) must point to a pinned sibling '../../../<Repo>'"
-                    )
-                else:
-                    repo_name = sibling_match.group(1)
-                    if repo_name not in sibling_pins:
-                        errors.append(
-                            f"{rel_path}: local sibling {local_path!r} is not pinned in .github/sibling-pins.json"
-                        )
+                _validate_local_swift_package(
+                    root=root,
+                    base_dir=path.parent,
+                    rel_val=local_path,
+                    source_label=str(rel_path),
+                    sibling_pins=sibling_pins,
+                    errors=errors,
+                )
                 continue
             if re.search(r"\bpath\s*:", args):
                 errors.append(

@@ -6,6 +6,7 @@
 import CoreServices
 import CryptoKit
 import Darwin
+import DriveCore
 import Foundation
 @testable import Petrel
 import PetrelCrypto

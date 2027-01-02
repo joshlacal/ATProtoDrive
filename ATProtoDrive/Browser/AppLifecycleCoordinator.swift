@@ -4,6 +4,7 @@
 //
 
 import AppKit
+import DriveCore
 import Observation
 import SwiftUI
 

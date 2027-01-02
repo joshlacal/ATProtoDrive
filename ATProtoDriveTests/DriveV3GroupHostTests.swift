@@ -3,6 +3,7 @@ import Petrel
 import PetrelGroups
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 /// Unit tests for Atmosphere Groups (`org.atgrp.policy`) Team Shared Drive support on Storage v3.
 /// Verifies fail-closed policy enforcement, group DID authority separation, and Labyrinth E2EE round-trip.

@@ -1,4 +1,5 @@
 import SwiftUI
+import DriveCore
 
 struct DriveEncryptionSheet: View {
     private enum VerificationStatus: Equatable {

@@ -3,6 +3,7 @@ import Foundation
 import SwiftUI
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 @Suite("Unified Omni-Palette")
 struct OmniPaletteTests {

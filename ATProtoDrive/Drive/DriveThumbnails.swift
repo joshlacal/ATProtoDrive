@@ -5,6 +5,7 @@ import Foundation
 import ImageIO
 import QuickLookThumbnailing
 import SwiftUI
+import DriveCore
 
 /// Bounded, memory-only thumbnails belong to a single Drive window. Scrolling
 /// through a remote directory never fetches the file payloads automatically.
@@ -236,7 +237,7 @@ actor DriveThumbnails {
 
     // MARK: - Off-Main-Thread Multi-Format Renderers
 
-    private nonisolated static func renderThumbnail(
+    nonisolated private static func renderThumbnail(
         data: Data,
         kind: FormatKind,
         fileExtension: String
@@ -310,7 +311,7 @@ actor DriveThumbnails {
         return context.makeImage()
     }
 
-    private nonisolated static func renderVideoThumbnail(data: Data, fileExtension: String) async throws -> CGImage? {
+    nonisolated private static func renderVideoThumbnail(data: Data, fileExtension: String) async throws -> CGImage? {
         let tempDir = try makeEphemeralTempDirectory()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
@@ -436,7 +437,7 @@ actor DriveThumbnails {
         }
     }
 
-    private nonisolated static func renderQuickLookThumbnail(data: Data, fileExtension: String) async throws -> CGImage? {
+    nonisolated private static func renderQuickLookThumbnail(data: Data, fileExtension: String) async throws -> CGImage? {
         let tempDir = try makeEphemeralTempDirectory()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
@@ -482,7 +483,7 @@ actor DriveThumbnails {
         return downscaleIfNeeded(rawImage, maxPixelSize: maximumSide)
     }
 
-    private nonisolated static func makeEphemeralTempDirectory() throws -> URL {
+    nonisolated private static func makeEphemeralTempDirectory() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("ATD-thumb-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(
@@ -493,7 +494,7 @@ actor DriveThumbnails {
         return dir
     }
 
-    private nonisolated static func downscaleIfNeeded(_ image: CGImage, maxPixelSize: Int) -> CGImage? {
+    nonisolated private static func downscaleIfNeeded(_ image: CGImage, maxPixelSize: Int) -> CGImage? {
         let longest = max(image.width, image.height)
         guard longest > maxPixelSize else { return image }
         let ratio = CGFloat(maxPixelSize) / CGFloat(longest)

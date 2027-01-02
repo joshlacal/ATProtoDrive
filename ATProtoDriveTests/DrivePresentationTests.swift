@@ -1,3 +1,4 @@
+@testable import DriveCore
 #if DEBUG
     import AppKit
     import Petrel

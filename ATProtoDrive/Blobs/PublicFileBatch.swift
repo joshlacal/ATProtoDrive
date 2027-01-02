@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import DriveCore
 
 /// Freeze the complete visible selection. Verifying a file can remove its own row
 /// from search results, but must never change which files the user asked to save.

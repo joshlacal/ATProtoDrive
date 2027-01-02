@@ -1,5 +1,6 @@
 import Foundation
 import Petrel
+import DriveCore
 
 enum DriveLocation: Equatable, Sendable {
     /// Storage v3, in its own Space.

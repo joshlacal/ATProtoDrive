@@ -2,6 +2,7 @@ import Foundation
 import Petrel
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 /// How the app reads a server's answers. The Swan round trip runs the same code against a real server.
 struct DriveV3HostTests {

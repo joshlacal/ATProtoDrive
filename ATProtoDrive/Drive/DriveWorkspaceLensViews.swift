@@ -1,4 +1,5 @@
 import AppKit
+import DriveCore
 import SwiftUI
 
 // MARK: - Shared Inline Lens Header Bar

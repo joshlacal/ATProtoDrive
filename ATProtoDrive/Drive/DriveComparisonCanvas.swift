@@ -3,6 +3,7 @@ import CoreGraphics
 import Observation
 import SwiftUI
 import UniformTypeIdentifiers
+import DriveCore
 
 // MARK: - Pure Testable Comparison Layout & Navigation Helpers
 

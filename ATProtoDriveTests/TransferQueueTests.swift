@@ -5,6 +5,7 @@ import PetrelCore
 import Synchronization
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 private actor AsyncSignal {
     private var signaled = false

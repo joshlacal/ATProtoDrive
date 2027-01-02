@@ -5,6 +5,7 @@
 
 import AppKit
 import SwiftUI
+import DriveCore
 
 struct AddAccountView: View {
     private static let waitingTimeoutHintThreshold: TimeInterval = 15

@@ -1,5 +1,6 @@
 import Foundation
 import Petrel
+import DriveCore
 
 /// No public repository requests or ambient active-account fallback are used by Drive.
 struct DriveSpaces: Sendable {

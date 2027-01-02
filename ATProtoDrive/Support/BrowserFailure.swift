@@ -1,3 +1,4 @@
+import DriveCore
 import Foundation
 
 public enum BrowserFailure: Error, LocalizedError, Equatable, Sendable {

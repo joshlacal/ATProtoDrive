@@ -3,6 +3,7 @@ import FileProvider
 import Foundation
 import Observation
 import UniformTypeIdentifiers
+import DriveCore
 
 enum DriveSection: String, CaseIterable, Identifiable, Sendable {
     case files = "Files", recent = "Recent", starred = "Starred", trash = "Trash"

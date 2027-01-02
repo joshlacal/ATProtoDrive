@@ -7,6 +7,7 @@ import ImageIO
 import QuickLookThumbnailing
 #endif
 import UniformTypeIdentifiers
+import DriveCore
 
 private struct ProgressBox: @unchecked Sendable {
     let value: Progress

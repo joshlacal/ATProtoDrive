@@ -1,4 +1,5 @@
 import SwiftUI
+import DriveCore
 
 /// The inspector presents this sheet only for small local text versions.
 /// No selection, catalog state, or backup changes when the sheet closes.

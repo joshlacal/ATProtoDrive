@@ -1,5 +1,6 @@
 import QuickLook
 import SwiftUI
+import DriveCore
 
 struct DriveOfflineSheet: View {
     @Bindable var model: DriveBrowser

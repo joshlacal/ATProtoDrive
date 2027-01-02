@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import DriveCore
 
 /// Hierarchical folder node for the anchored Move-to popover.
 struct DriveMoveTreeNode: Identifiable, Sendable, Hashable {

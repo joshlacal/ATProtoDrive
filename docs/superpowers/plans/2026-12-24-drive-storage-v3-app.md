@@ -25,7 +25,7 @@
 - Trash is emptied only when the person asks. Permanent deletion works on trashed items only, after a confirmation. Finder's Delete still means Drive's Trash.
 - A file keeps at most 500 versions. The current version can't be removed.
 - Never log names, contents, keys or recovery codes.
-- Storage files are used by the app, `ATProtoDriveFileProvider` and `ATProtoDriveSyncAgent`. The engine files are only in the app target today. Add them and each new one to all three targets in `project.pbxproj`, and to the `cp` lists in `script/test_swan.sh`. Test files join `ATProtoDriveTests`.
+- Storage files are used by the app, `ATProtoDriveFileProvider`, `ATProtoDriveSyncAgent`, `ATProtoDriveTests`, and `Integration/Swan/Client` via the local `Packages/DriveCore` SwiftPM library package. Add new headless storage files under `Packages/DriveCore/Sources/DriveCore/` so all targets and the Swan integration harness pick them up automatically without editing `project.pbxproj` or `script/test_swan.sh`. Test files join `ATProtoDriveTests`.
 - Builds and tests run through `ctl run --slot xcode|cargo -- …`. Commit with `jj commit <paths> -m …`, never with Git.
 
 **Test command** used below, with `<Suite>` replaced. Every task ends with the whole app suite, which is the same command without `-only-testing`.

@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 struct DriveTestDirectory {
     let root: URL
@@ -166,7 +167,7 @@ struct DriveLibraryTests {
         let disk = folder.disk
         let saved = try await DriveFiles.text("original", named: "all.txt", parent: nil, catalog: DriveCatalog(), storage: disk)
         let key = try #require(saved.catalog.items.values.first?.current?.blocks?.first)
-        try Data("tampered".utf8).write(to: await disk.root.appendingPathComponent("Objects/\(key)"))
+        try Data("tampered".utf8).write(to: disk.root.appendingPathComponent("Objects/\(key)"))
         await #expect(throws: DriveError.invalidBlock) {
             try await DriveFiles.export(saved.catalog, from: disk, to: folder.root)
         }

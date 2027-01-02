@@ -1,4 +1,5 @@
 import CryptoKit
+import DriveCore
 import Foundation
 import os
 import Petrel

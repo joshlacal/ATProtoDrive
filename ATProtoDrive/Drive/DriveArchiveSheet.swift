@@ -2,6 +2,7 @@ import AppKit
 import Observation
 import QuickLook
 import SwiftUI
+import DriveCore
 
 /// A successful copy lets the user confirm a separate save even after the
 /// clipboard changes. Only the button reflects the current clipboard owner.

@@ -3,6 +3,7 @@
 //  ATProtoDrive
 //
 
+import DriveCore
 import Foundation
 import Petrel
 

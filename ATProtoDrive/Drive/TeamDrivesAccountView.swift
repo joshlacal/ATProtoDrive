@@ -1,5 +1,6 @@
 import Petrel
 import SwiftUI
+import DriveCore
 
 /// Summarizes Finder File Provider mount and sync readiness for a Team Shared Drive.
 enum TeamDriveFinderReadiness: Equatable, Sendable {

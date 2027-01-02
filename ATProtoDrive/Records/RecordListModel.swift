@@ -10,6 +10,7 @@ import Petrel
 import UniformTypeIdentifiers
 import SwiftUI
 import SwanSpaces
+import DriveCore
 
 public struct BlobRefEntry: Identifiable, Hashable, Sendable {
     public var id: String { cid }

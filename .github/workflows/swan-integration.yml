@@ -58,7 +58,7 @@ jobs:
             fi
             while IFS= read -r changed_path; do
               case "$changed_path" in
-                Integration/Swan/*|script/test_swan.sh|.github/sibling-pins.json|.github/workflows/swan-integration.yml)
+                Packages/DriveCore/*|Integration/Swan/*|script/test_swan.sh|.github/sibling-pins.json|.github/workflows/swan-integration.yml)
                   should_run=true
                   break
                   ;;
@@ -105,9 +105,9 @@ jobs:
         with:
           path: |
             ~/Library/Caches/org.swift.swiftpm
-            ATProtoDrive/.build/DriveClient/.build
-            ATProtoDrive/.build/DriveSwan/.build
-          key: ${{ runner.os }}-swan-swiftpm-${{ hashFiles('ATProtoDrive/.github/sibling-pins.json', 'ATProtoDrive/Integration/Swan/Package.swift', 'ATProtoDrive/Integration/Swan/Client/Package.swift', 'ATProtoDrive/DriveLabyrinth/Cargo.lock') }}
+            ATProtoDrive/Integration/Swan/Client/.build
+            ATProtoDrive/Integration/Swan/.build
+          key: ${{ runner.os }}-swan-swiftpm-${{ hashFiles('ATProtoDrive/.github/sibling-pins.json', 'ATProtoDrive/Packages/DriveCore/Package.swift', 'ATProtoDrive/Integration/Swan/Channel/Package.swift', 'ATProtoDrive/Integration/Swan/Package.swift', 'ATProtoDrive/Integration/Swan/Client/Package.swift', 'ATProtoDrive/DriveLabyrinth/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-swan-swiftpm-${{ hashFiles('ATProtoDrive/.github/sibling-pins.json') }}-
             ${{ runner.os }}-swan-swiftpm-

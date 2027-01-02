@@ -11,6 +11,7 @@ import Petrel
 import PetrelCrypto
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 // MARK: - Minimal Deterministic Public CAR v1 Builder for Offline Tests
 

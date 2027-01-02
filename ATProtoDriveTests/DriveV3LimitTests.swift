@@ -3,6 +3,7 @@ import os
 import Petrel
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 /// Time that passes only when someone sleeps.
 final class DriveV3TestClock: Clock {

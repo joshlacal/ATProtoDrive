@@ -4,6 +4,7 @@
 //
 
 import AppKit
+import DriveCore
 import ServiceManagement
 import SwiftUI
 import UniformTypeIdentifiers

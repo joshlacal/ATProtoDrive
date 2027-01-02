@@ -6,6 +6,7 @@ import Petrel
 import Testing
 import UniformTypeIdentifiers
 @testable import ATProtoDrive
+@testable import DriveCore
 
 @Suite("Drive navigation, search and transfers")
 struct DriveExperienceTests {
@@ -1794,7 +1795,7 @@ extension DriveExperienceTests {
         let missing = DriveVersion(size: 1, blocks: [DriveFormat.digest(Data([0]))])
         #expect(await disk.inspectorPreview(missing) == nil)
         let manager = FileManager.default
-        let diskRoot = await disk.root
+        let diskRoot = disk.root
         let symlink = directory.root.appendingPathComponent("Alias")
         try manager.createSymbolicLink(at: symlink, withDestinationURL: diskRoot)
         #expect(await DiskDriveStorage(root: symlink).inspectorPreview(version) == nil)

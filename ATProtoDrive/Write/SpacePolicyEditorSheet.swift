@@ -6,6 +6,7 @@
 import Foundation
 import Petrel
 import SwiftUI
+import DriveCore
 #if os(macOS)
 import AppKit
 #endif

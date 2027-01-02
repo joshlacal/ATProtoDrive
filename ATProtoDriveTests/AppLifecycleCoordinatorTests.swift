@@ -7,6 +7,7 @@ import AppKit
 import Foundation
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 @MainActor
 private final class SpyLifecyclePromptPresenter: AppLifecyclePromptPresenting {

@@ -2,6 +2,7 @@ import Foundation
 import Petrel
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 private actor LocatorAnswers: DriveLocatorServer {
     private let format: Result<Int?, any Error>

@@ -1,4 +1,5 @@
 import AppKit
+import DriveCore
 import FileProvider
 import Foundation
 import Network

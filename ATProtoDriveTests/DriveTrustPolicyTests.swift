@@ -4,6 +4,7 @@ import os
 import Testing
 import UniformTypeIdentifiers
 @testable import ATProtoDrive
+@testable import DriveCore
 
 @Suite("Unified Drive quarantine and preview-trust policy")
 struct DriveTrustPolicyTests {

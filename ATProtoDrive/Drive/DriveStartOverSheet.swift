@@ -1,3 +1,4 @@
+import DriveCore
 import SwiftUI
 
 /// Asks for the account's name before its locked My Drive is deleted.
