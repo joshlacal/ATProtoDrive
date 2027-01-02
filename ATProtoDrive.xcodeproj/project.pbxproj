@@ -637,10 +637,6 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				DC0000000000000000000025 /* DriveCore in Frameworks */,
-				C20000000000000000000070 /* Petrel in Frameworks */,
-				C20000000000000000000072 /* PetrelGroups in Frameworks */,
-				C20000000000000000000071 /* SwanSpaces in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
